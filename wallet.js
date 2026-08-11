@@ -95,6 +95,17 @@ export function saveSiteCredential(site, { username, password }) {
   saveStore(store);
 }
 
+// Saves just one field (username or password), merged into whatever's already saved for this
+// site rather than overwriting the other field — needed for progressive-disclosure login
+// forms (email first, password revealed only after that's submitted), where the two fields
+// are asked for in two separate type_saved calls, not one.
+export function saveSiteField(site, field, value) {
+  const store = loadStore();
+  const existing = store.sites[site]?.authMethod === "password" ? store.sites[site] : {};
+  store.sites[site] = { ...existing, authMethod: "password", [field]: value, savedAt: new Date().toISOString() };
+  saveStore(store);
+}
+
 export function saveSiteGoogleAccount(site, googleAccountLabel) {
   const store = loadStore();
   store.sites[site] = { authMethod: "google", googleAccountLabel, savedAt: new Date().toISOString() };

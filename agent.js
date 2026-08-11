@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
-import { siteKeyFromUrl, getSite, saveSiteCredential, listCards, getCard, saveCard } from "./wallet.js";
+import { siteKeyFromUrl, getSite, saveSiteField, listCards, getCard, saveCard } from "./wallet.js";
 import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
@@ -26,13 +26,11 @@ const activeCard = new Map();
 // there's no such thing as one trusted browser operation that types into 8 fields at once —
 // so type_saved (below) just calls this once per pair in a loop; batching only collapses the
 // *tool-call* round trip, not the underlying keystrokes.
-async function resolveOneSavedField(taskId, { ref, field }, siteCache, log) {
+async function resolveOneSavedField(taskId, { ref, field }, log) {
   if (field === "username" || field === "password") {
     const url = await currentUrl(taskId);
     const site = siteKeyFromUrl(url);
-    // Cached across pairs within the same type_saved call so a batch asking for both
-    // username and password on a first-ever visit only prompts/saves once, not twice.
-    let entry = siteCache.site === site ? siteCache.entry : getSite(site);
+    const entry = getSite(site);
 
     if (entry?.authMethod === "google") {
       return {
@@ -45,17 +43,18 @@ async function resolveOneSavedField(taskId, { ref, field }, siteCache, log) {
       };
     }
 
-    if (!entry) {
-      log("wallet", `No saved login for ${site} — prompting in terminal`);
-      const username = await askPlain(`\nNo saved login for ${site}. Username/email: `);
-      const password = await askSecret("Password: ");
-      saveSiteCredential(site, { username, password });
-      entry = { username, password };
+    // Resolved per field, not as a username+password pair — a progressive-disclosure login
+    // form (email first, password only revealed after that's submitted) asks for these in two
+    // separate type_saved calls on two different page states, not one. Each call only prompts
+    // for/saves the one field it's actually responsible for, merged into whatever's already
+    // saved for this site (saveSiteField), rather than demanding both up front.
+    let value = entry?.[field];
+    if (value == null) {
+      log("wallet", `No saved ${field} for ${site} — prompting in terminal`);
+      value = field === "username" ? await askPlain(`\nNo saved login for ${site}. Username/email: `) : await askSecret("Password: ");
+      saveSiteField(site, field, value);
     }
-    siteCache.site = site;
-    siteCache.entry = entry;
 
-    const value = field === "username" ? entry.username : entry.password;
     const r = await typeSecret(taskId, { ref, value });
     return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
   }
@@ -77,11 +76,10 @@ async function resolveOneSavedField(taskId, { ref, field }, siteCache, log) {
 // whichever fields actually failed (a stale ref, a validation popup that stole focus) rather
 // than re-typing everything.
 async function resolveTypeSaved(taskId, { fields }, log) {
-  const siteCache = {};
   const results = [];
   for (const pair of fields) {
     try {
-      results.push(await resolveOneSavedField(taskId, pair, siteCache, log));
+      results.push(await resolveOneSavedField(taskId, pair, log));
     } catch (e) {
       results.push({ ref: pair.ref, field: pair.field, ok: false, error: String(e.message ?? e) });
     }
@@ -373,8 +371,8 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
-        "Payment forms: call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
+        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. Before calling type_saved for username/password on a site with no saved login, check whether the page also offers other sign-in methods (e.g. Google/Apple/Facebook). If it does and you don't already know which one is preferred, call ask_user first. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
+        "Payment forms: if the checkout already shows an existing payment method on file (not one you just filled in) alongside an option to add a new one, call ask_user to ask whether to use that one or add a new payment method from the wallet, before deciding. If adding one from the wallet, call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },
     { role: "user", content: userPrompt },

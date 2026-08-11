@@ -67,7 +67,23 @@ on which fields `type_saved` will type into (removed by design — the risk dire
 page faking a field as a credential target, not the tool typing into the wrong one; a
 redaction pass in `takeSnapshot` still independently blanks any live
 `input[type="password"]` regardless of which tool touched it, as defense in depth on top
-of the tracked-ref redaction).
+of the tracked-ref redaction). `type_saved` resolves username/password independently per
+field, not as a pair — a progressive-disclosure login form (email first, password only
+revealed after that's submitted) asks for these across two separate calls on two different
+page states; each call only prompts for/saves the one field it's responsible for
+(`saveSiteField`, merged into whatever's already saved for that site), never forcing both
+up front.
+
+Before ever calling `type_saved` for username/password on a site with no saved login, the
+system prompt tells the model to check whether the page also offers other sign-in methods
+(Google/Apple/Facebook) and call `ask_user` first if so, rather than defaulting to
+email/password just because that's the field it happened to see — verified live against a
+page offering all four: it asked which one before touching any field. No code-level gate
+backs this up (e.g. a y/n confirmation in the terminal before the first-ever prompt) — this
+is a deliberate bet that the prompt instruction alone is enough, not a gap that's been
+missed. Same pattern applied to payment: the prompt tells the model to `ask_user` whether
+to use an already-on-file payment method or add one from the wallet, if the checkout shows
+both, before calling `load_saved_card`.
 
 Deferred, not forgotten: Google/Apple/Facebook OAuth automation (no password field to
 intercept; `type_saved` tells the model to stop and report instead of guessing) — the

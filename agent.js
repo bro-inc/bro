@@ -2,9 +2,31 @@ import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage } from "./tools.js";
 
-const grok = new OpenAI({
-  apiKey: process.env.XAI_API_KEY,
-  baseURL: "https://api.x.ai/v1",
+const PROVIDERS = {
+  grok: {
+    apiKey: process.env.XAI_API_KEY,
+    baseURL: "https://api.x.ai/v1",
+    model: "grok-4.5",
+  },
+  deepseek: {
+    apiKey: process.env.DEEPSEEK_API_KEY,
+    baseURL: "https://api.deepseek.com/v1",
+    model: "deepseek-v4-flash",
+  },
+};
+
+const providerName = process.env.MODEL_PROVIDER || "deepseek";
+const provider = PROVIDERS[providerName];
+if (!provider) {
+  throw new Error(`Unknown MODEL_PROVIDER "${providerName}" — expected one of: ${Object.keys(PROVIDERS).join(", ")}`);
+}
+if (!provider.apiKey) {
+  throw new Error(`MODEL_PROVIDER=${providerName} but its API key is missing from .env`);
+}
+
+const llm = new OpenAI({
+  apiKey: provider.apiKey,
+  baseURL: provider.baseURL,
 });
 
 const tools = [
@@ -124,8 +146,8 @@ export async function runTask(userPrompt) {
 
   try {
     while (turn++ < MAX_TURNS) {
-      const res = await grok.chat.completions.create({
-        model: "grok-4.5",
+      const res = await llm.chat.completions.create({
+        model: provider.model,
         messages,
         tools,
       });

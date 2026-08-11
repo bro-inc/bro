@@ -1,8 +1,10 @@
 # Project: browser-agent
 
 ## Overview
-A tool-use agent (Grok via xAI's OpenAI-compatible API) that drives a live browser
-through five primitives: `navigate` (real `page.goto`, actually waits for load),
+A tool-use agent that drives a live browser through five primitives, calling either
+DeepSeek (`deepseek-v4-flash`, the default — cheaper and faster) or Grok (`grok-4.5`)
+as the brain via their OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=deepseek|grok`
+in `.env`: `navigate` (real `page.goto`, actually waits for load),
 `snapshot` (dump the page's accessibility tree to a file — small results also come back
 inline), `diff` (compare two snapshot files, ignoring ref-renumbering noise), `grep`
 (the only way to explore a large snapshot file — no general bash, to limit blast radius
@@ -18,8 +20,9 @@ purely-synthetic single-event input.
 
 ## Current State
 Working, run repeatedly against real sites (Fandango showtime/seat lookups). Needs
-`XAI_API_KEY` and either `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID`, or
-`LOCAL_CDP_URL` (see below), in `.env` (gitignored), plus `npm install`.
+`DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER=grok`), plus
+either `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or `LOCAL_CDP_URL` (see below), in
+`.env` (gitignored), plus `npm install`.
 
 Can drive either a fresh Browserbase session or a real local Chrome profile — set
 `LOCAL_CDP_URL` (e.g. `http://localhost:9223`) to attach to a Chrome instance launched

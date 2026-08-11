@@ -54,6 +54,15 @@ against `chrome-profile-copy/` (real logins/cookies/geolocation), started with:
 That profile's cookies persist across runs — a prior run's location/site-state can leak
 into the next one (seen with Fandango's zip cookie carrying over between tasks).
 
+For `LOCAL_CDP_URL` specifically, every task always opens a fresh, dedicated tab
+(`context.newPage()`), never `context.pages()[0]` — confirmed directly that a real,
+already-busy profile (dozens of unrelated tabs open) makes `pages()[0]` grab whichever tab
+happened to be first, not the intended one, silently hijacking it. Also confirmed directly:
+closing that connection at the end of a task (`closePage`) only disconnects Playwright's
+remote session — it does not close the real browser or any other tab, including the one
+the task itself opened, which is left sitting open afterward rather than auto-closed
+(minor, not yet cleaned up).
+
 The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
 directly derives the encryption key — no per-user derivation yet). One encrypted file,
 `data/wallet/wallet.enc.json` (gitignored), AES-256-GCM, scrypt-derived key. Two

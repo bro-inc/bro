@@ -35,7 +35,13 @@ async function resolvePage(taskId) {
     : await chromium.connectOverCDP((await bb.sessions.create({ projectId: process.env.BROWSERBASE_PROJECT_ID })).connectUrl);
 
   const context = browser.contexts()[0];
-  const page = context.pages()[0] ?? (await context.newPage());
+  // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
+  // a real personal profile can have dozens of unrelated tabs already open (confirmed
+  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended
+  // checkout tab), and reusing whichever happened to be first would silently hijack
+  // whatever that tab was showing. Browserbase sessions start from a single blank page
+  // already, so pages()[0] there is unambiguous and left as-is.
+  const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
   pages.set(taskId, page);
   return page;
 }

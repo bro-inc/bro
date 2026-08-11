@@ -41,14 +41,14 @@ const tools = [
     type: "function",
     function: {
       name: "diff",
-      description: "Compare two snapshot file paths and see exactly what changed between them — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only.",
+      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot.",
       parameters: {
         type: "object",
         properties: {
-          file1: { type: "string", description: "Path from the earlier snapshot" },
-          file2: { type: "string", description: "Path from the later snapshot" },
+          ref: { type: "string", description: "Optional aria-ref to scope the new snapshot to a subtree" },
+          scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'" },
+          frame: { type: "number", description: "Index into the page's iframes (0-based)" },
         },
-        required: ["file1", "file2"],
       },
     },
   },
@@ -99,7 +99,7 @@ function log(event, data) {
 async function dispatch(taskId, name, args) {
   if (name === "navigate") return navigateTo(taskId, args);
   if (name === "snapshot") return takeSnapshot(taskId, args);
-  if (name === "diff") return diffSnapshots(args);
+  if (name === "diff") return diffSnapshots(taskId, args);
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, args);
   return { error: `unknown tool: ${name}` };
@@ -111,8 +111,8 @@ export async function runTask(userPrompt) {
     {
       role: "system",
       content:
-        "You control a live browser via five tools: navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (compare two snapshot paths to see exactly what changed, ignoring ref renumbering noise), grep (search a large snapshot file, matches show [ref=eNN]), exec_js (run JS against a ref or the page). " +
-        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff-ing the before/after snapshots over re-grepping blind — it directly shows what changed instead of making you search for it. " +
+        "You control a live browser via five tools: navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), exec_js (run JS against a ref or the page). " +
+        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting and grepping blind — it directly shows what changed instead of making you search for it. " +
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast.",
     },

@@ -31,6 +31,7 @@ async function resolvePage(taskId) {
 
 export async function closePage(taskId) {
   const page = pages.get(taskId);
+  lastSnapshotPath.delete(taskId);
   if (!page) return;
   await page.context().browser()?.close().catch(() => {});
   pages.delete(taskId);
@@ -64,6 +65,10 @@ export async function navigateTo(taskId, { url, timeout = 15000 } = {}) {
 
 const INLINE_THRESHOLD = 1500; // chars
 
+// Last snapshot path per task, so `diff` can compare "now" against "whatever was last
+// captured" without the model having to track and pass two file paths itself.
+const lastSnapshotPath = new Map();
+
 export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
   const page = await resolvePage(taskId);
   const root = resolveRoot(page, frame);
@@ -80,6 +85,7 @@ export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) 
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
+  lastSnapshotPath.set(taskId, path);
 
   // Aria snapshots show "- iframe" as an opaque leaf with no content. Report how many
   // exist on the main page so the model knows it can re-snapshot with { frame: N }
@@ -90,34 +96,43 @@ export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) 
   return Buffer.byteLength(snap) < INLINE_THRESHOLD ? { ...base, content: snap } : base;
 }
 
-// --- diff: compare two saved snapshot files, so "what changed after that click"
-// is a direct answer instead of re-grepping a whole new snapshot blind. aria-ref
-// numbers get reassigned on every snapshot even when nothing changed, so they're
-// stripped before comparing — otherwise every line would show as "changed" purely
-// from ref renumbering, drowning out the real diff. ---
+// --- diff: take a fresh snapshot right now and compare it against whatever snapshot
+// was most recently captured for this task (from a prior `snapshot` or `diff` call) —
+// no file paths to track or pass. aria-ref numbers get reassigned on every snapshot
+// even when nothing changed, so they're stripped before comparing — otherwise every
+// line would show as "changed" purely from ref renumbering, drowning out the real diff. ---
 
 function stripRefs(text) {
   return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
 }
 
-export async function diffSnapshots({ file1, file2 }) {
+export async function diffSnapshots(taskId, { ref, scope, frame } = {}) {
+  const prevPath = lastSnapshotPath.get(taskId);
+  if (!prevPath) {
+    const first = await takeSnapshot(taskId, { ref, scope, frame });
+    return { note: "No prior snapshot for this task yet — this snapshot is now the baseline for future diffs.", ...first };
+  }
+
+  const after = await takeSnapshot(taskId, { ref, scope, frame });
+  const newPath = after.path;
+
   try {
     const [a, b] = await Promise.all([
-      fs.promises.readFile(file1, "utf8"),
-      fs.promises.readFile(file2, "utf8"),
+      fs.promises.readFile(prevPath, "utf8"),
+      fs.promises.readFile(newPath, "utf8"),
     ]);
-    const tmpA = `${file1}.stripped.tmp`;
-    const tmpB = `${file2}.stripped.tmp`;
+    const tmpA = `${prevPath}.stripped.tmp`;
+    const tmpB = `${newPath}.stripped.tmp`;
     await Promise.all([
       fs.promises.writeFile(tmpA, stripRefs(a)),
       fs.promises.writeFile(tmpB, stripRefs(b)),
     ]);
     try {
       const { stdout } = await execFileAsync("diff", ["-u", tmpA, tmpB], { timeout: 5_000, maxBuffer: MAX_BUFFER });
-      return { stdout, return_code: 0 }; // identical
+      return { stdout, return_code: 0, path: newPath }; // identical
     } catch (e) {
-      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1 }; // has differences — normal, not an error
-      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1 };
+      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1, path: newPath }; // has differences — normal, not an error
+      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1, path: newPath };
     } finally {
       await Promise.all([fs.promises.unlink(tmpA).catch(() => {}), fs.promises.unlink(tmpB).catch(() => {})]);
     }

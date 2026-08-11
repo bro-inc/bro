@@ -1,0 +1,276 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import fs from "node:fs";
+import { chromium } from "playwright";
+import Browserbase from "@browserbasehq/sdk";
+
+const execFileAsync = promisify(execFile);
+
+const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
+const MAX_BUFFER = 1024 * 1024; // 1MB
+
+const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+
+// One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
+const pages = new Map();
+
+async function resolvePage(taskId) {
+  if (pages.has(taskId)) return pages.get(taskId);
+
+  // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
+  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session.
+  const browser = process.env.LOCAL_CDP_URL
+    ? await chromium.connectOverCDP(process.env.LOCAL_CDP_URL)
+    : await chromium.connectOverCDP((await bb.sessions.create({ projectId: process.env.BROWSERBASE_PROJECT_ID })).connectUrl);
+
+  const context = browser.contexts()[0];
+  const page = context.pages()[0] ?? (await context.newPage());
+  pages.set(taskId, page);
+  return page;
+}
+
+export async function closePage(taskId) {
+  const page = pages.get(taskId);
+  if (!page) return;
+  await page.context().browser()?.close().catch(() => {});
+  pages.delete(taskId);
+}
+
+// --- iframes: aria snapshots don't descend into them, so scoping into one needs a
+// separate root (FrameLocator) instead of a plain page.locator(...) chain. ---
+
+function resolveRoot(page, frame) {
+  return frame === undefined ? page : page.frameLocator("iframe").nth(frame);
+}
+
+// --- navigate: real Playwright goto, not exec_js's window.location.href = ... trick.
+// The exec_js version fires-and-forgets (doesn't await load), which is the direct
+// cause of the "page may still be loading, let me wait and retry" pattern seen
+// throughout every run. page.goto() actually waits. ---
+
+export async function navigateTo(taskId, { url, timeout = 15000 } = {}) {
+  const page = await resolvePage(taskId);
+  try {
+    await page.goto(url, { waitUntil: "load", timeout });
+    return { result: page.url() };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- snapshot: always persisted to disk (so `diff` always has a "before" file to
+// compare against), but small results are also returned inline — no reason to force
+// a snapshot+grep round trip for a 3-line scoped dialog. ---
+
+const INLINE_THRESHOLD = 1500; // chars
+
+export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  const locator = ref
+    ? root.locator(`aria-ref=${ref}`)
+    : scope === "body"
+      ? root.locator("body")
+      : root.locator("main").first();
+
+  const snap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
+    if (ref || scope === "body") throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : "body"}`);
+    return root.locator("body").ariaSnapshot({ mode: "ai" });
+  });
+
+  const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
+  await fs.promises.writeFile(path, snap);
+
+  // Aria snapshots show "- iframe" as an opaque leaf with no content. Report how many
+  // exist on the main page so the model knows it can re-snapshot with { frame: N }
+  // instead of assuming a stuck "iframe" line means the page is broken.
+  const iframes = frame === undefined ? await page.locator("iframe").count().catch(() => 0) : undefined;
+
+  const base = { path, bytes: Buffer.byteLength(snap), lines: snap.split("\n").length, ...(iframes ? { iframes } : {}) };
+  return Buffer.byteLength(snap) < INLINE_THRESHOLD ? { ...base, content: snap } : base;
+}
+
+// --- diff: compare two saved snapshot files, so "what changed after that click"
+// is a direct answer instead of re-grepping a whole new snapshot blind. aria-ref
+// numbers get reassigned on every snapshot even when nothing changed, so they're
+// stripped before comparing — otherwise every line would show as "changed" purely
+// from ref renumbering, drowning out the real diff. ---
+
+function stripRefs(text) {
+  return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
+}
+
+export async function diffSnapshots({ file1, file2 }) {
+  try {
+    const [a, b] = await Promise.all([
+      fs.promises.readFile(file1, "utf8"),
+      fs.promises.readFile(file2, "utf8"),
+    ]);
+    const tmpA = `${file1}.stripped.tmp`;
+    const tmpB = `${file2}.stripped.tmp`;
+    await Promise.all([
+      fs.promises.writeFile(tmpA, stripRefs(a)),
+      fs.promises.writeFile(tmpB, stripRefs(b)),
+    ]);
+    try {
+      const { stdout } = await execFileAsync("diff", ["-u", tmpA, tmpB], { timeout: 5_000, maxBuffer: MAX_BUFFER });
+      return { stdout, return_code: 0 }; // identical
+    } catch (e) {
+      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1 }; // has differences — normal, not an error
+      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1 };
+    } finally {
+      await Promise.all([fs.promises.unlink(tmpA).catch(() => {}), fs.promises.unlink(tmpB).catch(() => {})]);
+    }
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- grep: the only exploration primitive, execFile so there's no shell to inject through ---
+
+const ALLOWED_FLAGS = new Set(["-n", "-i", "-A", "-B", "-C", "-E", "-c", "-v"]);
+
+export async function runGrep({ pattern, file, flags = [] }) {
+  const badFlag = flags.find((f) => !ALLOWED_FLAGS.has(f.replace(/\d+$/, "")));
+  if (badFlag) return { stdout: "", stderr: `Flag not allowed: ${badFlag}`, return_code: 2 };
+
+  // Always extended regex — without -E, | + ? ( ) are literal chars (basic regex),
+  // which silently "finds nothing" instead of erroring, and is not what most patterns intend.
+  const grepFlags = flags.includes("-E") ? flags : ["-E", ...flags];
+
+  try {
+    const { stdout, stderr } = await execFileAsync("grep", [...grepFlags, pattern, file], {
+      cwd: SNAPSHOT_DIR,
+      timeout: 5_000,
+      maxBuffer: MAX_BUFFER,
+    });
+    return { stdout, stderr, return_code: 0 };
+  } catch (e) {
+    if (e.code === 1) return { stdout: "", stderr: "", return_code: 1 }; // no matches, not an error
+    return classifyError(e);
+  }
+}
+
+function classifyError(e) {
+  if (e.killed && e.signal === "SIGTERM") {
+    return { stdout: "", stderr: "grep timed out after 5s. Narrow the pattern or target a smaller file.", return_code: 124 };
+  }
+  if (e.code === "ERR_CHILD_PROCESS_STDOUT_MAXBUFFER" || /maxBuffer/i.test(e.message ?? "")) {
+    return {
+      stdout: "",
+      stderr: `Output exceeded ${MAX_BUFFER / 1024}KB and was discarded. Narrow the pattern.`,
+      return_code: 1,
+    };
+  }
+  if (e.code === "ENOENT") {
+    return { stdout: "", stderr: `File not found, or grep isn't installed.`, return_code: 127 };
+  }
+  if (e.signal) {
+    const SIGNUM = { SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGTERM: 15 };
+    const n = SIGNUM[e.signal];
+    return { stdout: "", stderr: `grep was killed by signal ${e.signal}.`, return_code: n ? 128 + n : 1 };
+  }
+  return { stdout: "", stderr: `Unexpected error: ${e.message ?? String(e)}`, return_code: 1 };
+}
+
+// --- exec_js: act on a ref via arbitrary JS, or page-level if no ref ---
+
+// `js` becomes a function body verbatim, and a function body never auto-returns its
+// last expression's value (unlike arrow-shorthand or a REPL). If the model wrote an
+// explicit `return`, trust it as-is. Otherwise, if it looks like a single bare
+// expression, auto-wrap it so reads like `document.cookie` or an IIFE's own result
+// come back instead of silently returning null.
+const STATEMENT_LEADING = /^(let|const|var|if|for|while|do|function|class|switch|try)\b/;
+
+// A naive `.includes(";")`/`.test(/\breturn\b/)` check misfires on a single IIFE call
+// like `(() => { ...; return x; })()` — that's one expression from the outer function's
+// point of view, but its body is full of semicolons and a nested `return` that never
+// escapes the inner closure. So scan for a semicolon or `return` at bracket depth 0
+// only (ignoring string/template contents), not anywhere in the string.
+function hasTopLevelSemicolonOrReturn(s) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") quote = c;
+    else if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth === 0 && c === ";") return true;
+    else if (depth === 0 && s.slice(i, i + 6) === "return" && !/[\w$]/.test(s[i - 1] ?? "") && !/[\w$]/.test(s[i + 6] ?? "")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Async so the model can write `await` directly instead of hand-rolling
+// setTimeout/Promise chains. evaluate() already unwraps a returned Promise
+// either way, so this doesn't change return-value behavior for sync bodies.
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+function buildFn(js, ...params) {
+  const trimmed = js.trim().replace(/;\s*$/, "");
+  const looksLikeSingleExpr = !hasTopLevelSemicolonOrReturn(trimmed) && !STATEMENT_LEADING.test(trimmed);
+  const body = looksLikeSingleExpr ? `return (${trimmed})` : js;
+  return new AsyncFunction(...params, body);
+}
+
+export async function execJs(taskId, { ref, js, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  try {
+    // Even for "page-level" JS (no ref), a FrameLocator has no bare .evaluate() —
+    // only element-scoped evaluate. Anchoring on :root still runs the code in that
+    // frame's own execution context, so document/window inside `js` resolve correctly.
+    const result = ref
+      ? await root.locator(`aria-ref=${ref}`).evaluate(buildFn(js, "el"), null, { timeout })
+      : frame === undefined
+        ? await page.evaluate(buildFn(js))
+        : await root.locator(":root").evaluate(buildFn(js, "el"), null, { timeout });
+    return { result: result ?? null };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- type: real keystrokes via CDP, not JS-dispatched synthetic events.
+// exec_js's el.dispatchEvent(...) always produces isTrusted:false events — some
+// widgets (autocomplete/typeahead especially) only respond to genuine input.
+// locator.pressSequentially / .press go through Input.dispatchKeyEvent, which is
+// indistinguishable from real hardware at the browser level. ---
+
+export async function typeText(taskId, { ref, text, pressEnter = false, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  try {
+    const locator = root.locator(`aria-ref=${ref}`);
+    await locator.click({ timeout }); // real click to focus, same trust concern as typing
+    await locator.pressSequentially(text, { delay: 30, timeout });
+    if (pressEnter) await locator.press("Enter", { timeout });
+    return { result: "typed" };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- click: same rationale as `type` — el.click() in exec_js is JS-dispatched
+// (isTrusted:false). locator.click() goes through CDP's real mouse-event path.
+// Use this for anything that gates on trusted input: purchase/submit/confirm
+// buttons are the highest-risk case, even though most plain UI clicks work fine
+// either way. ---
+
+export async function clickRef(taskId, { ref, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  try {
+    await root.locator(`aria-ref=${ref}`).click({ timeout });
+    return { result: "clicked" };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}

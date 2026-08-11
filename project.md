@@ -152,7 +152,9 @@ school email"), parked until after the base ships.
 - `wallet.js` — the encrypted store described above, plus the Luhn/expiry/CVV/zip
   validators.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
-  `askSecret` (masked, real TTY only), `askChoice` (numbered picker, always includes
+  `askSecret` (masked, real TTY only — `WALLET_UNMASKED=1` skips masking entirely for
+  testing with a fake card, falling straight through to `askPlain`), `askChoice` (numbered
+  picker, always includes
   "add new"/"cancel"), `askYesNo`, `collectNewCard` (the validated new-card flow). Reads
   all of piped/non-TTY stdin up front rather than calling `readline.question()`
   sequentially — a real Node quirk otherwise silently closes the interface between two

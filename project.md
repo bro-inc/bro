@@ -157,7 +157,14 @@ school email"), parked until after the base ships.
   all of piped/non-TTY stdin up front rather than calling `readline.question()`
   sequentially — a real Node quirk otherwise silently closes the interface between two
   calls on non-TTY input (hit directly during testing), unlike a real terminal session
-  which never sends early EOF.
+  which never sends early EOF. `askSecret`'s raw-mode keystroke reader iterates each
+  incoming chunk character by character rather than treating a whole chunk as one
+  keystroke — a real gap the piped-stdin test path never exercised (that hits the
+  non-TTY branch instead), only caught once a real terminal was used: pasting a card
+  number delivers the whole string, often with a trailing newline, as one multi-character
+  chunk, and treating that as a single "character" silently swallowed the paste with
+  nothing ever resolving. Verified directly against a simulated multi-character paste and
+  against normal one-keystroke-at-a-time typing/backspace, both correct.
 - `agent.js` — the tool-call loop against the configured provider, with console logging of
   every tool call and result (never the resolved secret value itself) so a run can be
   watched live in the terminal (`node agent.js "<prompt>"`). Tracks which card is active

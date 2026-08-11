@@ -57,27 +57,43 @@ export function askSecret(question) {
   return new Promise((resolve) => {
     process.stdout.write(question);
     let value = "";
+    let done = false;
     getRl().pause();
     stdin.setRawMode(true);
-    const onData = (char) => {
-      if (char === "\n" || char === "\r" || char === "") {
-        stdin.setRawMode(false);
-        stdin.removeListener("data", onData);
-        getRl().resume();
-        process.stdout.write("\n");
-        resolve(value);
-        return;
-      }
-      if (char === "") process.exit(130); // Ctrl+C
-      if (char === "" || char === "\b") {
-        if (value.length) {
-          value = value.slice(0, -1);
-          process.stdout.write("\b \b");
+    const finish = () => {
+      if (done) return;
+      done = true;
+      stdin.setRawMode(false);
+      stdin.removeListener("data", onData);
+      getRl().resume();
+      process.stdout.write("\n");
+      resolve(value);
+    };
+    // A 'data' event is not guaranteed to be exactly one keystroke — pasting a card number
+    // (very likely how this actually gets used) delivers the whole string, often with a
+    // trailing newline, as ONE multi-character chunk. Treating that whole chunk as a single
+    // character (the original bug here) meant a pasted value never matched any of the
+    // single-character comparisons below, silently absorbing it into `value` with nothing
+    // ever resolving — looked exactly like the prompt hanging after pressing enter. Iterate
+    // the chunk character by character instead.
+    const onData = (chunk) => {
+      for (const char of String(chunk)) {
+        if (done) return;
+        if (char === "\n" || char === "\r" || char === "") {
+          finish();
+          return; // ignore anything after enter in the same chunk
         }
-        return;
+        if (char === "") process.exit(130); // Ctrl+C
+        if (char === "" || char === "\b") {
+          if (value.length) {
+            value = value.slice(0, -1);
+            process.stdout.write("\b \b");
+          }
+          continue;
+        }
+        value += char;
+        process.stdout.write("*");
       }
-      value += char;
-      process.stdout.write("*");
     };
     stdin.on("data", onData);
   });

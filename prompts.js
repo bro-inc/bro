@@ -100,6 +100,11 @@ export async function askChoice(header, items, { addLabel, cancelLabel = "Cancel
     if (n === cancelIndex) return { cancelled: true };
     if (addIndex && n === addIndex) return { addNew: true };
     if (n >= 1 && n <= items.length) return { index: n - 1 };
+    // A real terminal will eventually give a valid answer, so looping is fine there. Piped/
+    // non-TTY input that's already run dry (askPlain returning "" forever past EOF) never
+    // will — retrying against it is an infinite loop, not a retry, so treat an empty answer
+    // on non-TTY input as a cancel instead of spinning forever.
+    if (!process.stdin.isTTY && answer === "") return { cancelled: true };
     console.log(`Enter a number 1-${cancelIndex}.`);
   }
 }

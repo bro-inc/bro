@@ -15,13 +15,14 @@
 //     method used across many sites, not scoped to one — that's why load_saved_card() exists
 //     as its own step instead of resolving a card off the current domain like a site login.
 //
-// `sites` entries also record how you sign into that site (`authMethod`), not just a
-// password: `"password"` (username/password pair, stored here) or `"google"` (no password
-// stored at all — see googleAccounts below). Google/Apple/Facebook OAuth is deferred: there's
-// no password field to intercept, and automating the OAuth handshake itself is out of scope
-// for now (agent.js tells the model to stop and ask instead). `googleAccounts` exists as a
-// place to name which linked identity a site should use once that's built, not wired to
-// anything yet.
+// `sites` entries also record how you sign into that site (`authMethod`, see
+// saveSiteAuthMethod) — a routing hint, not a gate. "Continue with Google"/"Sign in with
+// Apple"/whatever else a site's own buttons say is just clicked like any other UI element;
+// if that flow lands on a password field (on the provider's own domain, not this site), it's
+// a completely separate wallet entry, keyed and resolved the exact same way as any other
+// site's login. No fixed provider list anywhere in this file. Per-account keying (e.g. two
+// different Google accounts sharing the same accounts.google.com domain) is a known,
+// deliberately deferred gap — every `sites` entry today assumes one login per domain.
 
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
@@ -39,7 +40,7 @@ function deriveKey(masterKey) {
 }
 
 function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
-  if (!existsSync(WALLET_PATH)) return { sites: {}, cards: {}, googleAccounts: {} };
+  if (!existsSync(WALLET_PATH)) return { sites: {}, cards: {} };
   const key = deriveKey(masterKey);
   const raw = JSON.parse(readFileSync(WALLET_PATH, "utf8"));
   const iv = Buffer.from(raw.iv, "base64");
@@ -51,7 +52,6 @@ function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
   const store = JSON.parse(plaintext.toString("utf8"));
   store.sites ??= {};
   store.cards ??= {};
-  store.googleAccounts ??= {};
   return store;
 }
 
@@ -106,9 +106,18 @@ export function saveSiteField(site, field, value) {
   saveStore(store);
 }
 
-export function saveSiteGoogleAccount(site, googleAccountLabel) {
+// `authMethod` is a pure routing hint, not a gate — the literal button label the model read
+// off this site's own sign-in page (e.g. "Continue with Google", "Sign in with Apple", or
+// "password" for a plain email/password form). No fixed provider list: whatever string comes
+// back from the ask_user dropdown gets stored as-is, and next time the model matches it
+// against whatever's currently on the page itself rather than us validating/enumerating it.
+// Clicking through an OAuth provider from here on is just normal browsing — if a password
+// field shows up on whatever domain that flow lands on (the provider's own login page, not
+// this site), it's resolved by that page's own domain via saveSiteField/getSite as usual, a
+// completely separate wallet entry keyed on its own site.
+export function saveSiteAuthMethod(site, authMethod) {
   const store = loadStore();
-  store.sites[site] = { authMethod: "google", googleAccountLabel, savedAt: new Date().toISOString() };
+  store.sites[site] = { ...store.sites[site], authMethod, savedAt: new Date().toISOString() };
   saveStore(store);
 }
 
@@ -123,7 +132,6 @@ export function listSites() {
     site,
     authMethod: entry.authMethod,
     username: entry.username, // never the password
-    googleAccountLabel: entry.googleAccountLabel,
   }));
 }
 
@@ -222,17 +230,4 @@ export function validateZip(zip) {
     return { ok: false, error: "Zip should be 5 digits (or ZIP+4, e.g. 12345-6789)." };
   }
   return { ok: true };
-}
-
-// --- linked Google accounts: a place to name identities, not wired to anything yet.
-// See header comment — OAuth automation itself is deferred. ---
-
-export function listGoogleAccounts() {
-  return Object.keys(loadStore().googleAccounts);
-}
-
-export function saveGoogleAccount(label, data) {
-  const store = loadStore();
-  store.googleAccounts[label] = { ...data, linkedAt: new Date().toISOString() };
-  saveStore(store);
 }

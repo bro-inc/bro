@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
-import { siteKeyFromUrl, getSite, saveSiteField, listCards, getCard, saveCard } from "./wallet.js";
+import { siteKeyFromUrl, getSite, saveSiteField, saveSiteAuthMethod, listCards, getCard, saveCard } from "./wallet.js";
 import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
@@ -31,17 +31,6 @@ async function resolveOneSavedField(taskId, { ref, field }, log) {
     const url = await currentUrl(taskId);
     const site = siteKeyFromUrl(url);
     const entry = getSite(site);
-
-    if (entry?.authMethod === "google") {
-      return {
-        ref,
-        field,
-        ok: false,
-        error:
-          `${site} uses Google sign-in (linked account: ${entry.googleAccountLabel}). Automating Google's ` +
-          `own OAuth flow isn't supported yet — stop and report this back instead of guessing at it.`,
-      };
-    }
 
     // Resolved per field, not as a username+password pair — a progressive-disclosure login
     // form (email first, password only revealed after that's submitted) asks for these in two
@@ -120,19 +109,42 @@ async function resolveListSavedFields(taskId) {
     result: {
       site,
       login: entry
-        ? entry.authMethod === "google"
-          ? { authMethod: "google", googleAccountLabel: entry.googleAccountLabel }
-          : { authMethod: "password", fields: ["username", "password"] }
+        ? entry.authMethod === "password"
+          ? { authMethod: "password", fields: ["username", "password"] }
+          : { authMethod: entry.authMethod } // a routing hint, e.g. "Continue with Google" — click that same button, no fields to fill here
         : "nothing saved yet for this site — calling type_saved with username/password will prompt to save one",
       activeCard: active ? { label: active.label, fields: Object.keys(CARD_FIELDS) } : "no card loaded — call load_saved_card first",
     },
   };
 }
 
-async function resolveAskUser({ questions }) {
+// login_type_options, when present, means this call is deciding HOW to sign into the
+// current site, not asking something free-text. Renders a picker (never freeform — the
+// options are literal button labels read off the page, so the saved authMethod can never be
+// a typo or a sentence typed in the wrong field) instead of a plain-text prompt, and
+// auto-persists the pick as this site's authMethod (saveSiteAuthMethod) so it's not asked
+// again next run. "Email"/"password" normalizes to the literal string "password", the one
+// value type_saved actually checks for — anything else is stored exactly as shown on the
+// page and is purely a hint for which button to click, not a gate on anything.
+async function resolveAskUser(taskId, { questions = [], login_type_options } = {}) {
   const answers = [];
   for (const q of questions) answers.push(await askPlain(`\n${q}\n> `));
-  return { result: questions.map((q, i) => ({ question: q, answer: answers[i] })) };
+  const result = questions.map((q, i) => ({ question: q, answer: answers[i] }));
+
+  if (login_type_options?.length) {
+    const choice = await askChoice("How does the person want to sign in?", login_type_options);
+    if (choice.cancelled) {
+      result.push({ question: "sign-in method", answer: null, note: "cancelled — ask again or stop" });
+    } else {
+      const picked = login_type_options[choice.index];
+      const site = siteKeyFromUrl(await currentUrl(taskId));
+      const authMethod = /^(email|password|username)$/i.test(picked) ? "password" : picked;
+      saveSiteAuthMethod(site, authMethod);
+      result.push({ question: "sign-in method", answer: picked });
+    }
+  }
+
+  return { result };
 }
 
 async function resolveRequestConfirmation({ summary }) {
@@ -314,11 +326,21 @@ const tools = [
         "Ask the person running this task something you're missing to proceed (a quantity, a date, which option " +
         "they want, which of several linked accounts to use). Never invent a detail instead of asking, even a " +
         "realistic-looking one. Batch everything you're missing into one call as separate atomic questions rather " +
-        "than calling this repeatedly.",
+        "than calling this repeatedly. For deciding HOW to sign into a site (not a free-text question), use " +
+        "login_type_options instead of/alongside questions — pass the exact button labels visible on the page " +
+        "(e.g. [\"Continue with Google\", \"Continue with Apple\", \"Email\"]), shown as a picker rather than free " +
+        "text, and the choice is remembered for this site automatically (check list_saved_fields first — if a " +
+        "method is already saved, click that same button directly instead of asking again).",
       parameters: {
         type: "object",
-        properties: { questions: { type: "array", items: { type: "string" } } },
-        required: ["questions"],
+        properties: {
+          questions: { type: "array", items: { type: "string" } },
+          login_type_options: {
+            type: "array",
+            items: { type: "string" },
+            description: "The exact sign-in option labels read off the current page, if you're deciding how to log in",
+          },
+        },
       },
     },
   },
@@ -355,7 +377,7 @@ async function dispatch(taskId, name, args) {
   if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
   if (name === "list_saved_fields") return resolveListSavedFields(taskId);
-  if (name === "ask_user") return resolveAskUser(args);
+  if (name === "ask_user") return resolveAskUser(taskId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(args);
   return { error: `unknown tool: ${name}` };
 }
@@ -371,7 +393,7 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. Before calling type_saved for username/password on a site with no saved login, check whether the page also offers other sign-in methods (e.g. Google/Apple/Facebook). If it does and you don't already know which one is preferred, call ask_user first. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
+        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. Before calling type_saved on a site with no saved login, call list_saved_fields to check if a sign-in method is already known for this site. If not, and the page offers more than one way to sign in (email/password plus e.g. Google/Apple/Facebook), call ask_user with login_type_options set to the exact button labels shown, before touching any field — this remembers the choice for next time. 'Continue with Google/Apple/whatever' is not a dead end: click it like any other button, and if that flow lands on a password field (on the provider's own domain, not this site), use type_saved on it exactly as you would on this site's own form — it resolves independently per domain. An account picker showing an already-signed-in email is just a click, not a credential. Only stop and report back (or ask_user) when you hit something genuinely out-of-band that can't be clicked or typed through — an OTP/verification code, a CAPTCHA you can't solve. " +
         "Payment forms: if the checkout already shows an existing payment method on file (not one you just filled in) alongside an option to add a new one, call ask_user to ask whether to use that one or add a new payment method from the wallet, before deciding. If adding one from the wallet, call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },

@@ -57,43 +57,54 @@ into the next one (seen with Fandango's zip cookie carrying over between tasks).
 The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
 directly derives the encryption key — no per-user derivation yet). One encrypted file,
 `data/wallet/wallet.enc.json` (gitignored), AES-256-GCM, scrypt-derived key. Two
-namespaces: `sites` (keyed by domain — a login's `authMethod` is `"password"`, stored
-here, or `"google"`, a label pointing at a linked account that isn't wired to anything
-yet) and `cards` (keyed by a label you choose, since a card is reused across sites, not
-scoped to one). New cards are validated at entry (Luhn checksum, expiry not already past,
-CVV length matched to detected brand, zip format) the same way a password manager does —
-typo-catching only, not proof the card is real/active/funded. No `type="password"` guard
-on which fields `type_saved` will type into (removed by design — the risk direction is a
-page faking a field as a credential target, not the tool typing into the wrong one; a
-redaction pass in `takeSnapshot` still independently blanks any live
-`input[type="password"]` regardless of which tool touched it, as defense in depth on top
-of the tracked-ref redaction). `type_saved` resolves username/password independently per
-field, not as a pair — a progressive-disclosure login form (email first, password only
-revealed after that's submitted) asks for these across two separate calls on two different
-page states; each call only prompts for/saves the one field it's responsible for
-(`saveSiteField`, merged into whatever's already saved for that site), never forcing both
-up front.
+namespaces: `sites` (keyed by domain) and `cards` (keyed by a label you choose, since a
+card is reused across sites, not scoped to one). New cards are validated at entry (Luhn
+checksum, expiry not already past, CVV length matched to detected brand, zip format) the
+same way a password manager does — typo-catching only, not proof the card is real/active/
+funded. No `type="password"` guard on which fields `type_saved` will type into (removed by
+design — the risk direction is a page faking a field as a credential target, not the tool
+typing into the wrong one; a redaction pass in `takeSnapshot` still independently blanks
+any live `input[type="password"]` regardless of which tool touched it, as defense in depth
+on top of the tracked-ref redaction). `type_saved` resolves username/password
+independently per field, not as a pair — a progressive-disclosure login form (email first,
+password only revealed after that's submitted) asks for these across two separate calls on
+two different page states; each call only prompts for/saves the one field it's responsible
+for (`saveSiteField`, merged into whatever's already saved for that site), never forcing
+both up front.
 
-Before ever calling `type_saved` for username/password on a site with no saved login, the
-system prompt tells the model to check whether the page also offers other sign-in methods
-(Google/Apple/Facebook) and call `ask_user` first if so, rather than defaulting to
-email/password just because that's the field it happened to see — verified live against a
-page offering all four: it asked which one before touching any field. No code-level gate
-backs this up (e.g. a y/n confirmation in the terminal before the first-ever prompt) — this
-is a deliberate bet that the prompt instruction alone is enough, not a gap that's been
-missed. Same pattern applied to payment: the prompt tells the model to `ask_user` whether
-to use an already-on-file payment method or add one from the wallet, if the checkout shows
-both, before calling `load_saved_card`.
+Google/Apple/Facebook sign-in is **not** treated as unsupported — "Continue with Google" is
+just a button, clicked like any other. If that flow lands on a password field, it's on the
+provider's own domain (e.g. `accounts.google.com`), which resolves as a completely separate
+`sites` entry via the same domain-keyed mechanism as any other login — a Google password is
+just another wallet entry, no Browserbase-Context-linking or OAuth-specific machinery
+needed. An account picker showing an already-signed-in email is a click, not a credential.
+The only real stop condition is something genuinely out-of-band that can't be clicked or
+typed through — an OTP/verification code, a CAPTCHA. Each `sites` entry carries an
+`authMethod` — a pure routing hint (the literal button label read off the page, e.g.
+`"Continue with Google"`, or `"password"` for a plain email/password form), never a gate,
+and never drawn from a fixed provider list: `ask_user`'s `login_type_options` (see below)
+persists whatever exact label was on the page via `saveSiteAuthMethod`, and next run the
+model matches that string against whatever's currently on screen itself.
 
-Deferred, not forgotten: Google/Apple/Facebook OAuth automation (no password field to
-intercept; `type_saved` tells the model to stop and report instead of guessing) — the
-`WalletUpdates` branch on `imaginary-friends` already prototyped the intended shape
-(a dedicated Browserbase Context per linked Google account, a human authenticates it once
-via the live-view URL, the persisted session becomes the credential from then on — no
-Google password ever stored) but that's Browserbase-specific and not ported here yet,
-since this repo is being validated locally first. Multi-account routing (e.g. "check my
-school Gmail" picking the right linked account from task intent, not a fixed per-site
-mapping) is explicitly parked until after the base ships.
+`ask_user` doubles as the sign-in-method picker via an optional `login_type_options` field
+— when a site's login page offers more than one way in and no method is saved yet, passing
+the exact button labels renders a numbered picker (never freeform, so the saved authMethod
+can't end up as a typo or a misdirected sentence — an earlier real failure: a live DoorDash
+run had the model default straight to email/password without ever considering the visible
+Google/Facebook/Apple options, and separately, the terminal's plain-text prompt would have
+silently accepted "continue with google for me" as a literal username had the run
+continued) and auto-persists the pick, so it's asked once per site, not every run —
+verified live: first run asked and saved "Continue with Google," a second run against the
+same site matched that saved hint against the live page and skipped the question entirely.
+Same `ask_user`-before-deciding pattern applies to payment: if a checkout already shows an
+existing payment method on file, the prompt tells the model to ask which one to use before
+calling `load_saved_card`.
+
+Deliberately deferred: per-account keying. Every `sites` entry assumes one login per
+domain, which breaks down if someone has two Google accounts — `accounts.google.com` can
+only hold one saved credential today, not one per email. Real gap, but additive later, not
+a blocker — same category as multi-account Gmail routing from task intent ("check my
+school email"), parked until after the base ships.
 
 ## Architecture
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,

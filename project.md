@@ -19,11 +19,18 @@ exist in `tools.js` but are intentionally not wired into `agent.js` as model-fac
 sites that reject purely-synthetic single-event input. `typeText`'s real-keystroke path is
 reused internally by the credential/card tools below, where trusted input matters more.
 
-Five more tools handle logins, payments, and human-in-the-loop gates: `type_saved({ref,
-field})` types a saved credential/card value straight into a field via real keystrokes —
-the value never becomes a string the model wrote or read, and the field is redacted in
-every later snapshot. `load_saved_card()` always shows a picker (even with one card saved,
-or none) so a card can be selected, added, or the flow cancelled, before any card field is
+Five more tools handle logins, payments, and human-in-the-loop gates: `type_saved({fields:
+[{ref, field}, ...]})` takes one or more `{ref, field}` pairs in a single call (a batch of
+one is just one) and types each saved credential/card value straight into its field via
+real keystrokes — the value never becomes a string the model wrote or read, and each field
+is redacted in every later snapshot. Real keystrokes are inherently sequential/per-element
+(no such thing as one trusted browser operation that fills 8 fields at once), so batching
+only collapses the tool-call round trip, not the underlying keystrokes — it still does N
+real click+type operations, just from one model turn instead of N. Returns a per-field
+ok/error outcome rather than failing the whole call on the first miss, so a stale ref or a
+popup stealing focus only needs that one field re-snapshotted and retried, not the whole
+form re-typed. `load_saved_card()` always shows a picker (even with one card saved, or
+none) so a card can be selected, added, or the flow cancelled, before any card field is
 used. `list_saved_fields()` is a discovery call so the model doesn't have to guess what's
 saved. `ask_user({questions})` asks a batch of plain-text questions in the terminal.
 `request_confirmation({summary})` is a general pre-commit gate (Book/Pay/Submit/Confirm/
@@ -76,11 +83,20 @@ mapping) is explicitly parked until after the base ships.
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,
   `typeText`, `clickRef`, `typeSecret` (real-keystroke path for wallet-resolved values,
   marks the ref sensitive), `currentUrl`, and browser session lifecycle (one Playwright
-  page per taskId, closed when the task finishes). `takeSnapshot` redacts before returning:
-  any ref marked sensitive via `typeSecret`, plus any ref that resolves live to a real
-  `input[type="password"]` regardless of who typed into it — confirmed directly against
-  Playwright's `ariaSnapshot`, which returns live input values verbatim (dots/masking are
-  a rendering-only browser affordance the accessibility tree ignores).
+  page per taskId, closed when the task finishes). `takeSnapshot` redacts before returning.
+  Primary path: any ref marked sensitive via `typeSecret` — matched on the ref alone, not on
+  the line's accessible role, so a field the wallet filled is redacted no matter what role
+  the page happens to expose it under (a real bug initially: the redaction regex required
+  the line to say "textbox"/"searchbox" before even checking if the ref was tracked, so a
+  card field rendered under a different role, e.g. a custom `combobox`-styled input, silently
+  skipped redaction — caught by testing that exact case, not by inspection). Backstop path:
+  any ref that resolves live to a real `input[type="password"]` regardless of who typed into
+  it — confirmed directly against Playwright's `ariaSnapshot`, which returns live input
+  values verbatim (dots/masking are a rendering-only browser affordance the accessibility
+  tree ignores). The line-matching regex uses `[^\n]*`/`[ \t]*` rather than `.`/`\s*` — `\s`
+  matches newlines, which let a parent line with no value of its own (e.g. a plain container
+  marker ending in `:`) swallow the entire next line, including its own ref, into what looked
+  like the first line's "value" — also caught by testing, not by inspection.
 - `wallet.js` — the encrypted store described above, plus the Luhn/expiry/CVV/zip
   validators.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,

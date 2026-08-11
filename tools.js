@@ -86,23 +86,38 @@ const INLINE_THRESHOLD = 1500; // chars
 // captured" without the model having to track and pass two file paths itself.
 const lastSnapshotPath = new Map();
 
-// Strips the value off any textbox/searchbox line whose ref either (a) is tracked as
-// sensitive for this task (the wallet typed a secret into it — see markRefSensitive) or (b)
-// resolves right now to a real <input type="password">, checked live off the DOM rather than
-// trusted from the snapshot text itself (a page can't fake type="password", only the browser
-// grants it). (b) is defense in depth for anything the wallet didn't type — browser
-// autofill, a password the model guessed itself against instructions, whatever — so a
-// password's plaintext is never one snapshot call away from landing in the model's context,
-// confirmed directly against ariaSnapshot: it returns live input values verbatim, dots and
-// masking are a rendering-only browser affordance that the accessibility tree ignores.
+// Strips the value off any line showing `[ref=eN]: value` where eN is either (a) tracked as
+// sensitive for this task — the wallet typed a secret into it via type_saved, see
+// markRefSensitive — or (b) resolves right now to a real <input type="password">, checked
+// live off the DOM rather than trusted from the snapshot text itself (a page can't fake
+// type="password", only the browser grants it).
+//
+// (a) is the primary path and matches on ref alone, not on the line's accessible role —
+// every field type_saved has ever typed into (username, password, card-number, cvv,
+// expiry, name, zip) gets caught here regardless of what role the page happens to expose it
+// under. (b) is only a backstop for whatever the wallet never touched — browser autofill, a
+// password the model guessed itself against instructions — so it's fine for that check to
+// stay scoped to textbox/searchbox-shaped lines, since nothing else is a plausible password
+// input anyway. Confirmed directly against ariaSnapshot: it returns live input values
+// verbatim, dots/masking are a rendering-only browser affordance the accessibility tree
+// ignores, so without this a wallet-typed credential would round-trip straight back into
+// the model's context on the very next snapshot/diff call.
 async function redactSnapshot(root, taskId, snap) {
-  const lineRefs = [...snap.matchAll(/^(.*textbox|.*searchbox)(.*)\[ref=([a-z0-9]+)\]:\s*(.*)$/gm)];
-  if (lineRefs.length === 0) return snap;
-
   const tracked = sensitiveRefs.get(taskId) ?? new Set();
+  // [^\n]* everywhere, and [ \t]* (not \s*) after the colon — \s matches newlines too, which
+  // let a parent line with no value of its own (e.g. "- generic [ref=f1e1]:", just a
+  // container marker) swallow the *entire next line*, including its [ref=...], into what
+  // this regex thought was line 1's "value". That silently skipped the next ref from ever
+  // being checked at all — caught by testing a field rendered under a role other than
+  // textbox/searchbox next to another field, not by inspection.
+  const allRefLines = [...snap.matchAll(/^([^\n]*)\[ref=([a-z0-9]+)\](:[ \t]*[^\n]*)?$/gm)];
+  if (allRefLines.length === 0) return snap;
+
   const checks = await Promise.all(
-    lineRefs.map(async ([, , , ref]) => {
+    allRefLines.map(async ([fullLine, , ref, valuePart]) => {
+      if (!valuePart) return false; // nothing shown for this ref — nothing to redact
       if (tracked.has(ref)) return true;
+      if (!/\btextbox\b|\bsearchbox\b/.test(fullLine)) return false; // (b) only makes sense for input-shaped lines
       return root
         .locator(`aria-ref=${ref}`)
         .evaluate((el) => el.type === "password")
@@ -111,9 +126,9 @@ async function redactSnapshot(root, taskId, snap) {
   );
 
   let out = snap;
-  lineRefs.forEach(([fullLine, prefix, mid], i) => {
+  allRefLines.forEach(([fullLine, prefix, ref], i) => {
     if (!checks[i]) return;
-    out = out.replace(fullLine, `${prefix}${mid}[ref=${lineRefs[i][3]}]: [hidden — credential]`);
+    out = out.replace(fullLine, `${prefix}[ref=${ref}]: [hidden — credential]`);
   });
   return out;
 }

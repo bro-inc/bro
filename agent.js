@@ -22,14 +22,23 @@ const CARD_FIELDS = {
 // lookup below, which resolves off the current page's domain automatically.
 const activeCard = new Map();
 
-async function resolveTypeSaved(taskId, { ref, field }, log) {
+// Resolves one { ref, field } pair. Real keystrokes are inherently sequential/per-element —
+// there's no such thing as one trusted browser operation that types into 8 fields at once —
+// so type_saved (below) just calls this once per pair in a loop; batching only collapses the
+// *tool-call* round trip, not the underlying keystrokes.
+async function resolveOneSavedField(taskId, { ref, field }, siteCache, log) {
   if (field === "username" || field === "password") {
     const url = await currentUrl(taskId);
     const site = siteKeyFromUrl(url);
-    let entry = getSite(site);
+    // Cached across pairs within the same type_saved call so a batch asking for both
+    // username and password on a first-ever visit only prompts/saves once, not twice.
+    let entry = siteCache.site === site ? siteCache.entry : getSite(site);
 
     if (entry?.authMethod === "google") {
       return {
+        ref,
+        field,
+        ok: false,
         error:
           `${site} uses Google sign-in (linked account: ${entry.googleAccountLabel}). Automating Google's ` +
           `own OAuth flow isn't supported yet — stop and report this back instead of guessing at it.`,
@@ -43,21 +52,41 @@ async function resolveTypeSaved(taskId, { ref, field }, log) {
       saveSiteCredential(site, { username, password });
       entry = { username, password };
     }
+    siteCache.site = site;
+    siteCache.entry = entry;
 
     const value = field === "username" ? entry.username : entry.password;
-    return typeSecret(taskId, { ref, value }).then((r) => (r.error ? r : { result: `Typed saved ${field} for ${site}.` }));
+    const r = await typeSecret(taskId, { ref, value });
+    return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
   }
 
   const prop = CARD_FIELDS[field];
   if (!prop) {
-    return { error: `Unknown field "${field}". Valid fields: username, password, ${Object.keys(CARD_FIELDS).join(", ")}.` };
+    return { ref, field, ok: false, error: `Unknown field "${field}". Valid: username, password, ${Object.keys(CARD_FIELDS).join(", ")}.` };
   }
   const active = activeCard.get(taskId);
-  if (!active) return { error: "No card loaded — call load_saved_card first." };
+  if (!active) return { ref, field, ok: false, error: "No card loaded — call load_saved_card first." };
 
-  return typeSecret(taskId, { ref, value: active.card[prop] }).then((r) =>
-    r.error ? r : { result: `Typed saved ${field} for card "${active.label}".` },
-  );
+  const r = await typeSecret(taskId, { ref, value: active.card[prop] });
+  return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
+}
+
+// One tool call for one field or many — a batch of one is just one. Runs each pair
+// sequentially (real click+type per field) and always returns a per-field outcome instead of
+// failing the whole call on the first miss, so the model can re-snapshot and retry only
+// whichever fields actually failed (a stale ref, a validation popup that stole focus) rather
+// than re-typing everything.
+async function resolveTypeSaved(taskId, { fields }, log) {
+  const siteCache = {};
+  const results = [];
+  for (const pair of fields) {
+    try {
+      results.push(await resolveOneSavedField(taskId, pair, siteCache, log));
+    } catch (e) {
+      results.push({ ref: pair.ref, field: pair.field, ok: false, error: String(e.message ?? e) });
+    }
+  }
+  return { result: results };
 }
 
 // Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
@@ -74,14 +103,14 @@ async function resolveLoadSavedCard(taskId) {
     saveCard(label, card);
     activeCard.set(taskId, { label, card });
     return {
-      result: `Added and loaded card "${label}". Use type_saved with field one of: ${Object.keys(CARD_FIELDS).join(", ")}.`,
+      result: `Added and loaded card "${label}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
     };
   }
 
   const picked = cards[choice.index];
   activeCard.set(taskId, { label: picked.label, card: getCard(picked.label) });
   return {
-    result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved with field one of: ${Object.keys(CARD_FIELDS).join(", ")}.`,
+    result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
   };
 }
 
@@ -227,22 +256,34 @@ const tools = [
     function: {
       name: "type_saved",
       description:
-        "Types a saved credential/card value into the field at `ref` — real keystrokes, and the value never appears " +
-        "in your context or in any log. Never guess or type a username/password/card field yourself; always use this " +
-        "instead. For 'username'/'password', resolves against whatever's saved for the current page's domain (asks " +
-        "in the terminal and saves it if nothing's saved yet). For card fields, resolves against whichever card " +
-        "load_saved_card most recently loaded — call that first, on any page with a payment/card form, before using " +
-        "a card field here. Call list_saved_fields first if you're unsure what's available.",
+        "Types one or more saved credential/card values into their fields — real keystrokes, and no value ever " +
+        "appears in your context or in any log. Never guess or type a username/password/card field yourself; " +
+        "always use this instead. Pass every field you need to fill in one call (e.g. all 6 card fields at once) " +
+        "rather than calling this repeatedly — each is still typed as its own real keystroke sequence, this just " +
+        "saves round trips. Returns a per-field ok/error outcome; re-snapshot and retry only the ones that failed, " +
+        "don't re-type ones that already succeeded. For 'username'/'password', resolves against whatever's saved " +
+        "for the current page's domain (asks in the terminal and saves it if nothing's saved yet). For card " +
+        "fields, resolves against whichever card load_saved_card most recently loaded — call that first, on any " +
+        "page with a payment/card form. Call list_saved_fields first if you're unsure what's available.",
       parameters: {
         type: "object",
         properties: {
-          ref: { type: "string", description: "Ref of the input field, from a snapshot" },
-          field: {
-            type: "string",
-            enum: ["username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
+          fields: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                ref: { type: "string", description: "Ref of the input field, from a snapshot" },
+                field: {
+                  type: "string",
+                  enum: ["username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
+                },
+              },
+              required: ["ref", "field"],
+            },
           },
         },
-        required: ["ref", "field"],
+        required: ["fields"],
       },
     },
   },
@@ -332,8 +373,8 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({ref, field}) instead; it resolves the real value out-of-band and the field will show as redacted afterward. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
-        "Payment forms: call load_saved_card before using any card field, then type_saved for card-number/expiry-month/expiry-year/cvv/name/zip the same way. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
+        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
+        "Payment forms: call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },
     { role: "user", content: userPrompt },

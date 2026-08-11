@@ -65,12 +65,22 @@ funded. No `type="password"` guard on which fields `type_saved` will type into (
 design — the risk direction is a page faking a field as a credential target, not the tool
 typing into the wrong one; a redaction pass in `takeSnapshot` still independently blanks
 any live `input[type="password"]` regardless of which tool touched it, as defense in depth
-on top of the tracked-ref redaction). `type_saved` resolves username/password
-independently per field, not as a pair — a progressive-disclosure login form (email first,
-password only revealed after that's submitted) asks for these across two separate calls on
-two different page states; each call only prompts for/saves the one field it's responsible
-for (`saveSiteField`, merged into whatever's already saved for that site), never forcing
-both up front.
+on top of the tracked-ref redaction).
+
+`type_saved` never prompts a human itself — it's pure resolve-and-type, and errors telling
+the model which tool to call first if a field isn't saved yet. Asking for a missing
+credential lives entirely in `ask_user`'s `secret_fields` option (an array of field names —
+`username`/`password`, same names `type_saved` uses): collects and saves whichever aren't
+already saved for the current site, masked input, skips silently if already there, and
+returns only ok/error per field — the value itself is never returned to the model. This
+also resolves username/password independently per field, not as a pair — a
+progressive-disclosure login form (email first, password only revealed after that's
+submitted) asks for these across two separate `ask_user` calls on two different page
+states; each call only collects/saves the field it's responsible for (`saveSiteField`,
+merged into whatever's already saved for that site), never forcing both up front. Verified
+live: `list_saved_fields` reports nothing saved, `ask_user({secret_fields:
+["username","password"]})` collects and saves both (returning only `ok: true`, no values),
+then `type_saved` fills both fields having never itself touched the terminal.
 
 Google/Apple/Facebook sign-in is **not** treated as unsupported — "Continue with Google" is
 just a button, clicked like any other. If that flow lands on a password field, it's on the
@@ -98,7 +108,10 @@ verified live: first run asked and saved "Continue with Google," a second run ag
 same site matched that saved hint against the live page and skipped the question entirely.
 Same `ask_user`-before-deciding pattern applies to payment: if a checkout already shows an
 existing payment method on file, the prompt tells the model to ask which one to use before
-calling `load_saved_card`.
+calling `load_saved_card`. One-time codes (email/SMS OTP, e.g. DoorDash's email-only sign-in)
+are never resolved via the wallet at all, even on a site with a saved login method — the
+prompt tells the model to always `ask_user` (plain question, not `secret_fields`) for those,
+fresh, every time, since they're single-use and there's nothing to save.
 
 Deliberately deferred: per-account keying. Every `sites` entry assumes one login per
 domain, which breaks down if someone has two Google accounts — `accounts.google.com` can

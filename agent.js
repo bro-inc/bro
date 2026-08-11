@@ -26,22 +26,20 @@ const activeCard = new Map();
 // there's no such thing as one trusted browser operation that types into 8 fields at once —
 // so type_saved (below) just calls this once per pair in a loop; batching only collapses the
 // *tool-call* round trip, not the underlying keystrokes.
-async function resolveOneSavedField(taskId, { ref, field }, log) {
+//
+// Pure resolve-and-type — never itself prompts a human. Asking for a missing secret belongs
+// to ask_user's secret_fields (below), the one place a human ever gets interrupted, not
+// buried as a side effect inside what's supposed to be a typing tool. If nothing's saved,
+// this just errors and tells the model which tool to call first.
+async function resolveOneSavedField(taskId, { ref, field }) {
   if (field === "username" || field === "password") {
     const url = await currentUrl(taskId);
     const site = siteKeyFromUrl(url);
     const entry = getSite(site);
 
-    // Resolved per field, not as a username+password pair — a progressive-disclosure login
-    // form (email first, password only revealed after that's submitted) asks for these in two
-    // separate type_saved calls on two different page states, not one. Each call only prompts
-    // for/saves the one field it's actually responsible for, merged into whatever's already
-    // saved for this site (saveSiteField), rather than demanding both up front.
-    let value = entry?.[field];
+    const value = entry?.[field];
     if (value == null) {
-      log("wallet", `No saved ${field} for ${site} — prompting in terminal`);
-      value = field === "username" ? await askPlain(`\nNo saved login for ${site}. Username/email: `) : await askSecret("Password: ");
-      saveSiteField(site, field, value);
+      return { ref, field, ok: false, error: `No saved ${field} for ${site} — call ask_user with secret_fields: ["${field}"] first.` };
     }
 
     const r = await typeSecret(taskId, { ref, value });
@@ -64,11 +62,11 @@ async function resolveOneSavedField(taskId, { ref, field }, log) {
 // failing the whole call on the first miss, so the model can re-snapshot and retry only
 // whichever fields actually failed (a stale ref, a validation popup that stole focus) rather
 // than re-typing everything.
-async function resolveTypeSaved(taskId, { fields }, log) {
+async function resolveTypeSaved(taskId, { fields }) {
   const results = [];
   for (const pair of fields) {
     try {
-      results.push(await resolveOneSavedField(taskId, pair, log));
+      results.push(await resolveOneSavedField(taskId, pair));
     } catch (e) {
       results.push({ ref: pair.ref, field: pair.field, ok: false, error: String(e.message ?? e) });
     }
@@ -101,6 +99,11 @@ async function resolveLoadSavedCard(taskId) {
   };
 }
 
+// Reports raw facts, no interpretation — whatever authMethod label is on file (if any) and
+// whether a username/password value actually exists, separately. The model combines these
+// itself (e.g. authMethod not set but a username IS saved -> likely an email+one-time-code
+// site rather than a real password login) rather than this code pre-deciding what any
+// combination means.
 async function resolveListSavedFields(taskId) {
   const site = siteKeyFromUrl(await currentUrl(taskId));
   const entry = getSite(site);
@@ -109,24 +112,25 @@ async function resolveListSavedFields(taskId) {
     result: {
       site,
       login: entry
-        ? entry.authMethod === "password"
-          ? { authMethod: "password", fields: ["username", "password"] }
-          : { authMethod: entry.authMethod } // a routing hint, e.g. "Continue with Google" — click that same button, no fields to fill here
-        : "nothing saved yet for this site — calling type_saved with username/password will prompt to save one",
+        ? { authMethod: entry.authMethod ?? null, savedUsername: entry.username != null, savedPassword: entry.password != null }
+        : "nothing saved yet for this site",
       activeCard: active ? { label: active.label, fields: Object.keys(CARD_FIELDS) } : "no card loaded — call load_saved_card first",
     },
   };
 }
 
-// login_type_options, when present, means this call is deciding HOW to sign into the
-// current site, not asking something free-text. Renders a picker (never freeform — the
-// options are literal button labels read off the page, so the saved authMethod can never be
-// a typo or a sentence typed in the wrong field) instead of a plain-text prompt, and
-// auto-persists the pick as this site's authMethod (saveSiteAuthMethod) so it's not asked
-// again next run. "Email"/"password" normalizes to the literal string "password", the one
-// value type_saved actually checks for — anything else is stored exactly as shown on the
-// page and is purely a hint for which button to click, not a gate on anything.
-async function resolveAskUser(taskId, { questions = [], login_type_options } = {}) {
+// login_type_options: deciding HOW to sign into the current site, not asking something
+// free-text. Renders a picker (never freeform — the options are literal button labels read
+// off the page, so the saved authMethod can never be a typo or a sentence typed in the wrong
+// field) and auto-persists the pick verbatim (saveSiteAuthMethod) so it's not asked again
+// next run — stored as-is, no normalization or guessing at what the label implies.
+//
+// secret_fields: the one place a human ever gets interrupted for a credential. Collects and
+// saves whichever named fields (same names type_saved uses) aren't already saved for the
+// current site — masked input for password, skipped silently if already saved — and returns
+// only ok/error per field, never the value. type_saved never prompts on its own; this is
+// what it tells the model to call first when something's missing.
+async function resolveAskUser(taskId, { questions = [], login_type_options, secret_fields } = {}) {
   const answers = [];
   for (const q of questions) answers.push(await askPlain(`\n${q}\n> `));
   const result = questions.map((q, i) => ({ question: q, answer: answers[i] }));
@@ -138,9 +142,22 @@ async function resolveAskUser(taskId, { questions = [], login_type_options } = {
     } else {
       const picked = login_type_options[choice.index];
       const site = siteKeyFromUrl(await currentUrl(taskId));
-      const authMethod = /^(email|password|username)$/i.test(picked) ? "password" : picked;
-      saveSiteAuthMethod(site, authMethod);
+      saveSiteAuthMethod(site, picked);
       result.push({ question: "sign-in method", answer: picked });
+    }
+  }
+
+  if (secret_fields?.length) {
+    const site = siteKeyFromUrl(await currentUrl(taskId));
+    const entry = getSite(site);
+    for (const field of secret_fields) {
+      if (entry?.[field] != null) {
+        result.push({ field, ok: true, note: "already saved" });
+        continue;
+      }
+      const value = field === "password" ? await askSecret(`\nPassword for ${site}: `) : await askPlain(`\nNo saved ${field} for ${site}. Value: `);
+      saveSiteField(site, field, value);
+      result.push({ field, ok: true });
     }
   }
 
@@ -330,7 +347,10 @@ const tools = [
         "login_type_options instead of/alongside questions — pass the exact button labels visible on the page " +
         "(e.g. [\"Continue with Google\", \"Continue with Apple\", \"Email\"]), shown as a picker rather than free " +
         "text, and the choice is remembered for this site automatically (check list_saved_fields first — if a " +
-        "method is already saved, click that same button directly instead of asking again).",
+        "method is already saved, click that same button directly instead of asking again). For a missing " +
+        "credential, use secret_fields instead — e.g. [\"username\", \"password\"] — never questions; this is how " +
+        "you get type_saved something to work with when it errors saying nothing's saved yet. Masked, saved for " +
+        "next time, and the value is never returned to you.",
       parameters: {
         type: "object",
         properties: {
@@ -339,6 +359,11 @@ const tools = [
             type: "array",
             items: { type: "string" },
             description: "The exact sign-in option labels read off the current page, if you're deciding how to log in",
+          },
+          secret_fields: {
+            type: "array",
+            items: { type: "string", enum: ["username", "password"] },
+            description: "Fields to collect and save for the current site if not already saved — call this when type_saved errors saying nothing's saved",
           },
         },
       },
@@ -393,7 +418,7 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead — pass both username and password in one call if both fields are visible; it resolves the real values out-of-band and each field will show as redacted afterward. Before calling type_saved on a site with no saved login, call list_saved_fields to check if a sign-in method is already known for this site. If not, and the page offers more than one way to sign in (email/password plus e.g. Google/Apple/Facebook), call ask_user with login_type_options set to the exact button labels shown, before touching any field — this remembers the choice for next time. 'Continue with Google/Apple/whatever' is not a dead end: click it like any other button, and if that flow lands on a password field (on the provider's own domain, not this site), use type_saved on it exactly as you would on this site's own form — it resolves independently per domain. An account picker showing an already-signed-in email is just a click, not a credential. Only stop and report back (or ask_user) when you hit something genuinely out-of-band that can't be clicked or typed through — an OTP/verification code, a CAPTCHA you can't solve. " +
+        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead. It never prompts on its own — if it errors saying nothing's saved for a field, call ask_user with secret_fields set to that field name, then retry type_saved. Before calling type_saved on a site with no saved login, call list_saved_fields to check if a sign-in method is already known for this site. If not, and the page offers more than one way to sign in (email/password plus e.g. Google/Apple/Facebook), call ask_user with login_type_options set to the exact button labels shown, before touching any field — this remembers the choice for next time. 'Continue with Google/Apple/whatever' is not a dead end: click it like any other button, and if that flow lands on a password field (on the provider's own domain, not this site), use type_saved on it exactly as you would on this site's own form — it resolves independently per domain. An account picker showing an already-signed-in email is just a click, not a credential. Only stop and report back (or ask_user) when you hit something genuinely out-of-band that can't be clicked or typed through — an OTP/verification code, a CAPTCHA you can't solve. Never call type_saved for a one-time code/verification field, even if a login method is saved for this site — always ask_user (plain questions, not secret_fields) for that, fresh, every time, since it's single-use. " +
         "Payment forms: if the checkout already shows an existing payment method on file (not one you just filled in) alongside an option to add a new one, call ask_user to ask whether to use that one or add a new payment method from the wallet, before deciding. If adding one from the wallet, call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },

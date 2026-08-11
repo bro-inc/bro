@@ -48,14 +48,15 @@ export function askPlain(question) {
   return new Promise((resolve) => getRl().question(question, (answer) => resolve(answer.trim())));
 }
 
-// Masked input, real TTY only — readline has no built-in hidden-input mode, so this reads
-// raw keystrokes itself and echoes '*' instead of the real character. WALLET_UNMASKED=1
-// (for local testing with a throwaway fake card/password, never a real one) skips the
-// masking entirely and just falls back to plain visible input — also sidesteps the raw-mode
-// keystroke reader altogether, so it's fine even where that has rough edges.
+// Plain visible input by default — same validation/retry behavior as always, just no
+// asterisk masking, and it sidesteps the raw-mode keystroke reader below entirely (that path
+// has had real rough edges — a paste being silently swallowed, chiefly). Set
+// WALLET_MASK_SECRETS=1 to opt back into masked input (readline has no built-in hidden-input
+// mode, so that path reads raw keystrokes itself and echoes '*' instead of the real
+// character) if that's ever worth it again for a real card/password over someone's shoulder.
 export function askSecret(question) {
   const stdin = process.stdin;
-  if (!stdin.isTTY || process.env.WALLET_UNMASKED === "1") return askPlain(question);
+  if (!stdin.isTTY || process.env.WALLET_MASK_SECRETS !== "1") return askPlain(question);
 
   return new Promise((resolve) => {
     process.stdout.write(question);

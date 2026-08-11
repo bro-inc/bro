@@ -3,3 +3,4 @@ node_modules/
 snapshots/*.txt
 chrome-profile-copy/
 *.log
+data/wallet/

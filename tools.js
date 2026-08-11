@@ -14,6 +14,17 @@ const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
 
+// Refs the wallet has typed a secret into this task, e.g. after type_saved({ ref: "e6",
+// field: "password" }). takeSnapshot strips these on every future read — see the redaction
+// pass below. Never cleared mid-task (a ref that held a secret once stays redacted even if
+// the page's own JS mutates that field later) and dropped entirely when the task's page closes.
+const sensitiveRefs = new Map();
+
+export function markRefSensitive(taskId, ref) {
+  if (!sensitiveRefs.has(taskId)) sensitiveRefs.set(taskId, new Set());
+  sensitiveRefs.get(taskId).add(ref);
+}
+
 async function resolvePage(taskId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
@@ -29,9 +40,15 @@ async function resolvePage(taskId) {
   return page;
 }
 
+export async function currentUrl(taskId) {
+  const page = await resolvePage(taskId);
+  return page.url();
+}
+
 export async function closePage(taskId) {
   const page = pages.get(taskId);
   lastSnapshotPath.delete(taskId);
+  sensitiveRefs.delete(taskId);
   if (!page) return;
   await page.context().browser()?.close().catch(() => {});
   pages.delete(taskId);
@@ -69,6 +86,38 @@ const INLINE_THRESHOLD = 1500; // chars
 // captured" without the model having to track and pass two file paths itself.
 const lastSnapshotPath = new Map();
 
+// Strips the value off any textbox/searchbox line whose ref either (a) is tracked as
+// sensitive for this task (the wallet typed a secret into it — see markRefSensitive) or (b)
+// resolves right now to a real <input type="password">, checked live off the DOM rather than
+// trusted from the snapshot text itself (a page can't fake type="password", only the browser
+// grants it). (b) is defense in depth for anything the wallet didn't type — browser
+// autofill, a password the model guessed itself against instructions, whatever — so a
+// password's plaintext is never one snapshot call away from landing in the model's context,
+// confirmed directly against ariaSnapshot: it returns live input values verbatim, dots and
+// masking are a rendering-only browser affordance that the accessibility tree ignores.
+async function redactSnapshot(root, taskId, snap) {
+  const lineRefs = [...snap.matchAll(/^(.*textbox|.*searchbox)(.*)\[ref=([a-z0-9]+)\]:\s*(.*)$/gm)];
+  if (lineRefs.length === 0) return snap;
+
+  const tracked = sensitiveRefs.get(taskId) ?? new Set();
+  const checks = await Promise.all(
+    lineRefs.map(async ([, , , ref]) => {
+      if (tracked.has(ref)) return true;
+      return root
+        .locator(`aria-ref=${ref}`)
+        .evaluate((el) => el.type === "password")
+        .catch(() => false);
+    }),
+  );
+
+  let out = snap;
+  lineRefs.forEach(([fullLine, prefix, mid], i) => {
+    if (!checks[i]) return;
+    out = out.replace(fullLine, `${prefix}${mid}[ref=${lineRefs[i][3]}]: [hidden — credential]`);
+  });
+  return out;
+}
+
 export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
   const page = await resolvePage(taskId);
   const root = resolveRoot(page, frame);
@@ -78,10 +127,11 @@ export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) 
       ? root.locator("body")
       : root.locator("main").first();
 
-  const snap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
+  const rawSnap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
     if (ref || scope === "body") throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : "body"}`);
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
+  const snap = await redactSnapshot(root, taskId, rawSnap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -267,6 +317,26 @@ export async function typeText(taskId, { ref, text, pressEnter = false, frame, t
     await locator.click({ timeout }); // real click to focus, same trust concern as typing
     await locator.pressSequentially(text, { delay: 30, timeout });
     if (pressEnter) await locator.press("Enter", { timeout });
+    return { result: "typed" };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- typeSecret: same real-CDP-keystroke path as typeText, but for wallet-resolved values.
+// Called from agent.js's type_saved handler with a value pulled straight out of wallet.js —
+// this function's caller is the only place that value ever exists as a string; it's not
+// logged, not put in a tool result, and the ref gets marked sensitive so every later
+// snapshot/diff redacts it even after this call returns. ---
+
+export async function typeSecret(taskId, { ref, value, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  markRefSensitive(taskId, ref);
+  try {
+    const locator = root.locator(`aria-ref=${ref}`);
+    await locator.click({ timeout });
+    await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {
     return { error: String(e.message ?? e) };

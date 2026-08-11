@@ -1,6 +1,118 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
+import { siteKeyFromUrl, getSite, saveSiteCredential, listCards, getCard, saveCard } from "./wallet.js";
+import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
+
+// Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
+// below. Kept as one map from field name -> which property of the active card it reads,
+// rather than a tool per field, so the tool surface stays small as more field types show up.
+const CARD_FIELDS = {
+  "card-number": "cardNumber",
+  "expiry-month": "expiryMonth",
+  "expiry-year": "expiryYear",
+  cvv: "cvv",
+  name: "name",
+  zip: "zip",
+};
+
+// Which card is "loaded" right now, per task — set by load_saved_card, consumed by
+// type_saved's card-field branch. Cards aren't site-scoped (the same card is reused across
+// checkouts everywhere), so this is deliberately a separate step from the site-credential
+// lookup below, which resolves off the current page's domain automatically.
+const activeCard = new Map();
+
+async function resolveTypeSaved(taskId, { ref, field }, log) {
+  if (field === "username" || field === "password") {
+    const url = await currentUrl(taskId);
+    const site = siteKeyFromUrl(url);
+    let entry = getSite(site);
+
+    if (entry?.authMethod === "google") {
+      return {
+        error:
+          `${site} uses Google sign-in (linked account: ${entry.googleAccountLabel}). Automating Google's ` +
+          `own OAuth flow isn't supported yet — stop and report this back instead of guessing at it.`,
+      };
+    }
+
+    if (!entry) {
+      log("wallet", `No saved login for ${site} — prompting in terminal`);
+      const username = await askPlain(`\nNo saved login for ${site}. Username/email: `);
+      const password = await askSecret("Password: ");
+      saveSiteCredential(site, { username, password });
+      entry = { username, password };
+    }
+
+    const value = field === "username" ? entry.username : entry.password;
+    return typeSecret(taskId, { ref, value }).then((r) => (r.error ? r : { result: `Typed saved ${field} for ${site}.` }));
+  }
+
+  const prop = CARD_FIELDS[field];
+  if (!prop) {
+    return { error: `Unknown field "${field}". Valid fields: username, password, ${Object.keys(CARD_FIELDS).join(", ")}.` };
+  }
+  const active = activeCard.get(taskId);
+  if (!active) return { error: "No card loaded — call load_saved_card first." };
+
+  return typeSecret(taskId, { ref, value: active.card[prop] }).then((r) =>
+    r.error ? r : { result: `Typed saved ${field} for card "${active.label}".` },
+  );
+}
+
+// Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
+// always reachable and a wrong-guess tool call never forces a real choice out of the human.
+async function resolveLoadSavedCard(taskId) {
+  const cards = listCards();
+  const items = cards.map((c) => `${c.label} (${c.brand} ending ${c.last4})`);
+  const choice = await askChoice("Select a card to use for this checkout:", items, { addLabel: "Add a new card" });
+
+  if (choice.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
+
+  if (choice.addNew) {
+    const { label, card } = await collectNewCard();
+    saveCard(label, card);
+    activeCard.set(taskId, { label, card });
+    return {
+      result: `Added and loaded card "${label}". Use type_saved with field one of: ${Object.keys(CARD_FIELDS).join(", ")}.`,
+    };
+  }
+
+  const picked = cards[choice.index];
+  activeCard.set(taskId, { label: picked.label, card: getCard(picked.label) });
+  return {
+    result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved with field one of: ${Object.keys(CARD_FIELDS).join(", ")}.`,
+  };
+}
+
+async function resolveListSavedFields(taskId) {
+  const site = siteKeyFromUrl(await currentUrl(taskId));
+  const entry = getSite(site);
+  const active = activeCard.get(taskId);
+  return {
+    result: {
+      site,
+      login: entry
+        ? entry.authMethod === "google"
+          ? { authMethod: "google", googleAccountLabel: entry.googleAccountLabel }
+          : { authMethod: "password", fields: ["username", "password"] }
+        : "nothing saved yet for this site — calling type_saved with username/password will prompt to save one",
+      activeCard: active ? { label: active.label, fields: Object.keys(CARD_FIELDS) } : "no card loaded — call load_saved_card first",
+    },
+  };
+}
+
+async function resolveAskUser({ questions }) {
+  const answers = [];
+  for (const q of questions) answers.push(await askPlain(`\n${q}\n> `));
+  return { result: questions.map((q, i) => ({ question: q, answer: answers[i] })) };
+}
+
+async function resolveRequestConfirmation({ summary }) {
+  console.log(`\n⚠️  Confirmation requested: ${summary}`);
+  const approved = await askYesNo("Proceed?");
+  return { result: approved ? "approved" : "declined" };
+}
 
 const PROVIDERS = {
   grok: {
@@ -110,6 +222,83 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "type_saved",
+      description:
+        "Types a saved credential/card value into the field at `ref` — real keystrokes, and the value never appears " +
+        "in your context or in any log. Never guess or type a username/password/card field yourself; always use this " +
+        "instead. For 'username'/'password', resolves against whatever's saved for the current page's domain (asks " +
+        "in the terminal and saves it if nothing's saved yet). For card fields, resolves against whichever card " +
+        "load_saved_card most recently loaded — call that first, on any page with a payment/card form, before using " +
+        "a card field here. Call list_saved_fields first if you're unsure what's available.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the input field, from a snapshot" },
+          field: {
+            type: "string",
+            enum: ["username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
+          },
+        },
+        required: ["ref", "field"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "load_saved_card",
+      description:
+        "Call this once you're looking at a payment/card-entry form, before using any card field with type_saved. " +
+        "Always pauses to let the person at the terminal pick which saved card to use (or add a new one, or " +
+        "cancel) — never resolves silently even if only one card is saved. No args.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_saved_fields",
+      description:
+        "Check what's actually saved before guessing a field name — returns the current site's login method " +
+        "(and its fields, if password-based) plus whichever card is currently loaded (and its fields), if any.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ask_user",
+      description:
+        "Ask the person running this task something you're missing to proceed (a quantity, a date, which option " +
+        "they want, which of several linked accounts to use). Never invent a detail instead of asking, even a " +
+        "realistic-looking one. Batch everything you're missing into one call as separate atomic questions rather " +
+        "than calling this repeatedly.",
+      parameters: {
+        type: "object",
+        properties: { questions: { type: "array", items: { type: "string" } } },
+        required: ["questions"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "request_confirmation",
+      description:
+        "Call exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/" +
+        "Confirm/Send) — including but not limited to payments. `summary` must be a concrete, page-grounded " +
+        "sentence you write yourself (real price/time/destination, not boilerplate). If declined, stop immediately " +
+        "and report back instead of proceeding.",
+      parameters: {
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+      },
+    },
+  },
 ];
 
 function log(event, data) {
@@ -124,6 +313,11 @@ async function dispatch(taskId, name, args) {
   if (name === "diff") return diffSnapshots(taskId, args);
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, args);
+  if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
+  if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
+  if (name === "list_saved_fields") return resolveListSavedFields(taskId);
+  if (name === "ask_user") return resolveAskUser(args);
+  if (name === "request_confirmation") return resolveRequestConfirmation(args);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -133,10 +327,14 @@ export async function runTask(userPrompt) {
     {
       role: "system",
       content:
-        "You control a live browser via five tools: navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), exec_js (run JS against a ref or the page). " +
+        "You control a live browser via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), and exec_js (run JS against a ref or the page). " +
         "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting and grepping blind — it directly shows what changed instead of making you search for it. " +
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
-        "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast.",
+        "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
+        "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
+        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({ref, field}) instead; it resolves the real value out-of-band and the field will show as redacted afterward. If a site only offers Google/Apple/Facebook sign-in with no password field, stop and report that back instead of attempting it. " +
+        "Payment forms: call load_saved_card before using any card field, then type_saved for card-number/expiry-month/expiry-year/cvv/name/zip the same way. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
+        "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },
     { role: "user", content: userPrompt },
   ];
@@ -174,7 +372,9 @@ export async function runTask(userPrompt) {
     }
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
   } finally {
+    activeCard.delete(taskId);
     await closePage(taskId);
+    closePrompts();
   }
 
   return messages.at(-1)?.content;

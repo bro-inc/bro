@@ -320,9 +320,12 @@ const tools = [
     function: {
       name: "load_saved_card",
       description:
-        "Call this once you're looking at a payment/card-entry form, before using any card field with type_saved. " +
-        "Always pauses to let the person at the terminal pick which saved card to use (or add a new one, or " +
-        "cancel) — never resolves silently even if only one card is saved. No args.",
+        "Call this once you're looking at a blank payment/card-entry form, before using any card field with " +
+        "type_saved. Do NOT call this if the checkout already shows an existing payment method on file (e.g. a " +
+        "card ending in some digits, saved to that site directly, not one you filled in this task) alongside an " +
+        "option to add a new one — ask_user which one to use first; only call this if the answer is to add a new " +
+        "one from the wallet. Always pauses to let the person at the terminal pick which saved card to use (or " +
+        "add a new one, or cancel) — never resolves silently even if only one card is saved. No args.",
       parameters: { type: "object", properties: {}, required: [] },
     },
   },

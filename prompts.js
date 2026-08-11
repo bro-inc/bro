@@ -177,6 +177,11 @@ export async function askYesNo(question) {
     const answer = (await askPlain(`${question} (y/n) `)).toLowerCase();
     if (answer === "y" || answer === "yes") return true;
     if (answer === "n" || answer === "no") return false;
+    // Same fix as askChoice: piped/non-TTY input that's run dry never produces a valid
+    // answer, so retrying is an infinite loop, not a retry. Fails closed (declined) rather
+    // than hanging — this backs a real commit-something gate (request_confirmation), so an
+    // ambiguous/exhausted answer should never be treated as approval.
+    if (!process.stdin.isTTY && answer === "") return false;
     console.log("Please answer y or n.");
   }
 }

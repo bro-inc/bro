@@ -289,9 +289,10 @@ const tools = [
         "rather than calling this repeatedly — each is still typed as its own real keystroke sequence, this just " +
         "saves round trips. Returns a per-field ok/error outcome; re-snapshot and retry only the ones that failed, " +
         "don't re-type ones that already succeeded. For 'username'/'password', resolves against whatever's saved " +
-        "for the current page's domain (asks in the terminal and saves it if nothing's saved yet). For card " +
-        "fields, resolves against whichever card load_saved_card most recently loaded — call that first, on any " +
-        "page with a payment/card form. Call list_saved_fields first if you're unsure what's available.",
+        "for the current page's domain — errors if nothing's saved yet, call ask_user with secret_fields to " +
+        "collect it, then retry. For card fields, resolves against whichever card load_saved_card most recently " +
+        "loaded — call that first, on any page with a payment/card form. Call list_saved_fields first if you're " +
+        "unsure what's available.",
       parameters: {
         type: "object",
         properties: {
@@ -418,8 +419,7 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Login forms: never type a username/password/card value yourself, not even a guess — a snapshot shows real field values as plain text, so any credential you typed with exec_js would leak straight back into your own context on the next snapshot. Use type_saved({fields: [{ref, field}, ...]}) instead. It never prompts on its own — if it errors saying nothing's saved for a field, call ask_user with secret_fields set to that field name, then retry type_saved. Before calling type_saved on a site with no saved login, call list_saved_fields to check if a sign-in method is already known for this site. If not, and the page offers more than one way to sign in (email/password plus e.g. Google/Apple/Facebook), call ask_user with login_type_options set to the exact button labels shown, before touching any field — this remembers the choice for next time. 'Continue with Google/Apple/whatever' is not a dead end: click it like any other button, and if that flow lands on a password field (on the provider's own domain, not this site), use type_saved on it exactly as you would on this site's own form — it resolves independently per domain. An account picker showing an already-signed-in email is just a click, not a credential. Only stop and report back (or ask_user) when you hit something genuinely out-of-band that can't be clicked or typed through — an OTP/verification code, a CAPTCHA you can't solve. Never call type_saved for a one-time code/verification field, even if a login method is saved for this site — always ask_user (plain questions, not secret_fields) for that, fresh, every time, since it's single-use. " +
-        "Payment forms: if the checkout already shows an existing payment method on file (not one you just filled in) alongside an option to add a new one, call ask_user to ask whether to use that one or add a new payment method from the wallet, before deciding. If adding one from the wallet, call load_saved_card before using any card field, then one type_saved call with every card field you can see (card-number/expiry-month/expiry-year/cvv/name/zip) rather than one call per field. Call list_saved_fields if you're unsure what's already available before guessing a field name. " +
+        "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. " +
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
     },
     { role: "user", content: userPrompt },

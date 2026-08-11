@@ -106,12 +106,15 @@ silently accepted "continue with google for me" as a literal username had the ru
 continued) and auto-persists the pick, so it's asked once per site, not every run —
 verified live: first run asked and saved "Continue with Google," a second run against the
 same site matched that saved hint against the live page and skipped the question entirely.
-Same `ask_user`-before-deciding pattern applies to payment: if a checkout already shows an
-existing payment method on file, the prompt tells the model to ask which one to use before
-calling `load_saved_card`. One-time codes (email/SMS OTP, e.g. DoorDash's email-only sign-in)
-are never resolved via the wallet at all, even on a site with a saved login method — the
-prompt tells the model to always `ask_user` (plain question, not `secret_fields`) for those,
-fresh, every time, since they're single-use and there's nothing to save.
+The system prompt itself carries almost none of this — it was trimmed down to one sentence
+(never type a credential via exec_js, since a snapshot would leak it straight back) once the
+tool descriptions turned out to already say the rest: which tool to call when, when to ask,
+what to do on a payment page. One-time codes work out purely from the tool schemas, with no
+explicit instruction needed — `secret_fields`' enum only accepts `"username"`/`"password"`,
+and `type_saved` has no OTP field either, so an OTP is structurally unresolvable by anything
+but a plain `ask_user` question; nothing has to tell the model that. Verified live with the
+prompt this short: the login-method picker still fires correctly on a multi-option page, and
+the model clicks whichever OAuth option is chosen immediately, no hesitation.
 
 Deliberately deferred: per-account keying. Every `sites` entry assumes one login per
 domain, which breaks down if someone has two Google accounts — `accounts.google.com` can

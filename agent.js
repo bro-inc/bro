@@ -1,7 +1,19 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
-import { siteKeyFromUrl, getSite, saveSiteField, saveSiteAuthMethod, listCards, getCard, saveCard } from "./wallet.js";
+import {
+  PROVIDERS as LOGIN_PROVIDERS,
+  siteKeyFromUrl,
+  getSiteLogin,
+  linkIdentityToSite,
+  getIdentity,
+  saveIdentity,
+  listIdentitiesByType,
+  describeIdentity,
+  listCards,
+  getCard,
+  saveCard,
+} from "./wallet.js";
 import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
@@ -18,42 +30,41 @@ const CARD_FIELDS = {
 
 // Which card is "loaded" right now, per task — set by load_saved_card, consumed by
 // type_saved's card-field branch. Cards aren't site-scoped (the same card is reused across
-// checkouts everywhere), so this is deliberately a separate step from the site-credential
-// lookup below, which resolves off the current page's domain automatically.
+// checkouts everywhere), so this is deliberately a separate step from the identity lookup
+// below, which is also global, not resolved automatically off the current domain.
 const activeCard = new Map();
+
+// Which sign-in identity is "loaded" right now, per task — set by load_login, consumed by
+// type_saved's identity-field branch (email/username/password). Same shape as activeCard:
+// identities are global objects (see wallet.js), load_login is the one step that picks which
+// one applies to the current site and makes it active for typing.
+const activeIdentity = new Map();
 
 // Resolves one { ref, field } pair. Real keystrokes are inherently sequential/per-element —
 // there's no such thing as one trusted browser operation that types into 8 fields at once —
 // so type_saved (below) just calls this once per pair in a loop; batching only collapses the
 // *tool-call* round trip, not the underlying keystrokes.
 //
-// Pure resolve-and-type — never itself prompts a human. Asking for a missing secret belongs
-// to ask_user's secret_fields (below), the one place a human ever gets interrupted, not
-// buried as a side effect inside what's supposed to be a typing tool. If nothing's saved,
-// this just errors and tells the model which tool to call first.
+// Pure resolve-and-type — never itself prompts a human, and never looks anything up by
+// domain. Both identities and cards are global wallet objects now; the only thing that scopes
+// either one to "this site" is whichever load_login/load_saved_card call the model already
+// made. If nothing's loaded, this just errors and tells the model which tool to call first.
 async function resolveOneSavedField(taskId, { ref, field }) {
-  if (field === "username" || field === "password") {
-    const url = await currentUrl(taskId);
-    const site = siteKeyFromUrl(url);
-    const entry = getSite(site);
-
-    const value = entry?.[field];
-    if (value == null) {
-      return { ref, field, ok: false, error: `No saved ${field} for ${site} — call ask_user with secret_fields: ["${field}"] first.` };
-    }
-
-    const r = await typeSecret(taskId, { ref, value });
+  const cardProp = CARD_FIELDS[field];
+  if (cardProp) {
+    const active = activeCard.get(taskId);
+    if (!active) return { ref, field, ok: false, error: "No card loaded — call load_saved_card first." };
+    const r = await typeSecret(taskId, { ref, value: active.card[cardProp] });
     return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
   }
 
-  const prop = CARD_FIELDS[field];
-  if (!prop) {
-    return { ref, field, ok: false, error: `Unknown field "${field}". Valid: username, password, ${Object.keys(CARD_FIELDS).join(", ")}.` };
+  const active = activeIdentity.get(taskId);
+  if (!active) return { ref, field, ok: false, error: "No sign-in identity loaded — call load_login first." };
+  const value = active.identity[field];
+  if (value == null) {
+    return { ref, field, ok: false, error: `The loaded identity has no "${field}" field. It has: ${Object.keys(active.identity).join(", ")}.` };
   }
-  const active = activeCard.get(taskId);
-  if (!active) return { ref, field, ok: false, error: "No card loaded — call load_saved_card first." };
-
-  const r = await typeSecret(taskId, { ref, value: active.card[prop] });
+  const r = await typeSecret(taskId, { ref, value });
   return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
 }
 
@@ -99,69 +110,96 @@ async function resolveLoadSavedCard(taskId) {
   };
 }
 
-// Reports raw facts, no interpretation — whatever authMethod label is on file (if any) and
-// whether a username/password value actually exists, separately. The model combines these
-// itself (e.g. authMethod not set but a username IS saved -> likely an email+one-time-code
-// site rather than a real password login) rather than this code pre-deciding what any
-// combination means.
-async function resolveListSavedFields(taskId) {
-  const site = siteKeyFromUrl(await currentUrl(taskId));
-  const entry = getSite(site);
-  const active = activeCard.get(taskId);
-  return {
-    result: {
-      site,
-      login: entry
-        ? { authMethod: entry.authMethod ?? null, savedUsername: entry.username != null, savedPassword: entry.password != null }
-        : "nothing saved yet for this site",
-      activeCard: active ? { label: active.label, fields: Object.keys(CARD_FIELDS) } : "no card loaded — call load_saved_card first",
-    },
-  };
+// Builds load_login's return message, branched on LOGIN_PROVIDERS[type].clickThrough — this
+// is the fix for a real bug hit directly: without this branch, the message just said "use
+// type_saved to fill password/email" for a Google identity, and the model typed the Google
+// password straight into the *current* site's own field instead of ever clicking "Continue
+// with Google" — the message never said the secret belonged on a different page entirely.
+// `label` is the exact button text this call's `providers` list gave for this type, if any
+// (falls back to the provider's generic name when reusing an identity for a type not offered
+// on the current page's picker, an edge case).
+function loginResultMessage(entry, label) {
+  const provider = LOGIN_PROVIDERS[entry.type];
+  const fields = provider.secretFields.concat(provider.identityFields).join(", ");
+  const clickTarget = label ? `"${label}"` : provider.label;
+  if (provider.clickThrough) {
+    return (
+      `Signing in as ${describeIdentity(entry)}. First click the ${clickTarget} button on the CURRENT page — ` +
+      `do not type anything here. That navigates to ${provider.label}'s own sign-in page (a completely ` +
+      `different domain). Only once you're actually there, and only for fields that exist on THAT page, use ` +
+      `type_saved to fill: ${fields}. If that page shows an already-signed-in account instead of a login form, ` +
+      `just click it — no typing needed at all.`
+    );
+  }
+  return `Using ${describeIdentity(entry)}. Use type_saved to fill any of: ${fields} — only for fields on the current page.`;
 }
 
-// login_type_options: deciding HOW to sign into the current site, not asking something
-// free-text. Renders a picker (never freeform — the options are literal button labels read
-// off the page, so the saved authMethod can never be a typo or a sentence typed in the wrong
-// field) and auto-persists the pick verbatim (saveSiteAuthMethod) so it's not asked again
-// next run — stored as-is, no normalization or guessing at what the label implies.
+// Same shape as load_saved_card: always shows a picker, never resolves silently. `providers`
+// is the list of sign-in options the model actually read off the current page (exact button
+// labels, e.g. "Continue with Google", plus a `type` matching a LOGIN_PROVIDERS key) — this is what
+// lets the picker only ever offer "add new X" for methods this specific site actually
+// supports, instead of every provider the wallet knows about.
 //
-// secret_fields: the one place a human ever gets interrupted for a credential. Collects and
-// saves whichever named fields (same names type_saved uses) aren't already saved for the
-// current site — masked input for password, skipped silently if already saved — and returns
-// only ok/error per field, never the value. type_saved never prompts on its own; this is
-// what it tells the model to call first when something's missing.
-async function resolveAskUser(taskId, { questions = [], login_type_options, secret_fields } = {}) {
+// Flow: if this site has a saved default identity, ask "use this?" first (one yes/no, the
+// common case). Otherwise — or on "no" — show every identity that's either already been used
+// at this site or matches one of the site's supported provider types (so an existing Google
+// identity from a totally different site shows up here too, the same way an existing card
+// shows up at a new checkout), plus one "Add new X" row per supported type. Picking an
+// existing identity just links it; picking "add new" asks exactly the fields that provider's
+// LOGIN_PROVIDERS entry declares (no navigation, no guessing) and saves+links it as a new identity.
+async function resolveLoadLogin(taskId, { providers = [] } = {}) {
+  const site = siteKeyFromUrl(await currentUrl(taskId));
+  const known = providers.filter((p) => LOGIN_PROVIDERS[p.type]);
+  const labelFor = (type) => known.find((p) => p.type === type)?.label;
+  const siteLogin = getSiteLogin(site);
+
+  if (siteLogin?.default) {
+    const entry = getIdentity(siteLogin.default);
+    if (entry && (await askYesNo(`Use ${describeIdentity(entry)} for ${site}?`))) {
+      activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
+      return { result: loginResultMessage(entry, labelFor(entry.type)) };
+    }
+  }
+
+  const candidateKeys = new Set(siteLogin?.used ?? []);
+  for (const p of known) for (const c of listIdentitiesByType(p.type)) candidateKeys.add(c.key);
+  const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(key) })).filter((c) => c.entry);
+
+  const items = candidates.map((c) => describeIdentity(c.entry));
+  const addRows = known.map((p) => `Add new ${LOGIN_PROVIDERS[p.type].label}${p.label ? ` ("${p.label}")` : ""}`);
+  const choice = await askChoice(`How do you want to sign into ${site}?`, [...items, ...addRows]);
+
+  if (choice.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
+
+  if (choice.index < candidates.length) {
+    const picked = candidates[choice.index];
+    linkIdentityToSite(site, picked.key);
+    activeIdentity.set(taskId, { key: picked.key, identity: picked.entry });
+    return { result: loginResultMessage(picked.entry, labelFor(picked.entry.type)) };
+  }
+
+  const providerPicked = known[choice.index - candidates.length];
+  const provider = LOGIN_PROVIDERS[providerPicked.type];
+  const values = {};
+  for (const f of [...provider.identityFields, ...provider.secretFields]) {
+    values[f] = provider.secretFields.includes(f) ? await askSecret(`${f}: `) : await askPlain(`${f}: `);
+  }
+  const key = saveIdentity(providerPicked.type, values);
+  linkIdentityToSite(site, key);
+  const entry = getIdentity(key);
+  activeIdentity.set(taskId, { key, identity: entry });
+  return { result: `Added. ${loginResultMessage(entry, providerPicked.label)}` };
+}
+
+// Plain questions only now — deciding HOW to sign in and collecting a missing credential both
+// moved into load_login (the picker IS the discovery/add-new mechanism, same as
+// load_saved_card). This is left for everything else: quantities, dates, which linked account,
+// and one-time codes (email_otp has no secretFields to store — a fresh code every time is
+// structurally only ever answerable here, never via type_saved).
+async function resolveAskUser(taskId, { questions = [] } = {}) {
   const answers = [];
   for (const q of questions) answers.push(await askPlain(`\n${q}\n> `));
-  const result = questions.map((q, i) => ({ question: q, answer: answers[i] }));
-
-  if (login_type_options?.length) {
-    const choice = await askChoice("How does the person want to sign in?", login_type_options);
-    if (choice.cancelled) {
-      result.push({ question: "sign-in method", answer: null, note: "cancelled — ask again or stop" });
-    } else {
-      const picked = login_type_options[choice.index];
-      const site = siteKeyFromUrl(await currentUrl(taskId));
-      saveSiteAuthMethod(site, picked);
-      result.push({ question: "sign-in method", answer: picked });
-    }
-  }
-
-  if (secret_fields?.length) {
-    const site = siteKeyFromUrl(await currentUrl(taskId));
-    const entry = getSite(site);
-    for (const field of secret_fields) {
-      if (entry?.[field] != null) {
-        result.push({ field, ok: true, note: "already saved" });
-        continue;
-      }
-      const value = field === "password" ? await askSecret(`\nPassword for ${site}: `) : await askPlain(`\nNo saved ${field} for ${site}. Value: `);
-      saveSiteField(site, field, value);
-      result.push({ field, ok: true });
-    }
-  }
-
-  return { result };
+  return { result: questions.map((q, i) => ({ question: q, answer: answers[i] })) };
 }
 
 async function resolveRequestConfirmation({ summary }) {
@@ -288,11 +326,10 @@ const tools = [
         "always use this instead. Pass every field you need to fill in one call (e.g. all 6 card fields at once) " +
         "rather than calling this repeatedly — each is still typed as its own real keystroke sequence, this just " +
         "saves round trips. Returns a per-field ok/error outcome; re-snapshot and retry only the ones that failed, " +
-        "don't re-type ones that already succeeded. For 'username'/'password', resolves against whatever's saved " +
-        "for the current page's domain — errors if nothing's saved yet, call ask_user with secret_fields to " +
-        "collect it, then retry. For card fields, resolves against whichever card load_saved_card most recently " +
-        "loaded — call that first, on any page with a payment/card form. Call list_saved_fields first if you're " +
-        "unsure what's available.",
+        "don't re-type ones that already succeeded. For 'email'/'username'/'password', resolves against whichever " +
+        "identity load_login most recently loaded — call that first, on any sign-in page. For card fields, " +
+        "resolves against whichever card load_saved_card most recently loaded — call that first, on any page " +
+        "with a payment/card form. Errors if nothing's loaded yet, telling you which tool to call first.",
       parameters: {
         type: "object",
         properties: {
@@ -304,7 +341,7 @@ const tools = [
                 ref: { type: "string", description: "Ref of the input field, from a snapshot" },
                 field: {
                   type: "string",
-                  enum: ["username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
+                  enum: ["email", "phone", "username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
                 },
               },
               required: ["ref", "field"],
@@ -332,11 +369,43 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "list_saved_fields",
+      name: "load_login",
       description:
-        "Check what's actually saved before guessing a field name — returns the current site's login method " +
-        "(and its fields, if password-based) plus whichever card is currently loaded (and its fields), if any.",
-      parameters: { type: "object", properties: {}, required: [] },
+        "Call this on any sign-in page, before touching any login field with type_saved. Pass `providers`: every " +
+        "sign-in option actually visible on the page right now — the exact button label plus which PROVIDERS type " +
+        "it is (e.g. [{type: \"google_oauth\", label: \"Continue with Google\"}, {type: \"password\"}]). This is " +
+        "both discovery and the add-new flow in one step: shows the site's saved default first (\"use this?\") if " +
+        "one exists, otherwise — or on \"no\" — shows every identity already used at this site plus any matching " +
+        "identity saved from elsewhere in the wallet, plus one \"Add new X\" row per provider you passed in (never " +
+        "offers a provider the page doesn't actually show). Picking \"add new\" asks exactly the fields that " +
+        "provider needs and saves it as a reusable identity — for a branded provider (Google/Apple/GitHub/" +
+        "Microsoft/SSO) those fields belong on a DIFFERENT page reached by clicking through, never the current " +
+        "one; the result tells you exactly when to click vs. when to type, follow it literally. Pass every option " +
+        "actually visible on the page — if it's not clear yet whether a field is email or phone, or password vs. " +
+        "one-time-code, pass all the plausible provider types you see and let the picker sort it out. \"password\" " +
+        "specifically means an actual password input is visible right now — a bare identity field (email/phone) " +
+        "with just a Continue/Next button isn't a password login yet, even if it turns out to be one later. " +
+        "Always pauses for a real pick — never resolves silently, same as load_saved_card.",
+      parameters: {
+        type: "object",
+        properties: {
+          providers: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                type: {
+                  type: "string",
+                  enum: ["password", "google_oauth", "apple_oauth", "github_oauth", "microsoft_oauth", "sso", "email_otp", "phone_otp"],
+                },
+                label: { type: "string", description: "Exact button/link text read off the page, e.g. \"Continue with Google\"" },
+              },
+              required: ["type"],
+            },
+          },
+        },
+        required: ["providers"],
+      },
     },
   },
   {
@@ -345,31 +414,16 @@ const tools = [
       name: "ask_user",
       description:
         "Ask the person running this task something you're missing to proceed (a quantity, a date, which option " +
-        "they want, which of several linked accounts to use). Never invent a detail instead of asking, even a " +
-        "realistic-looking one. Batch everything you're missing into one call as separate atomic questions rather " +
-        "than calling this repeatedly. For deciding HOW to sign into a site (not a free-text question), use " +
-        "login_type_options instead of/alongside questions — pass the exact button labels visible on the page " +
-        "(e.g. [\"Continue with Google\", \"Continue with Apple\", \"Email\"]), shown as a picker rather than free " +
-        "text, and the choice is remembered for this site automatically (check list_saved_fields first — if a " +
-        "method is already saved, click that same button directly instead of asking again). For a missing " +
-        "credential, use secret_fields instead — e.g. [\"username\", \"password\"] — never questions; this is how " +
-        "you get type_saved something to work with when it errors saying nothing's saved yet. Masked, saved for " +
-        "next time, and the value is never returned to you.",
+        "they want, which of several linked accounts to use, a one-time code sent to their email/phone). Never " +
+        "invent a detail instead of asking, even a realistic-looking one. Batch everything you're missing into " +
+        "one call as separate atomic questions rather than calling this repeatedly. For anything about HOW to " +
+        "sign into a site or which credential to use, call load_login instead — this is for everything else.",
       parameters: {
         type: "object",
         properties: {
           questions: { type: "array", items: { type: "string" } },
-          login_type_options: {
-            type: "array",
-            items: { type: "string" },
-            description: "The exact sign-in option labels read off the current page, if you're deciding how to log in",
-          },
-          secret_fields: {
-            type: "array",
-            items: { type: "string", enum: ["username", "password"] },
-            description: "Fields to collect and save for the current site if not already saved — call this when type_saved errors saying nothing's saved",
-          },
         },
+        required: ["questions"],
       },
     },
   },
@@ -405,7 +459,7 @@ async function dispatch(taskId, name, args) {
   if (name === "exec_js") return execJs(taskId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
-  if (name === "list_saved_fields") return resolveListSavedFields(taskId);
+  if (name === "load_login") return resolveLoadLogin(taskId, args);
   if (name === "ask_user") return resolveAskUser(taskId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(args);
   return { error: `unknown tool: ${name}` };
@@ -462,6 +516,7 @@ export async function runTask(userPrompt) {
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
   } finally {
     activeCard.delete(taskId);
+    activeIdentity.delete(taskId);
     await closePage(taskId);
     closePrompts();
   }

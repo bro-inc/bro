@@ -9,20 +9,50 @@
 // multi-tenant yet) — a per-user key derivation is a straightforward extension later if this
 // ever needs to serve more than one person.
 //
-// Two independent namespaces, because they scope differently:
-//   - `sites` — keyed by domain (siteKeyFromUrl). A login is inherently one-per-site.
-//   - `cards` — keyed by a label you choose ("personal-visa"). A card is a reusable payment
-//     method used across many sites, not scoped to one — that's why load_saved_card() exists
-//     as its own step instead of resolving a card off the current domain like a site login.
+// Three namespaces, because they scope differently:
+//   - `identities` — global, keyed by "type:identityValue" (e.g.
+//     "google_oauth:mundra.akshat1218@gmail.com"), NOT by domain. Mirrors how `cards` already
+//     work: a Google account is a reusable sign-in method used across many sites, not owned by
+//     any one of them, so it's stored once and referenced everywhere — this is what un-defers
+//     the old per-account gap (two Google accounts are just two identity rows now, not one
+//     slot fighting over accounts.google.com).
+//   - `siteLogins` — keyed by domain (siteKeyFromUrl), just a thin pointer: which identities
+//     have been used at this site before, and which one is the default. No credential data
+//     lives here, only references into `identities`.
+//   - `cards` — keyed by a label you choose ("personal-visa"), unchanged from before.
 //
-// `sites` entries also record how you sign into that site (`authMethod`, see
-// saveSiteAuthMethod) — a routing hint, not a gate. "Continue with Google"/"Sign in with
-// Apple"/whatever else a site's own buttons say is just clicked like any other UI element;
-// if that flow lands on a password field (on the provider's own domain, not this site), it's
-// a completely separate wallet entry, keyed and resolved the exact same way as any other
-// site's login. No fixed provider list anywhere in this file. Per-account keying (e.g. two
-// different Google accounts sharing the same accounts.google.com domain) is a known,
-// deliberately deferred gap — every `sites` entry today assumes one login per domain.
+// PROVIDERS (below) is a small hardcoded table, not stored data — it's what lets the wallet
+// show a real logo and ask the right one/two/three questions for "add new X" without ever
+// having to visit the provider's actual page first. Two field lists per provider:
+// `identityFields` (what's shown in the UI — email, username, phone) and `secretFields`
+// (what actually gets typed into the real login form — password, or a username+password
+// pair for SSO). `email_otp`/`phone_otp` have no secretFields at all: there's nothing to
+// store, a fresh code is requested every time, which is also why they're structurally
+// unresolvable by type_saved. Kept as two separate providers rather than one generic "otp"
+// type specifically so the wallet always shows the identity labeled as what it actually is
+// (an email vs. a phone number) instead of a vague "code" entry — a real UX complaint hit
+// directly: a single combined-identifier login page ("Enter phone number or email") was
+// being forced into `email_otp` even when the value was a phone number. `load_login`'s tool
+// description now tells the model to offer both as separate picker rows on a page like that,
+// rather than guessing one.
+//
+// `clickThrough: true` marks providers whose secretFields do NOT belong on the current page
+// at all — "Continue with Google" is a button, not a form; its password field only exists on
+// accounts.google.com, reached after a real click and page navigation. Without this flag, a
+// real bug was hit directly: the model asked for the Google password, then just typed it into
+// whatever field was nearest on the *original* site instead of ever clicking through — the
+// confirmation message load_login returns branches on this flag specifically so that can't
+// happen (see agent.js's resolveLoadLogin).
+export const PROVIDERS = {
+  password: { label: "Password", logo: "🔒", identityFields: ["username"], secretFields: ["password"] },
+  google_oauth: { label: "Google", logo: "🔴", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
+  apple_oauth: { label: "Apple", logo: "⚪", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
+  github_oauth: { label: "GitHub", logo: "⚫", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
+  microsoft_oauth: { label: "Microsoft", logo: "🟦", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
+  sso: { label: "SSO", logo: "🏢", identityFields: ["email"], secretFields: ["username", "password"], clickThrough: true },
+  email_otp: { label: "Email", logo: "✉️", identityFields: ["email"], secretFields: [] },
+  phone_otp: { label: "Phone number", logo: "📱", identityFields: ["phone"], secretFields: [] },
+};
 
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
@@ -40,7 +70,7 @@ function deriveKey(masterKey) {
 }
 
 function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
-  if (!existsSync(WALLET_PATH)) return { sites: {}, cards: {} };
+  if (!existsSync(WALLET_PATH)) return { identities: {}, siteLogins: {}, cards: {} };
   const key = deriveKey(masterKey);
   const raw = JSON.parse(readFileSync(WALLET_PATH, "utf8"));
   const iv = Buffer.from(raw.iv, "base64");
@@ -50,7 +80,8 @@ function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
   decipher.setAuthTag(authTag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   const store = JSON.parse(plaintext.toString("utf8"));
-  store.sites ??= {};
+  store.identities ??= {};
+  store.siteLogins ??= {};
   store.cards ??= {};
   return store;
 }
@@ -83,56 +114,78 @@ export function siteKeyFromUrl(url) {
   }
 }
 
-// --- sites ---
+// --- identities (global, provider-scoped — see PROVIDERS above) ---
 
-export function getSite(site) {
-  return loadStore().sites[site] || null;
+// "type:identityValue", e.g. "google_oauth:mundra.akshat1218@gmail.com" — keyed on the
+// identity field alone (never the secret), so the same real-world account always resolves to
+// the same row no matter which site it's being linked from.
+function identityKey(type, values) {
+  const provider = PROVIDERS[type];
+  if (!provider) throw new Error(`Unknown provider type "${type}". Known: ${Object.keys(PROVIDERS).join(", ")}.`);
+  return `${type}:${values[provider.identityFields[0]]}`;
 }
 
-export function saveSiteCredential(site, { username, password }) {
+export function getIdentity(key) {
+  return loadStore().identities[key] || null;
+}
+
+// `values` must cover every identityField + secretField for this provider type (email_otp has
+// no secretFields, so just the identity fields there). Returns the key so the caller can link
+// it to a site and set it active for the task immediately.
+export function saveIdentity(type, values) {
   const store = loadStore();
-  store.sites[site] = { authMethod: "password", username, password, savedAt: new Date().toISOString() };
+  const key = identityKey(type, values);
+  store.identities[key] = { type, ...values, savedAt: new Date().toISOString() };
+  saveStore(store);
+  return key;
+}
+
+// All identities of one provider type, across every site they've ever been used at — this is
+// what lets "add new Google" on a second site offer your existing Google identity instead of
+// asking you to retype the password, the same way a wallet doesn't ask you to re-enter a card
+// you already have just because a new merchant accepts it.
+export function listIdentitiesByType(type) {
+  return Object.entries(loadStore().identities)
+    .filter(([, entry]) => entry.type === type)
+    .map(([key, entry]) => ({ key, ...entry }));
+}
+
+export function deleteIdentity(key) {
+  const store = loadStore();
+  delete store.identities[key];
   saveStore(store);
 }
 
-// Saves just one field (username or password), merged into whatever's already saved for this
-// site rather than overwriting the other field — needed for progressive-disclosure login
-// forms (email first, password revealed only after that's submitted), where the two fields
-// are asked for in two separate type_saved calls, not one.
-export function saveSiteField(site, field, value) {
+// --- siteLogins (thin pointers, domain -> identity keys — no credential data here) ---
+
+export function getSiteLogin(site) {
+  return loadStore().siteLogins[site] || null;
+}
+
+// Records that `key` has been used at `site`. The first identity ever linked to a site
+// becomes its default automatically; after that, default only changes if `makeDefault` is
+// passed explicitly — picking a non-default option from the wallet once shouldn't silently
+// redefine what "yes" means next time.
+export function linkIdentityToSite(site, key, { makeDefault } = {}) {
   const store = loadStore();
-  const existing = store.sites[site]?.authMethod === "password" ? store.sites[site] : {};
-  store.sites[site] = { ...existing, authMethod: "password", [field]: value, savedAt: new Date().toISOString() };
+  const existing = store.siteLogins[site] ?? { default: null, used: [] };
+  const used = existing.used.includes(key) ? existing.used : [...existing.used, key];
+  const shouldDefault = makeDefault ?? existing.default === null;
+  store.siteLogins[site] = { default: shouldDefault ? key : existing.default, used };
   saveStore(store);
 }
 
-// `authMethod` is a pure routing hint, not a gate — the literal button label the model read
-// off this site's own sign-in page (e.g. "Continue with Google", "Sign in with Apple", or
-// "password" for a plain email/password form). No fixed provider list: whatever string comes
-// back from the ask_user dropdown gets stored as-is, and next time the model matches it
-// against whatever's currently on the page itself rather than us validating/enumerating it.
-// Clicking through an OAuth provider from here on is just normal browsing — if a password
-// field shows up on whatever domain that flow lands on (the provider's own login page, not
-// this site), it's resolved by that page's own domain via saveSiteField/getSite as usual, a
-// completely separate wallet entry keyed on its own site.
-export function saveSiteAuthMethod(site, authMethod) {
+export function deleteSiteLogin(site) {
   const store = loadStore();
-  store.sites[site] = { ...store.sites[site], authMethod, savedAt: new Date().toISOString() };
+  delete store.siteLogins[site];
   saveStore(store);
 }
 
-export function deleteSite(site) {
-  const store = loadStore();
-  delete store.sites[site];
-  saveStore(store);
-}
-
-export function listSites() {
-  return Object.entries(loadStore().sites).map(([site, entry]) => ({
-    site,
-    authMethod: entry.authMethod,
-    username: entry.username, // never the password
-  }));
+// Display string for pickers/confirmations — logo + identity value, never the secret.
+export function describeIdentity(entry) {
+  const provider = PROVIDERS[entry.type];
+  const idValue = entry[provider.identityFields[0]];
+  return `${provider.logo} ${provider.label} — ${idValue}`;
 }
 
 // --- cards ---

@@ -25,6 +25,31 @@ export function markRefSensitive(taskId, ref) {
   sensitiveRefs.get(taskId).add(ref);
 }
 
+// A click can open a new tab/window instead of navigating the current one — OAuth flows
+// (Google especially) do this routinely. Without tracking that, every action after the click
+// keeps hitting the original, now-stale page, and the popup (where the actual login UI lives)
+// is invisible to the model — confirmed directly: a live Google sign-in click opened a new
+// window, and every following snapshot/click kept silently targeting the empty original tab.
+// `page.on("popup", ...)` is page-scoped (fires only for popups spawned FROM that specific
+// page's own actions), unlike a context-level "page" event, which matters specifically for
+// LOCAL_CDP_URL — that context is the user's real shared browser profile, and listening at
+// the context level would reassign this task's active page for a popup opened by a totally
+// unrelated tab/task sharing the same profile. Recurses so a popup that itself opens another
+// popup (nested OAuth redirects) stays tracked too. Also reverts back to `parent` when a
+// popup closes itself — the common OAuth pattern (Google's popup closes on success, handing
+// control back to the original tab) would otherwise leave the task pointed at a dead Page,
+// throwing "Target closed" on the next action instead of just continuing on the tab that's
+// actually still alive and now signed in.
+function trackPage(taskId, page, parent) {
+  pages.set(taskId, page);
+  page.on("popup", (popup) => trackPage(taskId, popup, page));
+  if (parent) {
+    page.on("close", () => {
+      if (!parent.isClosed()) pages.set(taskId, parent);
+    });
+  }
+}
+
 async function resolvePage(taskId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
@@ -42,7 +67,7 @@ async function resolvePage(taskId) {
   // whatever that tab was showing. Browserbase sessions start from a single blank page
   // already, so pages()[0] there is unambiguous and left as-is.
   const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
-  pages.set(taskId, page);
+  trackPage(taskId, page);
   return page;
 }
 

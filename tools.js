@@ -14,6 +14,42 @@ const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
 
+// Refs the wallet has typed a secret into this task, e.g. after type_saved({ ref: "e6",
+// field: "password" }). takeSnapshot strips these on every future read — see the redaction
+// pass below. Never cleared mid-task (a ref that held a secret once stays redacted even if
+// the page's own JS mutates that field later) and dropped entirely when the task's page closes.
+const sensitiveRefs = new Map();
+
+export function markRefSensitive(taskId, ref) {
+  if (!sensitiveRefs.has(taskId)) sensitiveRefs.set(taskId, new Set());
+  sensitiveRefs.get(taskId).add(ref);
+}
+
+// A click can open a new tab/window instead of navigating the current one — OAuth flows
+// (Google especially) do this routinely. Without tracking that, every action after the click
+// keeps hitting the original, now-stale page, and the popup (where the actual login UI lives)
+// is invisible to the model — confirmed directly: a live Google sign-in click opened a new
+// window, and every following snapshot/click kept silently targeting the empty original tab.
+// `page.on("popup", ...)` is page-scoped (fires only for popups spawned FROM that specific
+// page's own actions), unlike a context-level "page" event, which matters specifically for
+// LOCAL_CDP_URL — that context is the user's real shared browser profile, and listening at
+// the context level would reassign this task's active page for a popup opened by a totally
+// unrelated tab/task sharing the same profile. Recurses so a popup that itself opens another
+// popup (nested OAuth redirects) stays tracked too. Also reverts back to `parent` when a
+// popup closes itself — the common OAuth pattern (Google's popup closes on success, handing
+// control back to the original tab) would otherwise leave the task pointed at a dead Page,
+// throwing "Target closed" on the next action instead of just continuing on the tab that's
+// actually still alive and now signed in.
+function trackPage(taskId, page, parent) {
+  pages.set(taskId, page);
+  page.on("popup", (popup) => trackPage(taskId, popup, page));
+  if (parent) {
+    page.on("close", () => {
+      if (!parent.isClosed()) pages.set(taskId, parent);
+    });
+  }
+}
+
 async function resolvePage(taskId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
@@ -24,14 +60,26 @@ async function resolvePage(taskId) {
     : await chromium.connectOverCDP((await bb.sessions.create({ projectId: process.env.BROWSERBASE_PROJECT_ID })).connectUrl);
 
   const context = browser.contexts()[0];
-  const page = context.pages()[0] ?? (await context.newPage());
-  pages.set(taskId, page);
+  // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
+  // a real personal profile can have dozens of unrelated tabs already open (confirmed
+  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended
+  // checkout tab), and reusing whichever happened to be first would silently hijack
+  // whatever that tab was showing. Browserbase sessions start from a single blank page
+  // already, so pages()[0] there is unambiguous and left as-is.
+  const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
+  trackPage(taskId, page);
   return page;
+}
+
+export async function currentUrl(taskId) {
+  const page = await resolvePage(taskId);
+  return page.url();
 }
 
 export async function closePage(taskId) {
   const page = pages.get(taskId);
   lastSnapshotPath.delete(taskId);
+  sensitiveRefs.delete(taskId);
   if (!page) return;
   await page.context().browser()?.close().catch(() => {});
   pages.delete(taskId);
@@ -69,6 +117,53 @@ const INLINE_THRESHOLD = 1500; // chars
 // captured" without the model having to track and pass two file paths itself.
 const lastSnapshotPath = new Map();
 
+// Strips the value off any line showing `[ref=eN]: value` where eN is either (a) tracked as
+// sensitive for this task — the wallet typed a secret into it via type_saved, see
+// markRefSensitive — or (b) resolves right now to a real <input type="password">, checked
+// live off the DOM rather than trusted from the snapshot text itself (a page can't fake
+// type="password", only the browser grants it).
+//
+// (a) is the primary path and matches on ref alone, not on the line's accessible role —
+// every field type_saved has ever typed into (username, password, card-number, cvv,
+// expiry, name, zip) gets caught here regardless of what role the page happens to expose it
+// under. (b) is only a backstop for whatever the wallet never touched — browser autofill, a
+// password the model guessed itself against instructions — so it's fine for that check to
+// stay scoped to textbox/searchbox-shaped lines, since nothing else is a plausible password
+// input anyway. Confirmed directly against ariaSnapshot: it returns live input values
+// verbatim, dots/masking are a rendering-only browser affordance the accessibility tree
+// ignores, so without this a wallet-typed credential would round-trip straight back into
+// the model's context on the very next snapshot/diff call.
+async function redactSnapshot(root, taskId, snap) {
+  const tracked = sensitiveRefs.get(taskId) ?? new Set();
+  // [^\n]* everywhere, and [ \t]* (not \s*) after the colon — \s matches newlines too, which
+  // let a parent line with no value of its own (e.g. "- generic [ref=f1e1]:", just a
+  // container marker) swallow the *entire next line*, including its [ref=...], into what
+  // this regex thought was line 1's "value". That silently skipped the next ref from ever
+  // being checked at all — caught by testing a field rendered under a role other than
+  // textbox/searchbox next to another field, not by inspection.
+  const allRefLines = [...snap.matchAll(/^([^\n]*)\[ref=([a-z0-9]+)\](:[ \t]*[^\n]*)?$/gm)];
+  if (allRefLines.length === 0) return snap;
+
+  const checks = await Promise.all(
+    allRefLines.map(async ([fullLine, , ref, valuePart]) => {
+      if (!valuePart) return false; // nothing shown for this ref — nothing to redact
+      if (tracked.has(ref)) return true;
+      if (!/\btextbox\b|\bsearchbox\b/.test(fullLine)) return false; // (b) only makes sense for input-shaped lines
+      return root
+        .locator(`aria-ref=${ref}`)
+        .evaluate((el) => el.type === "password")
+        .catch(() => false);
+    }),
+  );
+
+  let out = snap;
+  allRefLines.forEach(([fullLine, prefix, ref], i) => {
+    if (!checks[i]) return;
+    out = out.replace(fullLine, `${prefix}[ref=${ref}]: [hidden — credential]`);
+  });
+  return out;
+}
+
 export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
   const page = await resolvePage(taskId);
   const root = resolveRoot(page, frame);
@@ -78,10 +173,11 @@ export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) 
       ? root.locator("body")
       : root.locator("main").first();
 
-  const snap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
+  const rawSnap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
     if (ref || scope === "body") throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : "body"}`);
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
+  const snap = await redactSnapshot(root, taskId, rawSnap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -267,6 +363,26 @@ export async function typeText(taskId, { ref, text, pressEnter = false, frame, t
     await locator.click({ timeout }); // real click to focus, same trust concern as typing
     await locator.pressSequentially(text, { delay: 30, timeout });
     if (pressEnter) await locator.press("Enter", { timeout });
+    return { result: "typed" };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- typeSecret: same real-CDP-keystroke path as typeText, but for wallet-resolved values.
+// Called from agent.js's type_saved handler with a value pulled straight out of wallet.js —
+// this function's caller is the only place that value ever exists as a string; it's not
+// logged, not put in a tool result, and the ref gets marked sensitive so every later
+// snapshot/diff redacts it even after this call returns. ---
+
+export async function typeSecret(taskId, { ref, value, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  markRefSensitive(taskId, ref);
+  try {
+    const locator = root.locator(`aria-ref=${ref}`);
+    await locator.click({ timeout });
+    await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {
     return { error: String(e.message ?? e) };

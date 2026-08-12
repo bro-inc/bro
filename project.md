@@ -98,6 +98,34 @@ management if this ever serves more than one person; and the login/identity side
 the older `WALLET_MASTER_KEY`-only model by design (unattended browsing needs to work with
 nobody present, so it can't get this same treatment — see PROVIDERS/`load_login` above).
 
+Two more real gaps identified and reasoned through (the phone unlocking a card is not the
+end of the exposure — the backend still momentarily holds the plaintext to actually type it,
+since something has to hold the value locally to drive Browserbase's CDP keystroke commands
+at all; that part is structurally unavoidable given this architecture, not a bug):
+
+- **Server ↔ Browserbase channel**: verified directly — `connectUrl` is `wss://` (TLS), the
+  REST API (`sessions.create`) is `https://api.browserbase.com` by SDK default, and
+  `connectUrl` is used exactly once inline in `tools.js`, never logged/persisted/returned to
+  the model. Passive interception isn't a real risk here. Two things that remain true but
+  aren't "fixed" by anything in this codebase: that URL is a bearer credential (whoever has
+  it can join the live session — has to stay un-logged as the code evolves, not
+  self-enforcing), and Browserbase's own infrastructure runs the actual browser process, so
+  trusting them not to observe DOM/keystroke data inside hosted sessions is an inherent
+  vendor-trust decision, not something engineerable away.
+- **Card residency window in server memory**: this WAS a real bug, now fixed.
+  `activeCard` (`agent.js`) previously only got cleared in `runTask`'s `finally` — meaning a
+  card unlocked early in a task stayed in server memory for however long the *rest* of the
+  task took, possibly many more turns/minutes, not just the few seconds needed to fill six
+  fields. `setActiveCard`/`clearActiveCard` now bound this to a fixed `CARD_TTL_MS` (60s)
+  regardless of what else the task does afterward — verified the timer mechanism directly
+  (present immediately, still present before TTL, gone after). This bounds the exposure, it
+  doesn't eliminate it — the only way to eliminate it entirely would be the phone (or a
+  phone-controlled proxy) driving the CDP session directly for just the typing step, never
+  handing plaintext to this backend at all; that's a real architectural option for later, not
+  built. For the exposure that remains, a merchant-locked/spend-capped virtual card number
+  (issuer-enforced, not app-enforced) is still the strongest available mitigant, discussed
+  but not implemented.
+
 Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
 (`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
 verified directly (same identity reused across two sites without retyping the secret,

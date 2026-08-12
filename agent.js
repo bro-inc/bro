@@ -32,7 +32,36 @@ const CARD_FIELDS = {
 // type_saved's card-field branch. Cards aren't site-scoped (the same card is reused across
 // checkouts everywhere), so this is deliberately a separate step from the identity lookup
 // below, which is also global, not resolved automatically off the current domain.
+//
+// CARD_TTL_MS bounds how long the decrypted plaintext can sit in this process's memory after
+// the phone unlocks it — a real gap otherwise: without this, activeCard only ever got cleared
+// in runTask's `finally`, meaning a card unlocked early in a task stayed in memory for however
+// long the REST of the task took, possibly many more turns/minutes, not just the few seconds
+// actually needed to fill six fields. This doesn't eliminate the exposure (something has to
+// hold the value locally to issue the CDP keystroke commands at all — that's unavoidable given
+// this process is the one driving Browserbase), it bounds it to a fixed, short worst case
+// regardless of what else the task does afterward. A card form that legitimately needs fields
+// filled in more than one type_saved call across screens still works fine within the window;
+// past it, type_saved just errors same as "no card loaded" and the model calls load_saved_card
+// again, re-prompting the phone — a deliberate fail-closed tradeoff, not a bug.
+const CARD_TTL_MS = 60_000;
 const activeCard = new Map();
+const cardTimers = new Map();
+
+function setActiveCard(taskId, entry) {
+  activeCard.set(taskId, entry);
+  clearTimeout(cardTimers.get(taskId));
+  cardTimers.set(
+    taskId,
+    setTimeout(() => activeCard.delete(taskId), CARD_TTL_MS),
+  );
+}
+
+function clearActiveCard(taskId) {
+  clearTimeout(cardTimers.get(taskId));
+  cardTimers.delete(taskId);
+  activeCard.delete(taskId);
+}
 
 // Which sign-in identity is "loaded" right now, per task — set by load_login, consumed by
 // type_saved's identity-field branch (email/username/password). Same shape as activeCard:
@@ -96,15 +125,20 @@ async function resolveLoadSavedCard(taskId) {
 
   if (choice.addNew) {
     const { label, card } = await collectNewCard();
-    saveCard(label, card);
-    activeCard.set(taskId, { label, card });
+    await saveCard(label, card);
+    setActiveCard(taskId, { label, card });
     return {
       result: `Added and loaded card "${label}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
     };
   }
 
   const picked = cards[choice.index];
-  activeCard.set(taskId, { label: picked.label, card: getCard(picked.label) });
+  // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
+  // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
+  // real value without it, and it only ever happens right here, after a real human pick.
+  // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
+  // doesn't get to sit in memory for however long the rest of the task takes.
+  setActiveCard(taskId, { label: picked.label, card: await getCard(picked.label) });
   return {
     result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
   };
@@ -515,7 +549,7 @@ export async function runTask(userPrompt) {
     }
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
   } finally {
-    activeCard.delete(taskId);
+    clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     await closePage(taskId);
     closePrompts();

@@ -46,6 +46,86 @@ all six card fields fill via `type_saved`, `request_confirmation` gates the fina
 click, and no plaintext secret appears anywhere in a snapshot, a log line, or the model's
 context at any point.
 
+Card storage is genuinely zero-knowledge now, not just moving toward it (goal: prove
+1Password-grade trust for putting a real card in). The core problem, thought through
+explicitly rather than assumed away: true zero-knowledge (server never *can* decrypt) is
+structurally incompatible with a scheduled/unattended task, since decrypt capability has to
+live somewhere reachable by automation if no human's device is present when it fires —
+that's not an engineering gap, it's a hard tradeoff. The resolution: cards specifically CAN
+be zero-knowledge, because a card is only ever used at a moment that already needs live
+human approval before money moves (`request_confirmation`) — so the decrypt key can live
+only on the user's phone and get invoked at that same approval moment, never held by the
+backend at rest. Logins used for pure unattended browsing/monitoring (no purchase) can't get
+this — they have to work with nobody present — so they stay on a separate, narrower-scoped
+model (KMS-backed, audited, per-task-scoped access), not attempted yet.
+
+An earlier version of this (per-card AES encryption, still keyed off `WALLET_MASTER_KEY`)
+looked like progress but wasn't, really — worth recording why, since it was a real
+misjudgment: the backend already had a procedural gate (`load_saved_card`'s picker,
+`resolveLoadSavedCard` in `agent.js`), and per-card encryption only narrowed what was
+exposed in memory at a given instant. It didn't change WHO could decrypt — the same process
+holding `WALLET_MASTER_KEY` could call `getCard()` for any label at any time, gate or not
+(confirmed directly — the verification scripts for that step did exactly this, bypassing the
+picker entirely). The picker was never a security boundary, only a UI convention; nothing
+about encryption granularity fixes that.
+
+What actually fixes it, built and verified: `phone.js` holds a separate RSA keypair whose
+private key is wrapped by its own passphrase — structurally independent from
+`WALLET_MASTER_KEY`, never stored in `.env` or anywhere the backend reads on its own. Card
+secrets use hybrid encryption (`encryptCardSecret`/`decryptCardSecret` in `wallet.js`): a
+random per-card AES-256-GCM key encrypts the real fields, and that small AES key is
+RSA-OAEP-wrapped to the phone's public key. `WALLET_MASTER_KEY` still gates the outer wallet
+file (labels, `brand`/`last4`, which cards exist), but getting past that only ever reveals
+opaque ciphertext — decrypting requires `phoneUnlockAesKey`, which always prompts live for
+the phone passphrase (`askSecret`, currently the same terminal used for everything else —
+a real push+biometric mobile flow is a front-end swap on top of this same keypair-custody
+model later, not a rebuild of it). `getCard`/`saveCard` are async now to reflect that a real
+decrypt always means a live prompt, no synchronous/cached path exists.
+
+Verified directly, not just claimed: saved a card (triggers first-time phone keystore
+setup), decrypted it with the correct passphrase (succeeds), decrypted with the wrong
+passphrase (fails cleanly — "Wrong phone passphrase — card use denied"), and — the actual
+proof — simulated a fully compromised backend with real `WALLET_MASTER_KEY` and full
+filesystem read access to both `data/wallet/` and `data/phone-keystore/`: it can read
+`brand`/`last4` (fine, always could) but cannot derive the card's AES key or unwrap the
+phone's private key by any means, because that key was never related to `WALLET_MASTER_KEY`
+at all. Confirmed the attempt fails on the auth tag, not just "the UI doesn't offer this
+path" — the ciphertext is genuinely opaque without the phone passphrase.
+
+Not done: an actual mobile app / push-notification + biometric flow (currently a terminal
+`askSecret` prompt stands in for "the phone"); multi-card/multi-user phone-passphrase
+management if this ever serves more than one person; and the login/identity side still uses
+the older `WALLET_MASTER_KEY`-only model by design (unattended browsing needs to work with
+nobody present, so it can't get this same treatment — see PROVIDERS/`load_login` above).
+
+Two more real gaps identified and reasoned through (the phone unlocking a card is not the
+end of the exposure — the backend still momentarily holds the plaintext to actually type it,
+since something has to hold the value locally to drive Browserbase's CDP keystroke commands
+at all; that part is structurally unavoidable given this architecture, not a bug):
+
+- **Server ↔ Browserbase channel**: verified directly — `connectUrl` is `wss://` (TLS), the
+  REST API (`sessions.create`) is `https://api.browserbase.com` by SDK default, and
+  `connectUrl` is used exactly once inline in `tools.js`, never logged/persisted/returned to
+  the model. Passive interception isn't a real risk here. Two things that remain true but
+  aren't "fixed" by anything in this codebase: that URL is a bearer credential (whoever has
+  it can join the live session — has to stay un-logged as the code evolves, not
+  self-enforcing), and Browserbase's own infrastructure runs the actual browser process, so
+  trusting them not to observe DOM/keystroke data inside hosted sessions is an inherent
+  vendor-trust decision, not something engineerable away.
+- **Card residency window in server memory**: this WAS a real bug, now fixed.
+  `activeCard` (`agent.js`) previously only got cleared in `runTask`'s `finally` — meaning a
+  card unlocked early in a task stayed in server memory for however long the *rest* of the
+  task took, possibly many more turns/minutes, not just the few seconds needed to fill six
+  fields. `setActiveCard`/`clearActiveCard` now bound this to a fixed `CARD_TTL_MS` (60s)
+  regardless of what else the task does afterward — verified the timer mechanism directly
+  (present immediately, still present before TTL, gone after). This bounds the exposure, it
+  doesn't eliminate it — the only way to eliminate it entirely would be the phone (or a
+  phone-controlled proxy) driving the CDP session directly for just the typing step, never
+  handing plaintext to this backend at all; that's a real architectural option for later, not
+  built. For the exposure that remains, a merchant-locked/spend-capped virtual card number
+  (issuer-enforced, not app-enforced) is still the strongest available mitigant, discussed
+  but not implemented.
+
 Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
 (`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
 verified directly (same identity reused across two sites without retyping the secret,
@@ -215,7 +295,16 @@ payment/login page.
   marker ending in `:`) swallow the entire next line, including its own ref, into what looked
   like the first line's "value" — also caught by testing, not by inspection.
 - `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards`,
-  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators.
+  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Card secrets specifically
+  use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
+  going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
+  split exists and what it actually proves against a compromised backend.
+- `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
+  it once (private key immediately wrapped with its own passphrase, never written unwrapped
+  to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
+  key, and it always prompts live (`askSecret`) — no cached unlock, no env var bypass. Stands
+  in for a real mobile app; the keypair-custody model underneath doesn't change when that
+  swap happens later, only the passphrase-prompt front-end does.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
   `askSecret` (plain visible input by default — `WALLET_MASK_SECRETS=1` opts back into
   masked/asterisk input), `askChoice` (numbered picker, always includes

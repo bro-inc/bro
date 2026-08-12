@@ -54,9 +54,10 @@ export const PROVIDERS = {
   phone_otp: { label: "Phone number", logo: "📱", identityFields: ["phone"], secretFields: [] },
 };
 
-import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypto";
+import { randomBytes, createCipheriv, createDecipheriv, scryptSync, publicEncrypt, constants } from "crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import path from "path";
+import { getOrCreatePublicKey, phoneUnlockAesKey } from "./phone.js";
 
 const WALLET_DIR = path.join(process.cwd(), "data", "wallet");
 const WALLET_PATH = path.join(WALLET_DIR, "wallet.enc.json");
@@ -69,27 +70,34 @@ function deriveKey(masterKey) {
   return scryptSync(masterKey, SALT, 32);
 }
 
-// Card secrets get a SECOND, independent layer of encryption nested inside the file-level
-// one — same derived key, but its own IV per card, so each card's ciphertext is opaque on
-// its own regardless of the outer file already being decrypted. This is what makes
-// per-card decryption meaningful rather than cosmetic: loadStore() decrypting the whole
-// file (needed just to read siteLogins/identities/card labels) does NOT expose any card's
-// cardNumber/cvv/etc — those stay behind this inner layer until specifically requested by
-// label, e.g. only after a human has actually picked which card to use (see
-// resolveLoadSavedCard in agent.js). Verified directly: corrupting one card's inner
-// ciphertext byte-for-byte doesn't affect reading any other card's secrets or the plain
-// label/brand/last4 list at all — proof the isolation is real, not just structural.
-function encryptCardSecret(secret, masterKey = process.env.WALLET_MASTER_KEY) {
-  const key = deriveKey(masterKey);
+// Card secrets are encrypted to the PHONE's public key (phone.js), not WALLET_MASTER_KEY —
+// this is the actual zero-knowledge property, not just per-card isolation. RSA can't
+// directly encrypt an arbitrary-length payload, so this is standard hybrid encryption: a
+// random per-card AES-256-GCM key encrypts the real secret, and only that small AES key gets
+// RSA-wrapped to the phone's public key. WALLET_MASTER_KEY (deriveKey above) still gates the
+// outer wallet FILE — labels, brand/last4, which cards exist at all — but getting past that
+// only ever reveals opaque ciphertext + a wrapped key here, never the card itself. Decrypting
+// requires phoneUnlockAesKey, which always prompts live for the phone passphrase — a
+// structurally separate secret the backend never holds on its own. Even someone with full
+// WALLET_MASTER_KEY + filesystem access cannot produce a usable card without it.
+async function encryptCardSecret(secret) {
+  const publicKey = await getOrCreatePublicKey();
+  const aesKey = randomBytes(32);
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const cipher = createCipheriv("aes-256-gcm", aesKey, iv);
   const ciphertext = Buffer.concat([cipher.update(JSON.stringify(secret), "utf8"), cipher.final()]);
-  return { iv: iv.toString("base64"), authTag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
+  const wrappedKey = publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, aesKey);
+  return {
+    iv: iv.toString("base64"),
+    authTag: cipher.getAuthTag().toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+    wrappedKey: wrappedKey.toString("base64"),
+  };
 }
 
-function decryptCardSecret(encrypted, masterKey = process.env.WALLET_MASTER_KEY) {
-  const key = deriveKey(masterKey);
-  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(encrypted.iv, "base64"));
+async function decryptCardSecret(encrypted) {
+  const aesKey = await phoneUnlockAesKey(encrypted.wrappedKey);
+  const decipher = createDecipheriv("aes-256-gcm", aesKey, Buffer.from(encrypted.iv, "base64"));
   decipher.setAuthTag(Buffer.from(encrypted.authTag, "base64"));
   const plaintext = Buffer.concat([decipher.update(Buffer.from(encrypted.ciphertext, "base64")), decipher.final()]);
   return JSON.parse(plaintext.toString("utf8"));
@@ -233,17 +241,19 @@ export function listCards() {
 
 // Decrypts ONLY this card's inner ciphertext — call this after a card has actually been
 // selected (e.g. from load_saved_card's picker), never speculatively for every saved card.
-export function getCard(label) {
+// Async now: decryptCardSecret goes through phone.js, which always prompts live for the
+// phone passphrase — there's no synchronous path to a card's real value anymore.
+export async function getCard(label) {
   const entry = loadStore().cards[label];
   return entry ? decryptCardSecret(entry.encrypted) : null;
 }
 
-export function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
+export async function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
   const store = loadStore();
   store.cards[label] = {
     brand: detectBrand(cardNumber),
     last4: String(cardNumber).replace(/\D/g, "").slice(-4),
-    encrypted: encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
+    encrypted: await encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
     savedAt: new Date().toISOString(),
   };
   saveStore(store);

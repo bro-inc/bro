@@ -46,36 +46,57 @@ all six card fields fill via `type_saved`, `request_confirmation` gates the fina
 click, and no plaintext secret appears anywhere in a snapshot, a log line, or the model's
 context at any point.
 
-Card storage is mid-way toward a zero-knowledge model (goal: prove 1Password-grade trust
-for putting a real card in). The core problem, thought through explicitly rather than
-assumed away: true zero-knowledge (server never *can* decrypt) is structurally incompatible
-with a scheduled/unattended task, since decrypt capability has to live somewhere reachable
-by automation if no human's device is present when it fires — that's not an engineering gap,
-it's a hard tradeoff. The resolution: cards specifically CAN be zero-knowledge, because a
-card is only ever used at a moment that already needs live human approval before money
-moves (`request_confirmation`) — so the decrypt key can live only on the user's phone and
-get invoked at that same approval moment, never held by the backend at rest. Logins used for
-pure unattended browsing/monitoring (no purchase) can't get this — they have to work with
-nobody present — so they stay on a separate, narrower-scoped model (KMS-backed, audited,
-per-task-scoped access), not attempted yet.
+Card storage is genuinely zero-knowledge now, not just moving toward it (goal: prove
+1Password-grade trust for putting a real card in). The core problem, thought through
+explicitly rather than assumed away: true zero-knowledge (server never *can* decrypt) is
+structurally incompatible with a scheduled/unattended task, since decrypt capability has to
+live somewhere reachable by automation if no human's device is present when it fires —
+that's not an engineering gap, it's a hard tradeoff. The resolution: cards specifically CAN
+be zero-knowledge, because a card is only ever used at a moment that already needs live
+human approval before money moves (`request_confirmation`) — so the decrypt key can live
+only on the user's phone and get invoked at that same approval moment, never held by the
+backend at rest. Logins used for pure unattended browsing/monitoring (no purchase) can't get
+this — they have to work with nobody present — so they stay on a separate, narrower-scoped
+model (KMS-backed, audited, per-task-scoped access), not attempted yet.
 
-First step toward the card side, done and verified: each card now has its own independent
-inner encryption (`encryptCardSecret`/`decryptCardSecret` in `wallet.js`), nested inside the
-existing file-level encryption, with its own IV per card. `listCards()` (the picker) reads
-only plaintext `brand`/`last4` and never decrypts any card's secret fields; `getCard(label)`
-decrypts *only* the one card actually requested, which already only happens after a human
-has picked it (`resolveLoadSavedCard` in `agent.js`, unchanged — same call order as before,
-now actually scoped correctly underneath it). Verified directly: corrupted one saved card's
-inner ciphertext on disk and confirmed `listCards()` and the *other* card's `getCard()` were
-completely unaffected, while the corrupted card's `getCard()` failed cleanly on the auth tag
-— real isolation, not just code organization.
+An earlier version of this (per-card AES encryption, still keyed off `WALLET_MASTER_KEY`)
+looked like progress but wasn't, really — worth recording why, since it was a real
+misjudgment: the backend already had a procedural gate (`load_saved_card`'s picker,
+`resolveLoadSavedCard` in `agent.js`), and per-card encryption only narrowed what was
+exposed in memory at a given instant. It didn't change WHO could decrypt — the same process
+holding `WALLET_MASTER_KEY` could call `getCard()` for any label at any time, gate or not
+(confirmed directly — the verification scripts for that step did exactly this, bypassing the
+picker entirely). The picker was never a security boundary, only a UI convention; nothing
+about encryption granularity fixes that.
 
-Explicitly NOT done yet, and this is the bigger remaining piece: `WALLET_MASTER_KEY` is
-still one static secret the backend process always has access to — decryption is scoped
-per-card now, but not yet gated behind a live, phone-side unlock. The actual zero-knowledge
-property (server never holds standing decrypt capability at all, only your phone can release
-it, at the moment of approval) needs a real phone-side component and a secure channel to
-deliver the unlocked secret to wherever the browser session actually is — not built.
+What actually fixes it, built and verified: `phone.js` holds a separate RSA keypair whose
+private key is wrapped by its own passphrase — structurally independent from
+`WALLET_MASTER_KEY`, never stored in `.env` or anywhere the backend reads on its own. Card
+secrets use hybrid encryption (`encryptCardSecret`/`decryptCardSecret` in `wallet.js`): a
+random per-card AES-256-GCM key encrypts the real fields, and that small AES key is
+RSA-OAEP-wrapped to the phone's public key. `WALLET_MASTER_KEY` still gates the outer wallet
+file (labels, `brand`/`last4`, which cards exist), but getting past that only ever reveals
+opaque ciphertext — decrypting requires `phoneUnlockAesKey`, which always prompts live for
+the phone passphrase (`askSecret`, currently the same terminal used for everything else —
+a real push+biometric mobile flow is a front-end swap on top of this same keypair-custody
+model later, not a rebuild of it). `getCard`/`saveCard` are async now to reflect that a real
+decrypt always means a live prompt, no synchronous/cached path exists.
+
+Verified directly, not just claimed: saved a card (triggers first-time phone keystore
+setup), decrypted it with the correct passphrase (succeeds), decrypted with the wrong
+passphrase (fails cleanly — "Wrong phone passphrase — card use denied"), and — the actual
+proof — simulated a fully compromised backend with real `WALLET_MASTER_KEY` and full
+filesystem read access to both `data/wallet/` and `data/phone-keystore/`: it can read
+`brand`/`last4` (fine, always could) but cannot derive the card's AES key or unwrap the
+phone's private key by any means, because that key was never related to `WALLET_MASTER_KEY`
+at all. Confirmed the attempt fails on the auth tag, not just "the UI doesn't offer this
+path" — the ciphertext is genuinely opaque without the phone passphrase.
+
+Not done: an actual mobile app / push-notification + biometric flow (currently a terminal
+`askSecret` prompt stands in for "the phone"); multi-card/multi-user phone-passphrase
+management if this ever serves more than one person; and the login/identity side still uses
+the older `WALLET_MASTER_KEY`-only model by design (unattended browsing needs to work with
+nobody present, so it can't get this same treatment — see PROVIDERS/`load_login` above).
 
 Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
 (`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
@@ -246,10 +267,16 @@ payment/login page.
   marker ending in `:`) swallow the entire next line, including its own ref, into what looked
   like the first line's "value" — also caught by testing, not by inspection.
 - `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards`,
-  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Cards get a second,
-  independent encryption layer per card (`encryptCardSecret`/`decryptCardSecret`) nested
-  inside the file-level one, own IV each — this is what makes `getCard(label)` a real
-  per-card decrypt rather than just re-reading an already-fully-decrypted store.
+  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Card secrets specifically
+  use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
+  going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
+  split exists and what it actually proves against a compromised backend.
+- `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
+  it once (private key immediately wrapped with its own passphrase, never written unwrapped
+  to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
+  key, and it always prompts live (`askSecret`) — no cached unlock, no env var bypass. Stands
+  in for a real mobile app; the keypair-custody model underneath doesn't change when that
+  swap happens later, only the passphrase-prompt front-end does.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
   `askSecret` (plain visible input by default — `WALLET_MASK_SECRETS=1` opts back into
   masked/asterisk input), `askChoice` (numbered picker, always includes

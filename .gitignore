@@ -5,3 +5,4 @@ chrome-profile-copy/
 *.log
 data/wallet/
 data/browserbase/
+data/phone-keystore/

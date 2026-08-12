@@ -96,7 +96,7 @@ async function resolveLoadSavedCard(taskId) {
 
   if (choice.addNew) {
     const { label, card } = await collectNewCard();
-    saveCard(label, card);
+    await saveCard(label, card);
     activeCard.set(taskId, { label, card });
     return {
       result: `Added and loaded card "${label}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
@@ -104,7 +104,10 @@ async function resolveLoadSavedCard(taskId) {
   }
 
   const picked = cards[choice.index];
-  activeCard.set(taskId, { label: picked.label, card: getCard(picked.label) });
+  // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
+  // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
+  // real value without it, and it only ever happens right here, after a real human pick.
+  activeCard.set(taskId, { label: picked.label, card: await getCard(picked.label) });
   return {
     result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
   };

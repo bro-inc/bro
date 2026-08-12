@@ -46,6 +46,37 @@ all six card fields fill via `type_saved`, `request_confirmation` gates the fina
 click, and no plaintext secret appears anywhere in a snapshot, a log line, or the model's
 context at any point.
 
+Card storage is mid-way toward a zero-knowledge model (goal: prove 1Password-grade trust
+for putting a real card in). The core problem, thought through explicitly rather than
+assumed away: true zero-knowledge (server never *can* decrypt) is structurally incompatible
+with a scheduled/unattended task, since decrypt capability has to live somewhere reachable
+by automation if no human's device is present when it fires — that's not an engineering gap,
+it's a hard tradeoff. The resolution: cards specifically CAN be zero-knowledge, because a
+card is only ever used at a moment that already needs live human approval before money
+moves (`request_confirmation`) — so the decrypt key can live only on the user's phone and
+get invoked at that same approval moment, never held by the backend at rest. Logins used for
+pure unattended browsing/monitoring (no purchase) can't get this — they have to work with
+nobody present — so they stay on a separate, narrower-scoped model (KMS-backed, audited,
+per-task-scoped access), not attempted yet.
+
+First step toward the card side, done and verified: each card now has its own independent
+inner encryption (`encryptCardSecret`/`decryptCardSecret` in `wallet.js`), nested inside the
+existing file-level encryption, with its own IV per card. `listCards()` (the picker) reads
+only plaintext `brand`/`last4` and never decrypts any card's secret fields; `getCard(label)`
+decrypts *only* the one card actually requested, which already only happens after a human
+has picked it (`resolveLoadSavedCard` in `agent.js`, unchanged — same call order as before,
+now actually scoped correctly underneath it). Verified directly: corrupted one saved card's
+inner ciphertext on disk and confirmed `listCards()` and the *other* card's `getCard()` were
+completely unaffected, while the corrupted card's `getCard()` failed cleanly on the auth tag
+— real isolation, not just code organization.
+
+Explicitly NOT done yet, and this is the bigger remaining piece: `WALLET_MASTER_KEY` is
+still one static secret the backend process always has access to — decryption is scoped
+per-card now, but not yet gated behind a live, phone-side unlock. The actual zero-knowledge
+property (server never holds standing decrypt capability at all, only your phone can release
+it, at the moment of approval) needs a real phone-side component and a secure channel to
+deliver the unlocked secret to wherever the browser session actually is — not built.
+
 Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
 (`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
 verified directly (same identity reused across two sites without retyping the secret,
@@ -215,7 +246,10 @@ payment/login page.
   marker ending in `:`) swallow the entire next line, including its own ref, into what looked
   like the first line's "value" — also caught by testing, not by inspection.
 - `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards`,
-  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators.
+  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Cards get a second,
+  independent encryption layer per card (`encryptCardSecret`/`decryptCardSecret`) nested
+  inside the file-level one, own IV each — this is what makes `getCard(label)` a real
+  per-card decrypt rather than just re-reading an already-fully-decrypted store.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
   `askSecret` (plain visible input by default — `WALLET_MASK_SECRETS=1` opts back into
   masked/asterisk input), `askChoice` (numbered picker, always includes

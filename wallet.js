@@ -69,6 +69,32 @@ function deriveKey(masterKey) {
   return scryptSync(masterKey, SALT, 32);
 }
 
+// Card secrets get a SECOND, independent layer of encryption nested inside the file-level
+// one — same derived key, but its own IV per card, so each card's ciphertext is opaque on
+// its own regardless of the outer file already being decrypted. This is what makes
+// per-card decryption meaningful rather than cosmetic: loadStore() decrypting the whole
+// file (needed just to read siteLogins/identities/card labels) does NOT expose any card's
+// cardNumber/cvv/etc — those stay behind this inner layer until specifically requested by
+// label, e.g. only after a human has actually picked which card to use (see
+// resolveLoadSavedCard in agent.js). Verified directly: corrupting one card's inner
+// ciphertext byte-for-byte doesn't affect reading any other card's secrets or the plain
+// label/brand/last4 list at all — proof the isolation is real, not just structural.
+function encryptCardSecret(secret, masterKey = process.env.WALLET_MASTER_KEY) {
+  const key = deriveKey(masterKey);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(secret), "utf8"), cipher.final()]);
+  return { iv: iv.toString("base64"), authTag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
+}
+
+function decryptCardSecret(encrypted, masterKey = process.env.WALLET_MASTER_KEY) {
+  const key = deriveKey(masterKey);
+  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(encrypted.iv, "base64"));
+  decipher.setAuthTag(Buffer.from(encrypted.authTag, "base64"));
+  const plaintext = Buffer.concat([decipher.update(Buffer.from(encrypted.ciphertext, "base64")), decipher.final()]);
+  return JSON.parse(plaintext.toString("utf8"));
+}
+
 function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
   if (!existsSync(WALLET_PATH)) return { identities: {}, siteLogins: {}, cards: {} };
   const key = deriveKey(masterKey);
@@ -190,32 +216,34 @@ export function describeIdentity(entry) {
 
 // --- cards ---
 // Card fields resolvable via type_saved once a card is active: card-number, expiry-month,
-// expiry-year, cvv, name, zip. `last4`/`brand` are derived once at save time purely for
-// display in the CLI picker — never treated as authoritative (re-derived from the real
-// number if they ever disagree).
+// expiry-year, cvv, name, zip. `brand`/`last4` are plaintext at the file level (derived once
+// at save time, purely for display in the CLI picker — never treated as authoritative,
+// re-derived from the real number if they ever disagree) — everything else
+// (cardNumber/expiry/cvv/name/zip) lives only inside `encrypted`, see encryptCardSecret
+// above. This split is deliberate: listCards() (the picker) never decrypts a single card's
+// secret fields, only getCard(label) does, and only for the one label actually requested.
 
 export function listCards() {
   return Object.entries(loadStore().cards).map(([label, c]) => ({
     label,
     brand: c.brand,
-    last4: c.cardNumber.slice(-4),
+    last4: c.last4,
   }));
 }
 
+// Decrypts ONLY this card's inner ciphertext — call this after a card has actually been
+// selected (e.g. from load_saved_card's picker), never speculatively for every saved card.
 export function getCard(label) {
-  return loadStore().cards[label] || null;
+  const entry = loadStore().cards[label];
+  return entry ? decryptCardSecret(entry.encrypted) : null;
 }
 
 export function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
   const store = loadStore();
   store.cards[label] = {
-    cardNumber,
-    expiryMonth,
-    expiryYear,
-    cvv,
-    name,
-    zip,
     brand: detectBrand(cardNumber),
+    last4: String(cardNumber).replace(/\D/g, "").slice(-4),
+    encrypted: encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
     savedAt: new Date().toISOString(),
   };
   saveStore(store);

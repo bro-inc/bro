@@ -14,6 +14,29 @@ const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
 
+// --- Browserbase Context: the cloud equivalent of LOCAL_CDP_URL's chrome-profile-copy/ —
+// cookies/localStorage/IndexedDB persist across sessions tied to this one ID, so a session
+// that logged into Google once doesn't have to do it again next time. Single-user for now
+// (same posture as WALLET_MASTER_KEY, wallet.js) — one context ID cached to disk and reused
+// on every future Browserbase run; per-user context provisioning is the multi-tenant version
+// of this later, same shape as the wallet's already-known single-user gap.
+//
+// Created lazily, once, the first time a Browserbase session is actually needed — not at
+// import time — so LOCAL_CDP_URL-only runs (most local dev so far) never touch the
+// Browserbase API at all, and so BROWSERBASE_API_KEY being unset doesn't break local runs.
+const BROWSERBASE_DIR = new URL("./data/browserbase/", import.meta.url).pathname;
+const CONTEXT_PATH = `${BROWSERBASE_DIR}context.json`;
+
+async function getOrCreateContextId() {
+  if (fs.existsSync(CONTEXT_PATH)) {
+    return JSON.parse(fs.readFileSync(CONTEXT_PATH, "utf8")).id;
+  }
+  const context = await bb.contexts.create({ projectId: process.env.BROWSERBASE_PROJECT_ID });
+  fs.mkdirSync(BROWSERBASE_DIR, { recursive: true });
+  fs.writeFileSync(CONTEXT_PATH, JSON.stringify({ id: context.id, createdAt: new Date().toISOString() }, null, 2));
+  return context.id;
+}
+
 // Refs the wallet has typed a secret into this task, e.g. after type_saved({ ref: "e6",
 // field: "password" }). takeSnapshot strips these on every future read — see the redaction
 // pass below. Never cleared mid-task (a ref that held a secret once stays redacted even if
@@ -50,14 +73,29 @@ function trackPage(taskId, page, parent) {
   }
 }
 
+// Browserbase session ID per task, kept only so closePage can request a clean release (below)
+// — not needed for LOCAL_CDP_URL, which never creates a Browserbase session at all.
+const sessionIds = new Map();
+
 async function resolvePage(taskId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
   // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
   // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session.
-  const browser = process.env.LOCAL_CDP_URL
-    ? await chromium.connectOverCDP(process.env.LOCAL_CDP_URL)
-    : await chromium.connectOverCDP((await bb.sessions.create({ projectId: process.env.BROWSERBASE_PROJECT_ID })).connectUrl);
+  // Otherwise, every Browserbase session is created against the one persistent Context (see
+  // getOrCreateContextId above) — persist: true is what makes it durable past this single
+  // session, not just shared within it.
+  let browser;
+  if (process.env.LOCAL_CDP_URL) {
+    browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+  } else {
+    const session = await bb.sessions.create({
+      projectId: process.env.BROWSERBASE_PROJECT_ID,
+      browserSettings: { context: { id: await getOrCreateContextId(), persist: true } },
+    });
+    sessionIds.set(taskId, session.id);
+    browser = await chromium.connectOverCDP(session.connectUrl);
+  }
 
   const context = browser.contexts()[0];
   // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
@@ -78,9 +116,18 @@ export async function currentUrl(taskId) {
 
 export async function closePage(taskId) {
   const page = pages.get(taskId);
+  const sessionId = sessionIds.get(taskId);
   lastSnapshotPath.delete(taskId);
   sensitiveRefs.delete(taskId);
+  sessionIds.delete(taskId);
   if (!page) return;
+  // For Browserbase specifically: request a clean release before disconnecting, not just a
+  // raw CDP disconnect — this is what actually flushes cookies/localStorage back into the
+  // persistent Context (see getOrCreateContextId), rather than leaving that to whatever
+  // Browserbase's own idle-timeout cleanup happens to do.
+  if (sessionId) {
+    await bb.sessions.update(sessionId, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+  }
   await page.context().browser()?.close().catch(() => {});
   pages.delete(taskId);
 }

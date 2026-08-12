@@ -527,7 +527,10 @@ export async function runTask(userPrompt) {
 // Run directly: node agent.js "your task here"
 if (import.meta.url === `file://${process.argv[1]}`) {
   const prompt = process.argv.slice(2).join(" ") || "Go to example.com and tell me the page title.";
+  const startedAt = Date.now();
   runTask(prompt).then((final) => {
+    const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
+    console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);
   });
 }

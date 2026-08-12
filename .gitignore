@@ -4,3 +4,4 @@ snapshots/*.txt
 chrome-profile-copy/
 *.log
 data/wallet/
+data/browserbase/

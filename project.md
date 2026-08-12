@@ -92,12 +92,36 @@ Needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER
 `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or `LOCAL_CDP_URL` (see below), in `.env`
 (gitignored), plus `npm install`.
 
-Can drive either a fresh Browserbase session or a real local Chrome profile — set
-`LOCAL_CDP_URL` (e.g. `http://localhost:9223`) to attach to a Chrome instance launched
-against `chrome-profile-copy/` (real logins/cookies/geolocation), started with:
+Can drive either a Browserbase session or a real local Chrome profile — set `LOCAL_CDP_URL`
+(e.g. `http://localhost:9223`) to attach to a Chrome instance launched against
+`chrome-profile-copy/` (real logins/cookies/geolocation), started with:
 `Google Chrome --remote-debugging-port=9223 --user-data-dir=.../chrome-profile-copy --no-first-run --no-default-browser-check`.
 That profile's cookies persist across runs — a prior run's location/site-state can leak
 into the next one (seen with Fandango's zip cookie carrying over between tasks).
+
+Browserbase sessions are no longer one-shot — every session now runs against one persistent
+Browserbase Context (`getOrCreateContextId` in `tools.js`), the cloud equivalent of
+`chrome-profile-copy/`: cookies/localStorage/IndexedDB carry over between runs instead of
+starting cold each time, so a login done once (e.g. Google) doesn't have to happen again on
+a later session. Context ID is created lazily on first real Browserbase use and cached to
+`data/browserbase/context.json` (gitignored) — single-user for now, same posture as
+`WALLET_MASTER_KEY`; per-user context provisioning is the multi-tenant version of this,
+same shape as the wallet's already-known single-user gap. `closePage` requests a clean
+release (`sessions.update(id, {status: "REQUEST_RELEASE"})`) before disconnecting, not just
+a raw CDP disconnect, specifically so Browserbase actually flushes state into the Context
+rather than relying on idle-timeout cleanup — verified directly: two separate task runs
+reused the exact same context ID (no new one created), and both sessions showed `COMPLETED`
+via `bb.sessions.list()` right after, not left dangling.
+
+Real login into this persistent context (e.g. signing into a Google account so future
+sessions skip that step entirely) has to be done by a real terminal session, not this one —
+`ask_user`/`load_login`'s email/password prompts need an actual human typing at a real TTY;
+non-interactive invocations here just read empty piped input and auto-cancel any picker.
+Run `LOCAL_CDP_URL= node --env-file=.env agent.js "go to accounts.google.com and sign in to
+my Google account"` directly in your own terminal (the leading `LOCAL_CDP_URL=` override
+forces this specific run onto Browserbase despite it being set in `.env` for local dev) —
+whatever you log into that way persists in the Context for every future Browserbase session
+without needing to log in again.
 
 For `LOCAL_CDP_URL` specifically, every task always opens a fresh, dedicated tab
 (`context.newPage()`), never `context.pages()[0]` — confirmed directly that a real,
@@ -172,7 +196,11 @@ payment/login page.
   marks the ref sensitive), `currentUrl`, and browser session lifecycle (one active Page per
   taskId, closed when the task finishes — `trackPage` follows popups/new-tabs via
   `page.on("popup", ...)`, recursively, and reverts to the opener page if a popup closes
-  itself). `takeSnapshot` redacts before returning.
+  itself). For Browserbase specifically: `getOrCreateContextId` creates/caches one
+  persistent Context ID (`data/browserbase/context.json`), and every session is created
+  against it with `persist: true`; `closePage` requests `REQUEST_RELEASE` on the Browserbase
+  session before disconnecting so state actually flushes into the Context. `takeSnapshot`
+  redacts before returning.
   Primary path: any ref marked sensitive via `typeSecret` — matched on the ref alone, not on
   the line's accessible role, so a field the wallet filled is redacted no matter what role
   the page happens to expose it under (a real bug initially: the redaction regex required

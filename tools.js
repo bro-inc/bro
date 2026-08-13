@@ -48,6 +48,18 @@ export function markRefSensitive(taskId, ref) {
   sensitiveRefs.get(taskId).add(ref);
 }
 
+// Same idea as sensitiveRefs, for typeSecretBySelector (siteMaps.js's deterministic fills)
+// below — those never go through a snapshot at all, so there's no ref to mark at fill time.
+// Tracked by CSS selector instead, and checked live against the DOM at redaction time (same
+// trust model as the type==="password" backstop already in redactSnapshot: never trusted from
+// snapshot text, always re-checked against the real element).
+const sensitiveSelectors = new Map();
+
+export function markSelectorSensitive(taskId, selector) {
+  if (!sensitiveSelectors.has(taskId)) sensitiveSelectors.set(taskId, new Set());
+  sensitiveSelectors.get(taskId).add(selector);
+}
+
 // A click can open a new tab/window instead of navigating the current one — OAuth flows
 // (Google especially) do this routinely. Without tracking that, every action after the click
 // keeps hitting the original, now-stale page, and the popup (where the actual login UI lives)
@@ -119,6 +131,7 @@ export async function closePage(taskId) {
   const sessionId = sessionIds.get(taskId);
   lastSnapshotPath.delete(taskId);
   sensitiveRefs.delete(taskId);
+  sensitiveSelectors.delete(taskId);
   sessionIds.delete(taskId);
   if (!page) return;
   // For Browserbase specifically: request a clean release before disconnecting, not just a
@@ -182,6 +195,7 @@ const lastSnapshotPath = new Map();
 // the model's context on the very next snapshot/diff call.
 async function redactSnapshot(root, taskId, snap) {
   const tracked = sensitiveRefs.get(taskId) ?? new Set();
+  const trackedSelectors = [...(sensitiveSelectors.get(taskId) ?? [])];
   // [^\n]* everywhere, and [ \t]* (not \s*) after the colon — \s matches newlines too, which
   // let a parent line with no value of its own (e.g. "- generic [ref=f1e1]:", just a
   // container marker) swallow the *entire next line*, including its [ref=...], into what
@@ -195,6 +209,16 @@ async function redactSnapshot(root, taskId, snap) {
     allRefLines.map(async ([fullLine, , ref, valuePart]) => {
       if (!valuePart) return false; // nothing shown for this ref — nothing to redact
       if (tracked.has(ref)) return true;
+      // (c) siteMaps.js's deterministic fills (typeSecretBySelector) never get a ref marked at
+      // fill time — no snapshot was ever taken for them. Re-checked live against the real DOM,
+      // same trust model as (b) below: never trusted from anything the page itself could fake.
+      if (trackedSelectors.length > 0) {
+        const matchesTrackedSelector = await root
+          .locator(`aria-ref=${ref}`)
+          .evaluate((el, sels) => sels.some((s) => el.matches(s)), trackedSelectors)
+          .catch(() => false);
+        if (matchesTrackedSelector) return true;
+      }
       if (!/\btextbox\b|\bsearchbox\b/.test(fullLine)) return false; // (b) only makes sense for input-shaped lines
       return root
         .locator(`aria-ref=${ref}`)
@@ -428,6 +452,28 @@ export async function typeSecret(taskId, { ref, value, frame, timeout = 5000 } =
   markRefSensitive(taskId, ref);
   try {
     const locator = root.locator(`aria-ref=${ref}`);
+    await locator.click({ timeout });
+    await locator.pressSequentially(value, { delay: 30, timeout });
+    return { result: "typed" };
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+}
+
+// --- typeSecretBySelector: same real-CDP-keystroke path as typeSecret, but resolves the
+// target via a plain CSS selector (siteMaps.js's curated per-site field maps) instead of an
+// aria-ref from a snapshot the model took. This is the actual point of siteMaps.js: for a
+// known-mapped site, the field to type into is looked up deterministically — the model never
+// sees the page content that would otherwise decide it, so there's nothing for injected
+// content (a malicious ad, a poisoned review) to influence. markSelectorSensitive (not
+// markRefSensitive — no ref exists here, no snapshot was taken) is what makes redactSnapshot
+// still catch this value if a later snapshot/diff call happens to include this field. ---
+export async function typeSecretBySelector(taskId, { selector, value, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId);
+  const root = resolveRoot(page, frame);
+  markSelectorSensitive(taskId, selector);
+  try {
+    const locator = root.locator(selector);
     await locator.click({ timeout });
     await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };

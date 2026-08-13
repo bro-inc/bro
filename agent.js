@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeSecretBySelector, currentUrl } from "./tools.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
   siteKeyFromUrl,
@@ -15,6 +15,23 @@ import {
   saveCard,
 } from "./wallet.js";
 import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
+import { findFieldSelector } from "./siteMaps.js";
+
+// Maps type_saved's existing field-name vocabulary (kebab-case, what the model already knows)
+// to siteMaps.js's field keys (camelCase, matching Map the Web's own schema vocabulary —
+// see siteMaps.js's header for why that's the convention used there). Kept here rather than
+// in siteMaps.js because this mapping is specifically about bridging this tool surface to that
+// data, not a property of the data itself.
+const SITE_MAP_FIELD_KEYS = {
+  "card-number": "cardNumber",
+  "expiry-month": "cardExpirationMonth",
+  "expiry-year": "cardExpirationYear",
+  cvv: "cardCvv",
+  name: "cardholderName",
+  username: "username",
+  password: "password",
+  email: "email",
+};
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -112,6 +129,42 @@ async function resolveTypeSaved(taskId, { fields }) {
     }
   }
   return { result: results };
+}
+
+// Deterministic alternative to type_saved for a known-mapped site (siteMaps.js) — the target
+// field is looked up by a curated selector, never a ref the model picked off a snapshot, so
+// injected page content (a review, a listing, a compromised ad) has nothing to influence for
+// this field. Value resolution is otherwise identical to resolveOneSavedField above — same
+// activeCard/activeIdentity, same "load_saved_card/load_login first" requirement — only the
+// targeting mechanism differs. Deliberately NOT a merge with resolveOneSavedField: keeping
+// them separate means this new, less-tested path can't regress the existing ref-based one.
+async function resolveFillMappedField(taskId, { category, field }) {
+  const mapKey = SITE_MAP_FIELD_KEYS[field];
+  if (!mapKey) {
+    return { error: `Unknown field "${field}". Known: ${Object.keys(SITE_MAP_FIELD_KEYS).join(", ")}.` };
+  }
+
+  const url = await currentUrl(taskId);
+  const selector = findFieldSelector(url, category, mapKey);
+  if (!selector) {
+    return { error: `No curated field map for this site/category/field — fall back to snapshot + type_saved for this one field.` };
+  }
+
+  const cardProp = CARD_FIELDS[field];
+  let value;
+  if (cardProp) {
+    const active = activeCard.get(taskId);
+    if (!active) return { error: "No card loaded — call load_saved_card first." };
+    value = active.card[cardProp];
+  } else {
+    const active = activeIdentity.get(taskId);
+    if (!active) return { error: "No sign-in identity loaded — call load_login first." };
+    value = active.identity[field];
+    if (value == null) return { error: `The loaded identity has no "${field}" field.` };
+  }
+
+  const r = await typeSecretBySelector(taskId, { selector, value });
+  return r.error ? { error: r.error } : { result: `Filled "${field}" via the curated site map — no ref, no page content involved in targeting it.` };
 }
 
 // Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
@@ -389,6 +442,31 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "fill_mapped_field",
+      description:
+        "Call this INSTEAD of type_saved, before ever taking a snapshot of this form, for a field that might be on " +
+        "a site with a curated field map (checkout/payment forms and login forms on major, well-known sites). No " +
+        "ref needed — the target field is looked up deterministically for this exact site, never guessed from page " +
+        "content. If it errors saying there's no curated map, that's expected for most sites — fall back to the " +
+        "normal snapshot -> grep -> type_saved flow for that field, same as always; this is a shortcut for sites " +
+        "that have one, not a required first step everywhere. Requires load_saved_card or load_login to already be " +
+        "active first, same as type_saved. category is the kind of form; field uses the same names type_saved does.",
+      parameters: {
+        type: "object",
+        properties: {
+          category: { type: "string", enum: ["account-login", "payment"] },
+          field: {
+            type: "string",
+            enum: ["email", "username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name"],
+          },
+        },
+        required: ["category", "field"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "load_saved_card",
       description:
         "Call this once you're looking at a blank payment/card-entry form, before using any card field with " +
@@ -492,6 +570,7 @@ async function dispatch(taskId, name, args) {
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
+  if (name === "fill_mapped_field") return resolveFillMappedField(taskId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
   if (name === "load_login") return resolveLoadLogin(taskId, args);
   if (name === "ask_user") return resolveAskUser(taskId, args);

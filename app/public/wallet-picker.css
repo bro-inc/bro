@@ -1,0 +1,248 @@
+html, body {
+  height: 100%;
+  margin: 0;
+  background: #e8e4f3;
+  overflow: hidden;
+}
+
+/* --- Backdrop: a stand-in for whatever real page prompted this sheet --- */
+.site-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12%;
+  filter: blur(1px);
+}
+
+.site-backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(20, 15, 35, 0.35);
+}
+
+.site-mock {
+  position: relative;
+  width: 82%;
+  max-width: 360px;
+  text-align: center;
+  color: #1f2328;
+}
+
+.site-logo {
+  font-size: 40px;
+  margin-bottom: 8px;
+}
+
+.site-mock h2 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+
+.site-sub {
+  margin: 0 0 24px;
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.site-mock label {
+  display: block;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: #374151;
+  margin: 14px 0 6px;
+}
+
+.site-mock input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 14px;
+  background: #fff;
+  color: #9ca3af;
+}
+
+/* --- The actual deliverable: the credential-picker sheet --- */
+.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: #fff;
+  border-radius: 24px 24px 0 0;
+  padding: 10px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -8px 40px rgba(46, 16, 101, 0.25);
+  max-height: 72vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.grabber {
+  width: 36px;
+  height: 4px;
+  background: #d8d3ea;
+  border-radius: 2px;
+  margin: 4px auto 14px;
+}
+
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #f4f2fa;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.search-icon {
+  font-size: 14px;
+}
+
+.search-row input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 15px;
+  color: #2e1065;
+}
+
+.search-row input::placeholder {
+  color: #a89bcf;
+}
+
+.login-list {
+  /* overflow-y is NOT set here — CSS "auto" self-detection renders a phantom gray
+     scrollbar-track line at the bottom even with zero real overflow, apparently whenever
+     scrollHeight and clientHeight land close together. wallet-picker.js toggles a
+     "scrollable" class after every render, only once it's actually confirmed (scrollHeight >
+     clientHeight) that there's real content to scroll — see updateScrollability(). */
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.login-list.scrollable {
+  overflow-y: auto;
+}
+
+.login-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 4px;
+  border-bottom: 1px solid #f1eef9;
+  cursor: pointer;
+  position: relative;
+}
+
+.login-row:active {
+  background: #faf9fd;
+}
+
+.login-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+
+.login-icon.avatar {
+  background: #ddd6fe;
+  color: #5b21b6;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.login-icon.provider {
+  background: #f4f2fa;
+}
+
+.login-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.login-name {
+  font-size: 15px;
+  color: #1f1533;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Section break between the last-used login (standalone, above) and the OAuth provider list
+   (below) — a small gray pill sitting in its own row, not a per-item badge. */
+/* Negative side margins matching .sheet's own 16px horizontal padding — breaks this
+   specifically out of that padding so it reaches the true screen edges, not just the width
+   of the rows around it. */
+.section-divider {
+  margin: 10px -16px 6px;
+}
+
+.section-pill {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  background: #eceaf3;
+  color: #6b7280;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 6px 0;
+  border-radius: 0;
+  box-sizing: border-box;
+}
+
+.section-pill::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #9ca3af;
+}
+
+.chevron {
+  color: #c4bcdd;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+.add-new-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 14px 4px 4px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #6d28d9;
+  cursor: pointer;
+  text-align: left;
+}
+
+.add-icon {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+}

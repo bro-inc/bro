@@ -12,32 +12,39 @@
     <div class="topbar"></div>
 
     <div class="stage">
+      <!-- Agent questions surface here, word by word, above the robot's head rather than in a
+           text field down by the input — see askQuestion() in app.js. Hidden until the first
+           question. Tap the robot to try the demo flow. -->
+      <div id="speechBubble" class="speech-bubble hidden">
+        <p id="speechBubbleText"></p>
+      </div>
+
       <!-- Real logo asset, not a drawn stand-in — see app/public/assets/bro-logo.png. -->
       <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
     </div>
 
     <div class="bottom">
-      <button id="suggestionChip" class="chip">
-        <span class="chip-wave">
+      <!-- Live-transcript bar only — no default suggestion prompt. Hidden until the mic
+           actually picks up speech, and hidden again once the transcript drops into the
+           input row (see startListening()/finishListening() in app.js). -->
+      <button id="suggestionChip" class="chip hidden">
+        <span id="chipWaveIcon" class="chip-wave">
           <span></span><span></span><span></span><span></span>
         </span>
-        <span id="suggestionText">Find my Amex card and show me this month's spend</span>
+        <span id="chipLiveDot" class="chip-live-dot hidden"></span>
+        <span id="suggestionText"></span>
+        <span id="transcriptCursor" class="transcript-cursor hidden">|</span>
       </button>
 
-      <!-- Shown when the assistant asks a question with pickable options — Kahoot-style, but
-           speaking the answer works too (see app.js). Hidden by default. -->
-      <div id="questionCard" class="question-card hidden">
-        <p id="questionText" class="question-text"></p>
-        <div id="questionOptions" class="question-options"></div>
-        <p class="question-hint">or just say your answer</p>
-      </div>
-
-      <div class="input-row">
+      <div id="inputRow" class="input-row">
         <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
         <button id="micBtn" class="mic-btn" aria-label="Speak">
-          <span class="mic-wave">
+          <span id="micWaveIcon" class="mic-wave">
             <span></span><span></span><span></span><span></span><span></span>
           </span>
+          <svg id="micEnterIcon" class="mic-enter-icon hidden" width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 19V5M12 5l-6 6M12 5l6 6" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
         </button>
       </div>
     </div>

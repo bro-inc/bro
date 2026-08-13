@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "bro-app",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["http-server", "app/public", "-p", "4100", "-c-1"],
+      "port": 4100
+    }
+  ]
+}

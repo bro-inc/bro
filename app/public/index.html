@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Bro</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="phone">
+    <!-- top status/safe-area spacer only — no wallet icon, per spec -->
+    <div class="topbar"></div>
+
+    <div class="stage">
+      <!-- Real logo asset, not a drawn stand-in — see app/public/assets/bro-logo.png. -->
+      <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+    </div>
+
+    <div class="bottom">
+      <button id="suggestionChip" class="chip">
+        <span class="chip-wave">
+          <span></span><span></span><span></span><span></span>
+        </span>
+        <span id="suggestionText">Find my Amex card and show me this month's spend</span>
+      </button>
+
+      <!-- Shown when the assistant asks a question with pickable options — Kahoot-style, but
+           speaking the answer works too (see app.js). Hidden by default. -->
+      <div id="questionCard" class="question-card hidden">
+        <p id="questionText" class="question-text"></p>
+        <div id="questionOptions" class="question-options"></div>
+        <p class="question-hint">or just say your answer</p>
+      </div>
+
+      <div class="input-row">
+        <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
+        <button id="micBtn" class="mic-btn" aria-label="Speak">
+          <span class="mic-wave">
+            <span></span><span></span><span></span><span></span><span></span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

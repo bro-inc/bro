@@ -13,8 +13,9 @@ import {
   listCards,
   getCard,
   saveCard,
+  saveVirtualCardSource,
 } from "./wallet.js";
-import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
+import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, collectVirtualCardSource, closePrompts } from "./prompts.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -114,16 +115,46 @@ async function resolveTypeSaved(taskId, { fields }) {
   return { result: results };
 }
 
+// Human-readable label for a card list item / success message — "privacy-virtual" entries
+// have no real last4 (nothing is minted until actually used), so "ending null" would leak the
+// implementation detail into what's meant to be a plain, friendly picker line.
+function describeCard(c) {
+  return c.last4 ? `${c.label} (${c.brand} ending ${c.last4})` : `${c.label} (Privacy.com virtual card — fresh number per checkout)`;
+}
+
 // Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
 // always reachable and a wrong-guess tool call never forces a real choice out of the human.
-async function resolveLoadSavedCard(taskId) {
+// expectedAmount (dollars, from the tool call args) tightens a freshly-minted virtual card's
+// spend cap to whatever the model actually saw on the page — see wallet.js's getCard/
+// mintVirtualCard and the DEFAULT_SPEND_LIMIT_CENTS fallback there for when it's omitted.
+async function resolveLoadSavedCard(taskId, { expectedAmount } = {}) {
+  const spendLimitCents = typeof expectedAmount === "number" && expectedAmount > 0 ? Math.round(expectedAmount * 100) : undefined;
+
   const cards = listCards();
-  const items = cards.map((c) => `${c.label} (${c.brand} ending ${c.last4})`);
+  const items = cards.map(describeCard);
   const choice = await askChoice("Select a card to use for this checkout:", items, { addLabel: "Add a new card" });
 
   if (choice.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
   if (choice.addNew) {
+    const method = await askChoice("How do you want to add a new card?", [
+      "Enter a real card manually",
+      "Link a Privacy.com account (recommended — issues a fresh single-use virtual card per checkout, never stores a real number)",
+    ]);
+    if (method.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
+
+    if (method.index === 1) {
+      const { label, source } = await collectVirtualCardSource();
+      await saveVirtualCardSource(label, source);
+      // Mints the first card immediately, same as the manual path loading right away — this
+      // is also the first real exercise of the just-saved API key, so a bad key fails fast
+      // here instead of silently later.
+      setActiveCard(taskId, { label, card: await getCard(label, { spendLimitCents }) });
+      return {
+        result: `Linked and loaded Privacy.com virtual card "${label}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
+      };
+    }
+
     const { label, card } = await collectNewCard();
     await saveCard(label, card);
     setActiveCard(taskId, { label, card });
@@ -135,12 +166,15 @@ async function resolveLoadSavedCard(taskId) {
   const picked = cards[choice.index];
   // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
   // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
-  // real value without it, and it only ever happens right here, after a real human pick.
-  // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
-  // doesn't get to sit in memory for however long the rest of the task takes.
-  setActiveCard(taskId, { label: picked.label, card: await getCard(picked.label) });
+  // real value without it, and it only ever happens right here, after a real human pick. For a
+  // privacy-backed entry, this is also where a brand-new virtual card actually gets minted —
+  // see wallet.js's getCard. setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right
+  // now — the plaintext doesn't get to sit in memory for however long the rest of the task
+  // takes.
+  const card = await getCard(picked.label, { spendLimitCents });
+  setActiveCard(taskId, { label: picked.label, card });
   return {
-    result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
+    result: `Loaded card "${describeCard(picked)}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
   };
 }
 
@@ -396,8 +430,19 @@ const tools = [
         "card ending in some digits, saved to that site directly, not one you filled in this task) alongside an " +
         "option to add a new one — ask_user which one to use first; only call this if the answer is to add a new " +
         "one from the wallet. Always pauses to let the person at the terminal pick which saved card to use (or " +
-        "add a new one, or cancel) — never resolves silently even if only one card is saved. No args.",
-      parameters: { type: "object", properties: {}, required: [] },
+        "add a new one, or cancel) — never resolves silently even if only one card is saved. Some saved cards " +
+        "are virtual (issued fresh per checkout, spend-capped) rather than a real stored number — pass " +
+        "expectedAmount whenever you can read a concrete total on the page (cart total, order summary) so that " +
+        "cap is set tightly; omit it if no price is visible yet.",
+      parameters: {
+        type: "object",
+        properties: {
+          expectedAmount: {
+            type: "number",
+            description: "The expected charge in dollars, read from the page (e.g. a cart or order total) — e.g. 24.99. Omit if not visible.",
+          },
+        },
+      },
     },
   },
   {
@@ -492,7 +537,7 @@ async function dispatch(taskId, name, args) {
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
-  if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
+  if (name === "load_saved_card") return resolveLoadSavedCard(taskId, args);
   if (name === "load_login") return resolveLoadLogin(taskId, args);
   if (name === "ask_user") return resolveAskUser(taskId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(args);

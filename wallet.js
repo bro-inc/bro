@@ -243,14 +243,29 @@ export function listCards() {
 // selected (e.g. from load_saved_card's picker), never speculatively for every saved card.
 // Async now: decryptCardSecret goes through phone.js, which always prompts live for the
 // phone passphrase — there's no synchronous path to a card's real value anymore.
-export async function getCard(label) {
+//
+// For a privacy-backed entry, "decrypting" only ever recovers the user's Privacy.com API key
+// — the phone passphrase gate still applies, same as a manual card's secret fields — and that
+// key is then used to mint a brand-new virtual card right here, on this call, every time.
+// Nothing about a privacy-backed entry's real card number is ever stored, so there's nothing
+// to decrypt for it beyond the API key itself; `spendLimitCents` (from resolveLoadSavedCard's
+// page-derived expectedAmount, when the model has one, or the entry's own defaultSpendLimitCents
+// otherwise) caps that one minted card.
+export async function getCard(label, { spendLimitCents } = {}) {
   const entry = loadStore().cards[label];
-  return entry ? decryptCardSecret(entry.encrypted) : null;
+  if (!entry) return null;
+  if (entry.backing === "privacy") {
+    const { apiKey } = await decryptCardSecret(entry.encrypted);
+    const minted = await mintVirtualCard(apiKey, { spendLimitCents: spendLimitCents ?? entry.defaultSpendLimitCents });
+    return { ...minted, name: entry.name, zip: entry.zip };
+  }
+  return decryptCardSecret(entry.encrypted);
 }
 
 export async function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
   const store = loadStore();
   store.cards[label] = {
+    backing: "manual",
     brand: detectBrand(cardNumber),
     last4: String(cardNumber).replace(/\D/g, "").slice(-4),
     encrypted: await encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
@@ -262,6 +277,81 @@ export async function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv
 export function deleteCard(label) {
   const store = loadStore();
   delete store.cards[label];
+  saveStore(store);
+}
+
+// --- Privacy.com-backed virtual cards ---
+//
+// A strictly stronger property than the manual-card path above: no real card number is ever
+// stored, not even encrypted. What's stored is the user's own Privacy.com API key (their own
+// account, their own linked bank/card, entirely outside this app — see
+// https://www.privacy.com/pricing, API access starts at the $5/mo Plus plan, individual
+// account, no business KYC) — phone-gated exactly like a manual card's secret fields, via the
+// same encryptCardSecret/decryptCardSecret hybrid encryption. At USE time (not save time),
+// getCard() calls Privacy.com's API to mint a brand-new single-use, spend-capped virtual card
+// number, hands that back for the checkout, and never touches it again. Even a fully
+// compromised backend that also somehow had the phone passphrase could only ever mint cards
+// the issuer itself will cap and single-use-close — this is the "merchant-locked/spend-capped
+// virtual card number, issuer-enforced not app-enforced" mitigation for the exact residual gap
+// the manual-card path admits it can't close (see getCard's docstring, and the CARD_TTL_MS
+// comment in agent.js): the moment-of-use exposure is now bounded by Privacy.com's own limit
+// enforcement, not just by how long this process holds plaintext in memory.
+//
+// name/zip are stored alongside the (phone-encrypted) API key rather than re-asked every mint
+// — Privacy.com's card-creation response has no cardholder-name/billing-zip fields (those
+// aren't card-network data), so something has to supply them to the checkout form, and asking
+// once at link time is the only sane place for that.
+const PRIVACY_API_BASE = "https://api.privacy.com/v1";
+
+// Fallback used when the model didn't (or couldn't yet) read an expected charge amount off the
+// page for the load_saved_card call. Privacy.com's own agent-integration guidance is "set the
+// limit close to the expected charge, smaller limits reduce exposure" — this is deliberately a
+// LAST-RESORT default, not a targeted amount; resolveLoadSavedCard in agent.js should be
+// passing a real page-derived amount whenever the model has one.
+const DEFAULT_SPEND_LIMIT_CENTS = 5000; // $50
+
+async function mintVirtualCard(apiKey, { spendLimitCents, type = "SINGLE_USE" } = {}) {
+  const res = await fetch(`${PRIVACY_API_BASE}/cards`, {
+    method: "POST",
+    headers: { Authorization: `api-key ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type,
+      spend_limit: spendLimitCents ?? DEFAULT_SPEND_LIMIT_CENTS,
+      spend_limit_duration: "TRANSACTION",
+      memo: "browser-agent checkout",
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Privacy.com card creation failed (${res.status}): ${body || res.statusText}`);
+  }
+  const card = await res.json();
+  return {
+    cardNumber: card.pan,
+    expiryMonth: String(card.exp_month).padStart(2, "0"),
+    expiryYear: String(card.exp_year),
+    cvv: card.cvv,
+  };
+}
+
+export function listVirtualCardSources() {
+  return Object.entries(loadStore().cards)
+    .filter(([, c]) => c.backing === "privacy")
+    .map(([label, c]) => ({ label, brand: "privacy-virtual", defaultSpendLimitCents: c.defaultSpendLimitCents }));
+}
+
+export async function saveVirtualCardSource(label, { apiKey, name, zip, defaultSpendLimitCents }) {
+  const store = loadStore();
+  store.cards[label] = {
+    backing: "privacy",
+    brand: "privacy-virtual",
+    last4: null, // no real number exists until a card is actually minted, per checkout
+    name,
+    zip,
+    defaultSpendLimitCents: defaultSpendLimitCents ?? DEFAULT_SPEND_LIMIT_CENTS,
+    encrypted: await encryptCardSecret({ apiKey }),
+    savedAt: new Date().toISOString(),
+  };
   saveStore(store);
 }
 

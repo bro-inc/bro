@@ -123,8 +123,47 @@ at all; that part is structurally unavoidable given this architecture, not a bug
   phone-controlled proxy) driving the CDP session directly for just the typing step, never
   handing plaintext to this backend at all; that's a real architectural option for later, not
   built. For the exposure that remains, a merchant-locked/spend-capped virtual card number
-  (issuer-enforced, not app-enforced) is still the strongest available mitigant, discussed
-  but not implemented.
+  (issuer-enforced, not app-enforced) is still the strongest available mitigant — now built,
+  see "Privacy.com-backed virtual cards" below, not just discussed.
+
+Privacy.com-backed virtual cards: built, not yet tested against Privacy.com's real API (no
+account/key available in this environment — the request/response shape and the surrounding
+wallet logic are verified with a mocked `fetch`, not a live call; treat the actual HTTP
+integration as unverified until someone with a real Privacy.com Plus-or-higher account runs it
+once). A `cards` entry can now be `backing: "privacy"` instead of `"manual"` — what's stored is
+the user's own Privacy.com API key (their own account, their own linked bank/card, entirely
+outside this app; API access starts at the $5/mo Plus plan, individual account, no business
+KYC), phone-gated exactly like a manual card's secret fields via the same
+encryptCardSecret/decryptCardSecret hybrid encryption already in place. This is a strictly
+stronger property than the manual path: no real card number is ever stored, not even
+encrypted. `getCard()` mints a brand-new `SINGLE_USE` virtual card via
+`POST https://api.privacy.com/v1/cards` at the moment it's actually needed, every time, and
+never touches it again — same pattern Privacy.com's own agent-integration guidance recommends.
+`load_saved_card`'s tool schema gained an optional `expectedAmount` (dollars, read off the
+page) so the minted card's `spend_limit` is tight to the actual charge rather than a flat
+default; falls back to the linked source's own `defaultSpendLimitCents` (set once at link
+time, via the new `collectVirtualCardSource` prompt) when the model has no amount to offer
+yet — Privacy.com's own guidance here is explicit: "if you expect a $5 charge, set a limit
+close to that, smaller limits reduce exposure."
+
+Verified directly (mocked `fetch`, real phone-passphrase flow, real encryption): a
+privacy-backed entry shows up in `listCards()` with no `last4` (nothing is minted until
+actually used, so there's nothing to show); the saved API key never appears in plaintext
+anywhere in the encrypted wallet file on disk; `getCard()` merges the minted `pan`/`cvv`/exp
+with the separately-stored name/zip into the exact shape `type_saved`'s card-field branch
+already expects, no changes needed there; `expectedAmount` correctly becomes `spend_limit` in
+the request (in cents); omitting it correctly falls back to the entry's own
+`defaultSpendLimitCents`; a non-OK response from Privacy.com surfaces as a real thrown error
+with the status and body, not swallowed; the existing manual-card path is provably unaffected
+(same test run, same wallet file, both card types round-trip correctly side by side).
+
+Not done: an actual live call against Privacy.com's API (see above); Privacy.com also supports
+`MERCHANT_LOCKED` cards for recurring subscriptions (only `SINGLE_USE` is wired up right now,
+matching the majority one-off-checkout case this agent actually hits); no webhook listener for
+Privacy.com's real-time transaction events (their own agentic-workflow guidance recommends
+this for anomaly detection — not built, `request_confirmation` is still the only real-time
+human-facing gate); `collectVirtualCardSource` asks for name/zip once at link time and never
+re-validates them against what's actually on the Privacy.com account.
 
 Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
 (`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
@@ -298,7 +337,11 @@ payment/login page.
   the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Card secrets specifically
   use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
   going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
-  split exists and what it actually proves against a compromised backend.
+  split exists and what it actually proves against a compromised backend. A `cards` entry can
+  be `backing: "manual"` (a real number, as above) or `backing: "privacy"`
+  (`saveVirtualCardSource`/`mintVirtualCard`) — see Current State's "Privacy.com-backed
+  virtual cards" for the latter; `getCard()` branches on this transparently, so callers
+  (`agent.js`) don't need to know which kind of card they loaded.
 - `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
   it once (private key immediately wrapped with its own passphrase, never written unwrapped
   to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
@@ -308,7 +351,9 @@ payment/login page.
 - `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
   `askSecret` (plain visible input by default — `WALLET_MASK_SECRETS=1` opts back into
   masked/asterisk input), `askChoice` (numbered picker, always includes
-  "add new"/"cancel"), `askYesNo`, `collectNewCard` (the validated new-card flow). Reads
+  "add new"/"cancel"), `askYesNo`, `collectNewCard` (the validated new-card flow),
+  `collectVirtualCardSource` (links a Privacy.com account instead — API key, name, zip,
+  default spend limit). Reads
   all of piped/non-TTY stdin up front rather than calling `readline.question()`
   sequentially — a real Node quirk otherwise silently closes the interface between two
   calls on non-TTY input (hit directly during testing), unlike a real terminal session

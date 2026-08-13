@@ -192,6 +192,48 @@ export async function collectNewCard() {
   return { label: label || `${brand}-${cardNumber.slice(-4)}`, card: { cardNumber, expiryMonth, expiryYear, cvv, name, zip } };
 }
 
+// Links a Privacy.com account instead of manually entering a real card — see wallet.js's
+// header comment on the privacy-backed path for why this is the stronger option: no real card
+// number ever gets stored here, only the API key (itself phone-gated, same as a manual card's
+// secret fields), and a fresh single-use virtual card gets minted per checkout instead. The
+// user gets their own API key from their own Privacy.com account (Plus plan, $5/mo — this app
+// never sees their actual bank/card, that link lives entirely on Privacy.com's side).
+export async function collectVirtualCardSource() {
+  console.log("\nLinking a Privacy.com account (issues a fresh single-use virtual card per checkout).");
+  console.log("Get your API key from https://www.privacy.com (Plus plan or higher required for API access).");
+  const apiKey = await askSecret("Privacy.com API key: ");
+  const name = await askPlain("Name on card (as Privacy.com has it on file): ");
+
+  let zip;
+  while (true) {
+    zip = await askPlain("Billing zip: ");
+    const check = validateZip(zip);
+    if (!check.ok) {
+      console.log(check.error);
+      continue;
+    }
+    break;
+  }
+
+  let defaultSpendLimitCents;
+  while (true) {
+    const raw = await askPlain("Default spend limit per checkout, in dollars (used when a page's price isn't readable — e.g. 50): ");
+    const dollars = Number(raw);
+    if (!Number.isFinite(dollars) || dollars <= 0) {
+      console.log("Enter a positive dollar amount, e.g. 50.");
+      continue;
+    }
+    defaultSpendLimitCents = Math.round(dollars * 100);
+    break;
+  }
+
+  const label = await askPlain('Save this as (e.g. "privacy-default"): ');
+  return {
+    label: label || "privacy-virtual",
+    source: { apiKey, name, zip, defaultSpendLimitCents },
+  };
+}
+
 export async function askYesNo(question) {
   while (true) {
     const answer = (await askPlain(`${question} (y/n) `)).toLowerCase();

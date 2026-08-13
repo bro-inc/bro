@@ -1,0 +1,22 @@
+{
+  "name": "bro-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "bro — mobile companion app (Capacitor)",
+  "scripts": {
+    "sync": "cap sync",
+    "ios": "cap run ios",
+    "android": "cap run android",
+    "serve": "npx serve www -l 8100"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8",
+    "@capacitor/browser": "^8",
+    "@capawesome/capacitor-google-sign-in": "^0.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8",
+    "@capacitor/ios": "^8",
+    "@capacitor/android": "^8"
+  }
+}

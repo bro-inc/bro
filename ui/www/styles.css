@@ -1,0 +1,143 @@
+/* Palette sampled from the mockups (Desktop/bromockup): light lavender background, deep
+   indigo/violet accent, white rounded sheets with soft shadow — mirrors the account-picker/
+   payment-picker bottom sheets already built. Font stack leans on the system font (SF Pro on
+   iOS, matching the mockups, which are styled after native iOS system sheets) with Roboto as
+   the honest Android fallback rather than pretending SF Pro is cross-platform. */
+:root {
+  --bg: #f1eefb;
+  --ink: #1e1b2e;
+  --ink-muted: #8b86a3;
+  --purple: #5b3fe5;
+  --purple-deep: #4a30cf;
+  --white: #ffffff;
+  --shadow: 0 12px 32px rgba(91, 63, 229, 0.14);
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.screen {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  padding: calc(var(--safe-top) + 20px) 24px calc(var(--safe-bottom) + 28px);
+}
+
+.wordmark {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--purple);
+  letter-spacing: -0.02em;
+}
+
+.hero {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 0 8px;
+}
+
+.headline {
+  font-size: 26px;
+  line-height: 1.32;
+  font-weight: 650;
+  color: var(--ink);
+  margin: 0;
+  letter-spacing: -0.01em;
+}
+
+.bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.google-btn-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+/* The mascot perches on the button's top-right edge, legs just barely overlapping it — a
+   real "sitting on" contact rather than floating above, but offset to the side (not
+   centered) so it never covers the "Continue with Google" label underneath it. */
+.mascot-on-button {
+  position: absolute;
+  top: -68px;
+  right: 6px;
+  width: 92px;
+  height: auto;
+  z-index: 2;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 10px rgba(91, 63, 229, 0.2));
+}
+
+.google-btn {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 17px 20px;
+  border: none;
+  border-radius: 18px;
+  background: var(--white);
+  box-shadow: var(--shadow);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.google-btn:active {
+  transform: scale(0.98);
+  box-shadow: 0 6px 18px rgba(91, 63, 229, 0.16);
+}
+
+.google-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.google-icon {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.fine-print {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  text-align: center;
+}
+
+.fine-print.error {
+  color: #d64545;
+}

@@ -328,3 +328,48 @@ payment/login page.
   `PROVIDERS` as `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS`
   const for the DeepSeek/Grok model config.
 - Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk).
+
+## Mobile app (`ui/`)
+A separate Capacitor project in the same repo (not a standalone project) — one codebase
+targeting iOS and Android. Plain HTML/CSS/JS in `ui/www/`, no framework. iOS platform
+added (`ui/ios/`, committed per Capacitor's own convention — native config like signing/
+entitlements/URL schemes lives there and isn't reproducible from `cap sync` alone);
+Android not added yet.
+
+Design pulled directly from `~/Desktop/bromockup/` (not in the repo): light lavender
+background (`#f1eefb`), deep indigo/violet accent (`#5b3fe5`), white rounded sheets with a
+soft purple-tinted shadow — the same visual language as the account-picker/payment-picker
+mockups, which map directly onto the already-working `load_login`/`load_saved_card`
+backend tools. Font is the system font (`-apple-system` — real SF Pro on iOS, matching the
+mockups; Roboto fallback on Android, an honest cross-platform choice rather than trying to
+license/bundle SF Pro for a platform Apple doesn't intend it for).
+
+Login screen (`ui/www/index.html`/`styles.css`/`app.js`) is the first real screen: Google
+Sign-In only, via `@capawesome/capacitor-google-sign-in` (actively maintained, tracks
+current Capacitor versions — the more common `@codetrix-studio/capacitor-google-auth` is
+archived/unmaintained and pinned to Capacitor 5, confirmed via its own GitHub). Mascot
+image cutout from the mockup's white-background product shot via a flood-fill background
+removal (`PIL`, connected-component fill from the border inward so the character's own
+white face — disconnected from the outer background — stays opaque) — verified directly
+both numerically (corner alpha = 0) and visually (zoomed screenshot, no white halo), then
+positioned sitting on the button's top-right edge, offset so it never covers the button's
+own label.
+
+Needs from a real Google Cloud project (not done — placeholder `REPLACE_ME.apps.googleusercontent.com`
+in `app.js`): OAuth consent screen configured, plus iOS/Android/Web OAuth client IDs (the
+Web client ID is required by this plugin on every platform, including native iOS/Android —
+used as the "server client ID" so the resulting ID token is verifiable). Real Google OAuth
+never yields the account's actual password — only an ID token/session
+(`{idToken, email, displayName, ...}`, confirmed directly against the plugin's own type
+definitions) — this is a real, not-yet-resolved mismatch with `wallet.js`'s current
+`PROVIDERS.google_oauth` shape (`secretFields: ["password"]`), which assumes a typed
+password exists to store. Saving this app login into the wallet should likely mean just
+the email as the identity with no password, same as any first-time site login the backend
+agent hasn't needed a password for yet.
+
+Not built: any backend API for the app to actually reach the browser-agent backend at all
+(`saveToWallet` in `app.js` is a logging stub, deliberately not guessing an endpoint shape
+that doesn't exist yet), Android platform, and the phone-side pieces discussed for
+zero-knowledge cards (Secure Enclave/Keystore-backed key custody, push-notification
+approval) — this login screen is Google auth for the app itself, a separate concern from
+that.

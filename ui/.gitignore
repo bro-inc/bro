@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+# ios/ and android/ are intentionally NOT ignored once added (`npx cap add ios/android`) —
+# Capacitor's own convention is to commit native platform projects, since native-specific
+# config (signing, entitlements, URL schemes, Google Sign-In plist entries) lives there and
+# isn't reproducible from `cap sync` alone. Each platform's own generated .gitignore inside
+# ios//android/ handles their build artifacts (DerivedData, Pods, Gradle build/) correctly.

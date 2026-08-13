@@ -32,6 +32,10 @@
       </div>
     </div>
 
-    <script type="module" src="app.js"></script>
+    <!-- app.js here is a BUILD OUTPUT (npm run build / esbuild), bundling src/app.js and its
+         npm imports into one plain script a WKWebView can load directly — bare module
+         specifiers like "@capawesome/capacitor-google-sign-in" have no meaning without a
+         bundler, which is what broke this the first time. Never edit this file directly. -->
+    <script src="app.js"></script>
   </body>
 </html>

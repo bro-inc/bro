@@ -91,6 +91,41 @@ export const SITE_MAPS = {
       },
     ],
   },
+  "ubereats.com": {
+    forms: [
+      {
+        category: "payment",
+        // PARTIALLY verified live (2026), against a real signed-in account's "Add credit or
+        // debit card" form at ubereats.com/checkout. Confirmed real, on-screen fields: Card
+        // Number, Exp. Date (one combined MM/YY box, same as DoorDash — not separate
+        // month/year), Security Code, Country (dropdown, not in our vocab), Zip Code,
+        // Nickname (optional, not in our vocab). No cardholderName field.
+        //
+        // Architecture is genuinely different from DoorDash's, not just a different
+        // selector: the ENTIRE payment form — "pick a saved card" list AND "add new card"
+        // subview both — lives inside ONE first-party iframe (payments.ubereats.com),
+        // titled "Uber - Payment Selection". Confirmed that title stays constant across
+        // both subviews (checked directly), so `iframe[title="Uber - Payment Selection"]`
+        // is a real, live-confirmed frame selector — NOT a guess.
+        //
+        // What's NOT verified: the individual field selectors inside that iframe. Unlike
+        // DoorDash's VGS iframes (one field per iframe, so plain `input` needs zero
+        // disambiguation), this one iframe hosts every field together, so a real selector
+        // per field is required and none could be confirmed — payments.ubereats.com is a
+        // separate origin, and page-JS inspection is blocked from reading into it the same
+        // way it was for DoorDash's VGS frames (confirmed: reading .contentDocument throws
+        // SecurityError). Deliberately left the `fields` map below empty rather than guess
+        // field selectors with zero DOM evidence — a wrong guess here is worse than no
+        // entry, since multiple fields share this iframe and picking the wrong one could
+        // type a CVV into a card-number box instead of just failing cleanly. Someone with
+        // real Playwright/CDP access to this frame (which crosses this origin boundary
+        // fine, unlike this page-JS inspection) needs to fill these in for real before
+        // fill_mapped_field can work for Uber Eats payment.
+        verified: { selectors: "live, 2026 (frame only — inner fields NOT verified)", fields: [] },
+        fields: {},
+      },
+    ],
+  },
 };
 
 // Normalizes e.g. "https://m.doordash.com/store/x" -> "doordash.com", same convention as

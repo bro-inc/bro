@@ -17,7 +17,7 @@
 import { generateKeyPairSync, publicEncrypt, privateDecrypt, createCipheriv, createDecipheriv, randomBytes, scryptSync, constants } from "crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import path from "path";
-import { askSecret } from "./prompts.js";
+import { unlockPhone } from "./bridge.js";
 
 const PHONE_DIR = path.join(process.cwd(), "data", "phone-keystore");
 const PUBLIC_KEY_PATH = path.join(PHONE_DIR, "public-key.pem");
@@ -40,7 +40,7 @@ export async function getOrCreatePublicKey() {
       "every time a saved card is actually used — it's a separate secret from the wallet " +
       "master key, and is never stored anywhere the backend can read on its own.",
   );
-  const passphrase = await askSecret("Set a phone passphrase: ");
+  const passphrase = await unlockPhone("set");
   if (!passphrase) throw new Error("A phone passphrase is required to set up card storage.");
 
   const { publicKey, privateKey } = generateKeyPairSync("rsa", {
@@ -73,7 +73,7 @@ export async function phoneUnlockAesKey(wrappedKeyBase64) {
   if (!existsSync(PRIVATE_KEY_PATH)) {
     throw new Error("No phone keystore set up yet — save a card first to create one.");
   }
-  const passphrase = await askSecret("Approve card use — enter phone passphrase: ");
+  const passphrase = await unlockPhone("approve");
   const key = deriveKey(passphrase);
   const raw = JSON.parse(readFileSync(PRIVATE_KEY_PATH, "utf8"));
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(raw.iv, "base64"));

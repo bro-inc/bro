@@ -236,6 +236,8 @@ export function listCards() {
     label,
     brand: c.brand,
     last4: c.last4,
+    expiryMonth: c.expiryMonth,
+    expiryYear: c.expiryYear,
   }));
 }
 
@@ -248,11 +250,17 @@ export async function getCard(label) {
   return entry ? decryptCardSecret(entry.encrypted) : null;
 }
 
+// expiryMonth/expiryYear are duplicated in plaintext alongside brand/last4 — unlike the number/
+// CVV/zip, an expiry date is what any physical card already shows on its face, so gating it
+// behind the phone unlock (like the rest of `encrypted`) would only cost the picker its
+// "Expires 04/27" line for no real confidentiality gain.
 export async function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
   const store = loadStore();
   store.cards[label] = {
     brand: detectBrand(cardNumber),
     last4: String(cardNumber).replace(/\D/g, "").slice(-4),
+    expiryMonth,
+    expiryYear,
     encrypted: await encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
     savedAt: new Date().toISOString(),
   };

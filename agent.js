@@ -14,7 +14,7 @@ import {
   getCard,
   saveCard,
 } from "./wallet.js";
-import { askPlain, askSecret, askChoice, askYesNo, collectNewCard, closePrompts } from "./prompts.js";
+import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -34,16 +34,23 @@ const CARD_FIELDS = {
 // below, which is also global, not resolved automatically off the current domain.
 //
 // CARD_TTL_MS bounds how long the decrypted plaintext can sit in this process's memory after
-// the phone unlocks it — a real gap otherwise: without this, activeCard only ever got cleared
-// in runTask's `finally`, meaning a card unlocked early in a task stayed in memory for however
-// long the REST of the task took, possibly many more turns/minutes, not just the few seconds
-// actually needed to fill six fields. This doesn't eliminate the exposure (something has to
-// hold the value locally to issue the CDP keystroke commands at all — that's unavoidable given
-// this process is the one driving Browserbase), it bounds it to a fixed, short worst case
-// regardless of what else the task does afterward. A card form that legitimately needs fields
-// filled in more than one type_saved call across screens still works fine within the window;
-// past it, type_saved just errors same as "no card loaded" and the model calls load_saved_card
-// again, re-prompting the phone — a deliberate fail-closed tradeoff, not a bug.
+// the phone unlocks it via the private key (getCard, wallet.js) — a real gap otherwise: without
+// this, activeCard only ever got cleared in runTask's `finally`, meaning a card unlocked early
+// in a task stayed in memory for however long the REST of the task took, possibly many more
+// turns/minutes, not just the few seconds actually needed to fill six fields. This doesn't
+// eliminate the exposure (something has to hold the value locally to issue the CDP keystroke
+// commands at all — that's unavoidable given this process is the one driving Browserbase), it
+// bounds it to a fixed, short worst case regardless of what else the task does afterward. A
+// card form that legitimately needs fields filled in more than one type_saved call across
+// screens still works fine within the window; past it, type_saved just errors same as "no card
+// loaded" and the model calls load_saved_card again, re-prompting the phone — a deliberate
+// fail-closed tradeoff, not a bug.
+//
+// This ONLY applies to a card that actually went through that phone-unlock decryption — a
+// brand-new card just typed into the add-card form (collectCard) never did, so there's nothing
+// to bound; see setPendingCard below. Hit directly: routing a freshly-collected, not-yet-saved
+// card through this same TTL wiped it mid-verification purely because the wallet sheet + a few
+// retry turns took longer than 60s, not because it sat around unused.
 const CARD_TTL_MS = 60_000;
 const activeCard = new Map();
 const cardTimers = new Map();
@@ -55,6 +62,20 @@ function setActiveCard(taskId, entry) {
     taskId,
     setTimeout(() => activeCard.delete(taskId), CARD_TTL_MS),
   );
+}
+
+// For a card that was just typed into the add-new-card form (collectCard) — never decrypted via
+// the phone's private key, so CARD_TTL_MS's whole justification (bounding post-phone-unlock
+// plaintext residency) doesn't apply to it. Hit directly: routing this through setActiveCard's
+// timer wiped a card mid-verification (report_credential_result errored "no card pending" ~40s
+// after the sheet closed, purely because the same clock meant for *existing* cards started
+// counting down from the moment collectCard resolved). This just lives for the task's natural
+// duration — cleared in runTask's `finally` like everything else — until report_credential_result
+// resolves it one way or the other.
+function setPendingCard(taskId, entry) {
+  clearTimeout(cardTimers.get(taskId));
+  cardTimers.delete(taskId);
+  activeCard.set(taskId, entry);
 }
 
 function clearActiveCard(taskId) {
@@ -78,12 +99,18 @@ const activeIdentity = new Map();
 // domain. Both identities and cards are global wallet objects now; the only thing that scopes
 // either one to "this site" is whichever load_login/load_saved_card call the model already
 // made. If nothing's loaded, this just errors and tells the model which tool to call first.
+// Card number and CVV get the stronger, plaintext-free redaction path (tools.js's
+// markCardValueSensitive/redactCardValues — a keyed HMAC, never the raw digits, held for
+// redaction matching) — everything else (expiry, zip, name, sign-in credentials) stays on the
+// plaintext-match path, which is fine for those.
+const HASH_ONLY_CARD_FIELDS = new Set(["card-number", "cvv"]);
+
 async function resolveOneSavedField(taskId, { ref, field }) {
   const cardProp = CARD_FIELDS[field];
   if (cardProp) {
     const active = activeCard.get(taskId);
     if (!active) return { ref, field, ok: false, error: "No card loaded — call load_saved_card first." };
-    const r = await typeSecret(taskId, { ref, value: active.card[cardProp] });
+    const r = await typeSecret(taskId, { ref, value: active.card[cardProp], hashOnly: HASH_ONLY_CARD_FIELDS.has(field) });
     return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
   }
 
@@ -114,34 +141,58 @@ async function resolveTypeSaved(taskId, { fields }) {
   return { result: results };
 }
 
-// Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
-// always reachable and a wrong-guess tool call never forces a real choice out of the human.
-async function resolveLoadSavedCard(taskId) {
-  const cards = listCards();
-  const items = cards.map((c) => `${c.label} (${c.brand} ending ${c.last4})`);
-  const choice = await askChoice("Select a card to use for this checkout:", items, { addLabel: "Add a new card" });
+// Shared by resolveLoadSavedCard and report_credential_result's failure-retry path — both need
+// the exact same "pick an existing card, or add a new one, or back out of the add-new form to
+// pick something else instead" loop. Split out once a real UX gap was hit: the add-card form had
+// no way back to the card list at all — if the new card didn't work, the only path forward was
+// keep editing this one, even though an existing saved card might just work. collectCard's
+// `cancelled` outcome (new — see bridge.js/app.js) is what lets someone back out of the form and
+// land right back on the card list instead.
+async function pickOrAddCard(taskId, { retryOf } = {}) {
+  let prefill = retryOf; // only pre-fills the very first "add new" — a fresh "add new" reached
+  // by backing out to the card list and picking it again should start blank, not carry a stale
+  // failure reason from a card the user has already moved past.
+  while (true) {
+    const cards = listCards();
+    const pick = await pickCard({ cards });
 
-  if (choice.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
+    if (pick.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
-  if (choice.addNew) {
-    const { label, card } = await collectNewCard();
-    await saveCard(label, card);
-    setActiveCard(taskId, { label, card });
+    if (pick.addNew) {
+      // Deliberately NOT saved yet — see report_credential_result below. A card only earns a
+      // spot in the wallet once it's actually been used successfully; until then it just sits in
+      // activeCard (pendingAdd flags it as unverified) so type_saved can still fill it in.
+      // setPendingCard, not setActiveCard — this card was never decrypted via the phone (nothing
+      // to unlock, it was just typed into the add-card form), so CARD_TTL_MS's short clock
+      // doesn't apply; it lives for the task's duration until verified.
+      const collected = await collectCard(prefill ? { previousCard: prefill.card, error: prefill.reason } : {});
+      prefill = null; // used once — a subsequent loop back to "add new" starts blank
+      if (collected.cancelled) continue; // back to the card list, not stuck on this form
+      setPendingCard(taskId, { label: collected.label, card: collected.card, pendingAdd: true });
+      return {
+        result: `Loaded new card ending ${String(collected.card.cardNumber).slice(-4)} (not yet saved). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call, then attempt the real payment. Once you know whether it went through, call report_credential_result({ kind: "card", success, reason }) — success saves it to the wallet for next time; failure reopens this form with your reason shown and lets you retry.`,
+      };
+    }
+
+    const picked = cards.find((c) => c.label === pick.pick);
+    // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
+    // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
+    // real value without it, and it only ever happens right here, after a real human pick.
+    // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
+    // doesn't get to sit in memory for however long the rest of the task takes.
+    setActiveCard(taskId, { label: picked.label, card: await getCard(picked.label) });
     return {
-      result: `Added and loaded card "${label}". Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
+      result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
     };
   }
+}
 
-  const picked = cards[choice.index];
-  // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
-  // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
-  // real value without it, and it only ever happens right here, after a real human pick.
-  // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
-  // doesn't get to sit in memory for however long the rest of the task takes.
-  setActiveCard(taskId, { label: picked.label, card: await getCard(picked.label) });
-  return {
-    result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
-  };
+// Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
+// always reachable and a wrong-guess tool call never forces a real choice out of the human.
+// The picker itself now lives in the wallet sheet (pickCard/collectCard, bridge.js) — this just
+// hands it the same data listCards() always returned, plus the plaintext expiry (see wallet.js).
+async function resolveLoadSavedCard(taskId) {
+  return pickOrAddCard(taskId);
 }
 
 // Builds load_login's return message, branched on LOGIN_PROVIDERS[type].clickThrough — this
@@ -181,6 +232,10 @@ function loginResultMessage(entry, label) {
 // shows up at a new checkout), plus one "Add new X" row per supported type. Picking an
 // existing identity just links it; picking "add new" asks exactly the fields that provider's
 // LOGIN_PROVIDERS entry declares (no navigation, no guessing) and saves+links it as a new identity.
+// Same three-step flow as before (yes/no on the default, then a pick-or-add list, then a form
+// on add-new) — the picker itself now lives in the wallet sheet (confirmDefaultLogin/pickLogin/
+// collectIdentity, bridge.js), driven by "Login to {site}" and ordered most-recently-used
+// first, rather than a numbered terminal list.
 async function resolveLoadLogin(taskId, { providers = [] } = {}) {
   const site = siteKeyFromUrl(await currentUrl(taskId));
   const known = providers.filter((p) => LOGIN_PROVIDERS[p.type]);
@@ -189,7 +244,7 @@ async function resolveLoadLogin(taskId, { providers = [] } = {}) {
 
   if (siteLogin?.default) {
     const entry = getIdentity(siteLogin.default);
-    if (entry && (await askYesNo(`Use ${describeIdentity(entry)} for ${site}?`))) {
+    if (entry && (await confirmDefaultLogin({ site, identityLabel: describeIdentity(entry), providerType: entry.type }))) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
       return { result: loginResultMessage(entry, labelFor(entry.type)) };
     }
@@ -199,47 +254,135 @@ async function resolveLoadLogin(taskId, { providers = [] } = {}) {
   for (const p of known) for (const c of listIdentitiesByType(p.type)) candidateKeys.add(c.key);
   const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(key) })).filter((c) => c.entry);
 
-  const items = candidates.map((c) => describeIdentity(c.entry));
-  const addRows = known.map((p) => `Add new ${LOGIN_PROVIDERS[p.type].label}${p.label ? ` ("${p.label}")` : ""}`);
-  const choice = await askChoice(`How do you want to sign into ${site}?`, [...items, ...addRows]);
+  const pick = await pickLogin({
+    site,
+    candidates: candidates.map((c) => ({
+      key: c.key,
+      label: describeIdentity(c.entry),
+      providerType: c.entry.type,
+      usedAt: siteLogin?.used?.includes(c.key) ? site : null, // lets the sheet sort "used here" above "known elsewhere"
+    })),
+    addRows: known.map((p) => ({
+      providerType: p.type,
+      label: `Add ${LOGIN_PROVIDERS[p.type].label} account`,
+      buttonLabel: p.label,
+    })),
+  });
 
-  if (choice.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
+  if (pick.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
 
-  if (choice.index < candidates.length) {
-    const picked = candidates[choice.index];
+  if (pick.pick) {
+    const picked = candidates.find((c) => c.key === pick.pick);
     linkIdentityToSite(site, picked.key);
     activeIdentity.set(taskId, { key: picked.key, identity: picked.entry });
     return { result: loginResultMessage(picked.entry, labelFor(picked.entry.type)) };
   }
 
-  const providerPicked = known[choice.index - candidates.length];
+  const providerPicked = known.find((p) => p.type === pick.addNew);
   const provider = LOGIN_PROVIDERS[providerPicked.type];
-  const values = {};
-  for (const f of [...provider.identityFields, ...provider.secretFields]) {
-    values[f] = provider.secretFields.includes(f) ? await askSecret(`${f}: `) : await askPlain(`${f}: `);
-  }
-  const key = saveIdentity(providerPicked.type, values);
-  linkIdentityToSite(site, key);
-  const entry = getIdentity(key);
-  activeIdentity.set(taskId, { key, identity: entry });
-  return { result: `Added. ${loginResultMessage(entry, providerPicked.label)}` };
+  const values = await collectIdentity({
+    type: providerPicked.type,
+    label: provider.label,
+    identityFields: provider.identityFields,
+    secretFields: provider.secretFields,
+  });
+  // Deliberately NOT saved yet — see report_credential_result below. A freshly-added identity
+  // only earns a spot in the wallet (and a site link) once it's actually signed in successfully;
+  // until then `key` is null and pendingAdd carries everything needed to retry or persist later.
+  const entry = { type: providerPicked.type, ...values };
+  activeIdentity.set(taskId, {
+    key: null,
+    identity: entry,
+    pendingAdd: { site, type: providerPicked.type, label: provider.label, identityFields: provider.identityFields, secretFields: provider.secretFields },
+  });
+  return { result: `Collected new ${provider.label} login (not yet saved). ${loginResultMessage(entry, providerPicked.label)} Once you know whether sign-in actually succeeded, call report_credential_result({ kind: "login", success, reason }) — success saves it to the wallet for next time; failure reopens this form with your reason shown and lets you retry.` };
 }
 
-// Plain questions only now — deciding HOW to sign in and collecting a missing credential both
-// moved into load_login (the picker IS the discovery/add-new mechanism, same as
-// load_saved_card). This is left for everything else: quantities, dates, which linked account,
-// and one-time codes (email_otp has no secretFields to store — a fresh code every time is
-// structurally only ever answerable here, never via type_saved).
+// Deciding HOW to sign in and collecting a missing credential both live in load_login (the
+// picker IS the discovery/add-new mechanism, same as load_saved_card) — this is for everything
+// else: quantities, dates, which linked account, one-time codes (email_otp has no secretFields
+// to store — a fresh code every time is structurally only ever answerable here, never via
+// type_saved). Always free text now — no tappable-options rendering (the UI answers this the
+// same surface as everything else: the mic/text bar, above the robot), so there's nothing here
+// to branch on besides the question text itself. Batched one at a time, sequential bubbles —
+// see askQuestions (bridge.js) / askQuestion (app.js).
 async function resolveAskUser(taskId, { questions = [] } = {}) {
-  const answers = [];
-  for (const q of questions) answers.push(await askPlain(`\n${q}\n> `));
-  return { result: questions.map((q, i) => ({ question: q, answer: answers[i] })) };
+  const answers = await askQuestions(questions.map((q) => (typeof q === "string" ? q : q.text)));
+  return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
 }
 
+// Declining does NOT end the task — see stop_task below. A "no" here means "not that specific
+// action," not "abort everything": the browser tab, the conversation, and everything already
+// figured out (which theatre, which flight) all stay alive. The system prompt tells the model
+// to treat a decline as a cue to ask what to do differently (try another option, a different
+// site) and keep going in the same task — only stop_task, a distinct explicit signal, actually
+// ends the run early.
 async function resolveRequestConfirmation({ summary }) {
-  console.log(`\n⚠️  Confirmation requested: ${summary}`);
-  const approved = await askYesNo("Proceed?");
-  return { result: approved ? "approved" : "declined" };
+  log("confirmation_requested", summary);
+  const approved = await confirmAction(summary);
+  return { result: approved ? "approved" : "declined — do not proceed with that action, but stay in this task; ask the user what they'd like to do instead" };
+}
+
+// Reports whether a freshly-added (not-yet-saved) login or card actually worked on the real
+// page — the gate that decides whether it ever reaches the wallet at all. Only applies to
+// something load_login/load_saved_card's "add new" branch just collected this task (marked by
+// `pendingAdd` on the active entry, set above) — reusing an already-saved identity/card never
+// needs this, only first-time use does. On success, THIS is where saveIdentity/saveCard actually
+// run — a credential earns wallet persistence by working, not just by being typed once. On
+// failure, the exact same form reopens pre-filled with what was just entered plus `reason`
+// (shown to the user as the failure text, and pre-filled so a typo is a one-field fix, not a
+// restart) — see collectIdentity/collectCard's previousValues/previousCard+error params
+// (bridge.js).
+async function resolveReportCredentialResult(taskId, { kind, success, reason }) {
+  // The UI only ever shows a generic "check your details" message on failure (deliberately —
+  // the model's raw reason is often verbose/technical), so this is the one place the real reason
+  // is still visible, for debugging.
+  log("credential_result", { kind, success, reason });
+
+  if (kind === "login") {
+    const active = activeIdentity.get(taskId);
+    const pending = active?.pendingAdd;
+    if (!pending) return { error: 'No newly-added login is pending verification — report_credential_result only applies right after load_login\'s "add new" branch.' };
+
+    if (success) {
+      const key = saveIdentity(pending.type, active.identity);
+      linkIdentityToSite(pending.site, key);
+      activeIdentity.set(taskId, { key, identity: getIdentity(key) });
+      return { result: "Saved — this login is now in the wallet for next time." };
+    }
+
+    const values = await collectIdentity({
+      type: pending.type,
+      label: pending.label,
+      identityFields: pending.identityFields,
+      secretFields: pending.secretFields,
+      previousValues: active.identity,
+      error: reason,
+    });
+    const entry = { type: pending.type, ...values };
+    activeIdentity.set(taskId, { key: null, identity: entry, pendingAdd: pending });
+    return { result: `Got corrected login details. ${loginResultMessage(entry, pending.label)} Report the outcome again once you know whether it worked.` };
+  }
+
+  if (kind === "card") {
+    const active = activeCard.get(taskId);
+    if (!active?.pendingAdd) return { error: 'No newly-added card is pending verification — report_credential_result only applies right after load_saved_card\'s "add new" branch.' };
+
+    if (success) {
+      await saveCard(active.label, active.card);
+      setActiveCard(taskId, { label: active.label, card: active.card });
+      return { result: "Saved — this card is now in the wallet for next time." };
+    }
+
+    // pickOrAddCard, not a direct collectCard call — reopens the form pre-filled with the
+    // failure reason (as before), but backing out of it now lands back on the card list instead
+    // of being stuck re-editing a card that might just not work. If they pick an existing saved
+    // card instead, that's handled identically to load_saved_card's own pick path (no
+    // verification needed — already-saved cards are already trusted).
+    return pickOrAddCard(taskId, { retryOf: { card: active.card, reason } });
+  }
+
+  return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
 }
 
 const PROVIDERS = {
@@ -445,17 +588,52 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "report_credential_result",
+      description:
+        "Call this right after actually attempting to use a login or card that load_login/load_saved_card's " +
+        "\"add new\" branch just collected THIS task (not one you picked from existing saved ones — those are " +
+        "already trusted). `kind` is \"login\" right after attempting sign-in, or \"card\" right after attempting " +
+        "a real payment. `success: true` saves it to the wallet for next time. `success: false` requires `reason` " +
+        "(a concrete, page-grounded description of what went wrong — e.g. \"invalid password\" or \"card " +
+        "declined\") and reopens the same form pre-filled with what was just entered plus that reason shown to " +
+        "the user, so they can fix just the wrong field and you can retry — call this again once you've retried. " +
+        "Never skip this for a freshly-collected login/card, and never call it for one you didn't just add.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["login", "card"] },
+          success: { type: "boolean" },
+          reason: { type: "string", description: "Required when success is false" },
+        },
+        required: ["kind", "success"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "ask_user",
       description:
         "Ask the person running this task something you're missing to proceed (a quantity, a date, which option " +
         "they want, which of several linked accounts to use, a one-time code sent to their email/phone). Never " +
         "invent a detail instead of asking, even a realistic-looking one. Batch everything you're missing into " +
-        "one call as separate atomic questions rather than calling this repeatedly. For anything about HOW to " +
-        "sign into a site or which credential to use, call load_login instead — this is for everything else.",
+        "one call as separate atomic questions rather than calling this repeatedly. Always free text — there is " +
+        "no tappable-options UI, so phrase each question so a short spoken/typed answer resolves it (e.g. ask " +
+        "someone to just say the option they want rather than expecting a menu). For anything about HOW to sign " +
+        "into a site or which credential to use, call load_login instead — this is for everything else.",
       parameters: {
         type: "object",
         properties: {
-          questions: { type: "array", items: { type: "string" } },
+          questions: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                text: { type: "string" },
+              },
+              required: ["text"],
+            },
+          },
         },
         required: ["questions"],
       },
@@ -468,12 +646,30 @@ const tools = [
       description:
         "Call exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/" +
         "Confirm/Send) — including but not limited to payments. `summary` must be a concrete, page-grounded " +
-        "sentence you write yourself (real price/time/destination, not boilerplate). If declined, stop immediately " +
-        "and report back instead of proceeding.",
+        "sentence you write yourself (real price/time/destination, not boilerplate). If declined, do NOT proceed " +
+        "with that action — but do not end the task either. Stay right here and call ask_user to find out what " +
+        "they want instead (a different option, a different site, or to actually stop). Only stop_task actually " +
+        "ends the task early; a decline by itself never does.",
       parameters: {
         type: "object",
         properties: { summary: { type: "string" } },
         required: ["summary"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "stop_task",
+      description:
+        "Ends the task right now, cleanly — call this only when the user has explicitly said to stop/cancel/never " +
+        "mind (including after declining a request_confirmation and then saying they don't want to keep going), " +
+        "never as a guess or because you're stuck. `reason` is a short, real, page-grounded sentence explaining " +
+        "why you're stopping, shown to the user as the task's final message.",
+      parameters: {
+        type: "object",
+        properties: { reason: { type: "string" } },
+        required: ["reason"],
       },
     },
   },
@@ -496,6 +692,8 @@ async function dispatch(taskId, name, args) {
   if (name === "load_login") return resolveLoadLogin(taskId, args);
   if (name === "ask_user") return resolveAskUser(taskId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(args);
+  if (name === "report_credential_result") return resolveReportCredentialResult(taskId, args);
+  if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
   return { error: `unknown tool: ${name}` };
 }
 
@@ -510,14 +708,18 @@ export async function runTask(userPrompt) {
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. " +
-        "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. If declined, stop and report back instead of proceeding.",
+        "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. Reading a value back out the same way (el.value, outerHTML, or any exec_js on/near a field type_saved just filled) is redacted too and won't tell you anything — if you need to know whether a type_saved field is accepted, check for a validation state (an \"invalid\"/error class or message near it), not its contents. " +
+        "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
+        "A freshly-added login or card (load_login/load_saved_card's \"add new\" branch) is NOT saved to the wallet yet — it only becomes trusted after you actually attempt to use it (sign in, or pay) and call report_credential_result with the real outcome. Never skip this step, and never assume it worked just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page) before deciding success or failure. " +
+        "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. A decline means don't do THAT action, not that the task is over — stay in the task and ask_user what they'd like instead. " +
+        "Only call stop_task when the user has explicitly said to stop/cancel/never mind — never on your own judgment, and never just because request_confirmation was declined.",
     },
     { role: "user", content: userPrompt },
   ];
 
-  const MAX_TURNS = 100;
+  const MAX_TURNS = 200;
   let turn = 0;
+  let stopped = null; // set by stop_task — breaks the outer loop after this turn's results are recorded
 
   try {
     while (turn++ < MAX_TURNS) {
@@ -545,17 +747,21 @@ export async function runTask(userPrompt) {
 
         log("tool_result", result);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+        if (result?.__stop) stopped = result.reason || "Stopped.";
       }
+
+      if (stopped) break;
     }
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     await closePage(taskId);
-    closePrompts();
   }
 
-  return messages.at(-1)?.content;
+  // stop_task's result lives in a tool-role message (raw JSON), not a readable assistant
+  // message — return the human-readable reason directly in that case instead of the JSON blob.
+  return stopped ?? messages.at(-1)?.content;
 }
 
 // Run directly: node agent.js "your task here"

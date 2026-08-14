@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
+import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import Browserbase from "@browserbasehq/sdk";
 
@@ -46,6 +47,128 @@ const sensitiveRefs = new Map();
 export function markRefSensitive(taskId, ref) {
   if (!sensitiveRefs.has(taskId)) sensitiveRefs.set(taskId, new Set());
   sensitiveRefs.get(taskId).add(ref);
+}
+
+// The actual plaintext values typed via typeSecret this task — NOT just which refs held them.
+// Hit directly: redactSnapshot below only ever blanked the single ariaSnapshot line carrying a
+// tracked ref's own `[ref=...]:` tag, but a masked/formatted input (Stripe, VGS, any "MM / YY"-
+// style field) commonly re-renders its value as a CHILD node in the same tree — e.g.
+//   - textbox "Card expiration date" [ref=f77e3]: [ref line, correctly blanked]
+//     - text: 07 / 20                              <- separate node, sailed straight through
+// A full card number leaked the identical way. Line/ref-based redaction can't see this coming —
+// there's no way to enumerate every shape a site might re-render a value in. Scrubbing every
+// tool result for the literal secret VALUES themselves (this Map), regardless of where or how
+// they show up in the output, is the only redaction that doesn't depend on guessing the DOM
+// shape right. Cleared in closePage like sensitiveRefs.
+const sensitiveValues = new Map();
+
+export function markValueSensitive(taskId, value) {
+  // A 2-digit expiry year is exactly as short as this gets and still needs to be caught — the
+  // tradeoff is real (a short numeric secret can collide with an unrelated number elsewhere on
+  // the page, e.g. an order total that happens to contain the same 2 digits, redacting more than
+  // strictly necessary) but the alternative is a real secret slipping through unredacted, which
+  // is the worse failure by far. Only skip genuinely unmatchable/empty values.
+  if (value == null || String(value).length < 2) return;
+  if (!sensitiveValues.has(taskId)) sensitiveValues.set(taskId, new Set());
+  sensitiveValues.get(taskId).add(String(value));
+}
+
+// Scrubs literal occurrences of every secret value typed this task out of `text` — the backstop
+// beneath redactSnapshot's ref-based pass, and the ONLY redaction exec_js results get at all
+// (exec_js has no concept of "refs," it's arbitrary JS, so ref-based redaction can't apply to it
+// to begin with — hit directly: the model queried `input.value` straight off a card field via
+// exec_js and got the real number back, a completely separate leak path from the snapshot one).
+// Digit-only secrets (card numbers, CVVs, zips) also match with whitespace/dashes between
+// digits, since that's exactly how a page commonly re-renders a typed number ("4242424242424242"
+// typed -> "4242 4242 4242 4242" shown).
+function redactSecretValues(taskId, text) {
+  const secrets = sensitiveValues.get(taskId);
+  if (!secrets || secrets.size === 0 || !text) return text;
+  let out = text;
+  for (const secret of secrets) {
+    out = out.split(secret).join("[hidden — credential]");
+    if (/^\d+$/.test(secret)) {
+      out = out.replace(new RegExp(secret.split("").join("[\\s-]*"), "g"), "[hidden — credential]");
+    }
+  }
+  return out;
+}
+
+// --- card number / CVV: redaction by keyed-hash equality, never by holding the plaintext -----
+// The two fields worth this extra step over markValueSensitive above: the card number and CVV
+// never exist as plaintext anywhere in this module past the literal instant typeSecret hands
+// them to Playwright's real-keystroke call. Only a per-task HMAC key (random, generated once,
+// held only in memory, never logged/written/returned to anyone) and the HMAC digests of the
+// values typed this task are kept — an HMAC is one-way: knowing the key lets you check "does
+// this guess match," never invert a digest back into the number, unlike encryption which is
+// reversible given its key. Redaction then works by re-deriving candidate digit sequences out of
+// page text and hashing THOSE with the same key, comparing digests — no plaintext-to-plaintext
+// comparison ever happens for these two fields.
+const cardHashKeys = new Map(); // taskId -> Buffer, the per-task HMAC key
+const cardSecretHashes = new Map(); // taskId -> Set of "digitLength:hexDigest"
+
+function cardHashKey(taskId) {
+  if (!cardHashKeys.has(taskId)) cardHashKeys.set(taskId, randomBytes(32));
+  return cardHashKeys.get(taskId);
+}
+
+function hmacDigits(taskId, digits) {
+  return createHmac("sha256", cardHashKey(taskId)).update(digits).digest("hex");
+}
+
+export function markCardValueSensitive(taskId, value) {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  if (digits.length < 3) return; // shorter than any real card number or CVV
+  if (!cardSecretHashes.has(taskId)) cardSecretHashes.set(taskId, new Set());
+  cardSecretHashes.get(taskId).add(`${digits.length}:${hmacDigits(taskId, digits)}`);
+}
+
+// Scans every maximal digit run in `text` (spaces/dashes tolerated between digits — the same
+// re-render pattern seen directly: a typed "4242424242424242" showing up as "4242 4242 4242
+// 4242"), slides a window of each tracked length across that run's normalized digits, and hashes
+// each window with this task's key to test membership — replacing only the matched span, not the
+// whole run, so an unrelated digit sequence immediately adjacent to a real match is left alone.
+function redactCardValues(taskId, text) {
+  const known = cardSecretHashes.get(taskId);
+  if (!known || known.size === 0 || !text) return text;
+  const lengths = [...new Set([...known].map((k) => Number(k.split(":")[0])))];
+
+  return text.replace(/\d[\d\s-]*\d|\d/g, (run) => {
+    const rawIndex = [];
+    let normalized = "";
+    for (let i = 0; i < run.length; i++) {
+      if (/\d/.test(run[i])) {
+        normalized += run[i];
+        rawIndex.push(i);
+      }
+    }
+
+    const spans = [];
+    for (const len of lengths) {
+      for (let start = 0; start + len <= normalized.length; start++) {
+        const window = normalized.slice(start, start + len);
+        if (known.has(`${len}:${hmacDigits(taskId, window)}`)) {
+          spans.push([rawIndex[start], rawIndex[start + len - 1] + 1]);
+        }
+      }
+    }
+    if (spans.length === 0) return run;
+
+    spans.sort((a, b) => a[0] - b[0]);
+    const merged = [spans[0]];
+    for (const [s, e] of spans.slice(1)) {
+      const last = merged[merged.length - 1];
+      if (s <= last[1]) last[1] = Math.max(last[1], e);
+      else merged.push([s, e]);
+    }
+
+    let out = run;
+    for (let i = merged.length - 1; i >= 0; i--) {
+      const [s, e] = merged[i];
+      out = out.slice(0, s) + "[hidden — credential]" + out.slice(e);
+    }
+    return out;
+  });
 }
 
 // A click can open a new tab/window instead of navigating the current one — OAuth flows
@@ -119,6 +242,9 @@ export async function closePage(taskId) {
   const sessionId = sessionIds.get(taskId);
   lastSnapshotPath.delete(taskId);
   sensitiveRefs.delete(taskId);
+  sensitiveValues.delete(taskId);
+  cardHashKeys.delete(taskId);
+  cardSecretHashes.delete(taskId);
   sessionIds.delete(taskId);
   if (!page) return;
   // For Browserbase specifically: request a clean release before disconnecting, not just a
@@ -208,7 +334,12 @@ async function redactSnapshot(root, taskId, snap) {
     if (!checks[i]) return;
     out = out.replace(fullLine, `${prefix}[ref=${ref}]: [hidden — credential]`);
   });
-  return out;
+  // Backstop beneath the ref-line pass above — see redactSecretValues/markValueSensitive. Catches
+  // a masked field re-rendering its value as a child node (a different line, no ref of its own)
+  // that the ref-line pass has no way to know is part of the same redacted subtree.
+  out = redactSecretValues(taskId, out);
+  // Card number / CVV: hash-equality redaction — see redactCardValues/markCardValueSensitive.
+  return redactCardValues(taskId, out);
 }
 
 export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
@@ -390,9 +521,33 @@ export async function execJs(taskId, { ref, js, frame, timeout = 5000 } = {}) {
       : frame === undefined
         ? await page.evaluate(buildFn(js))
         : await root.locator(":root").evaluate(buildFn(js, "el"), null, { timeout });
-    return { result: result ?? null };
+    return { result: redactSecretValuesDeep(taskId, result ?? null) };
   } catch (e) {
     return { error: String(e.message ?? e) };
+  }
+}
+
+// exec_js has no concept of "refs" — it's arbitrary JS, so redactSnapshot's ref-based pass
+// can't apply here at all. This is the only redaction exec_js results get, and it's the one that
+// matters most: hit directly, the model read `input.value` straight off a card-number field via
+// exec_js (`el.value`, and separately a page-level query reading every input's `.value` in a
+// frame) and got the real digits back — a completely different, unfiltered path back into its
+// context than the snapshot leak above. `result` can be any JSON-shaped value, not just a
+// string, so this round-trips it through JSON to scrub nested structures; if scrubbing somehow
+// breaks the JSON (a redacted value happened to sit inside something unparseable), this fails
+// CLOSED — a generic error, never the unredacted original — rather than silently letting a
+// secret back through.
+function redactSecretValuesDeep(taskId, result) {
+  const hasPlain = (sensitiveValues.get(taskId)?.size ?? 0) > 0;
+  const hasCard = (cardSecretHashes.get(taskId)?.size ?? 0) > 0;
+  if (!hasPlain && !hasCard) return result;
+  let text = JSON.stringify(result);
+  if (hasPlain) text = redactSecretValues(taskId, text);
+  if (hasCard) text = redactCardValues(taskId, text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return "[hidden — credential: could not safely return this result]";
   }
 }
 
@@ -422,10 +577,15 @@ export async function typeText(taskId, { ref, text, pressEnter = false, frame, t
 // logged, not put in a tool result, and the ref gets marked sensitive so every later
 // snapshot/diff redacts it even after this call returns. ---
 
-export async function typeSecret(taskId, { ref, value, frame, timeout = 5000 } = {}) {
+export async function typeSecret(taskId, { ref, value, frame, timeout = 5000, hashOnly = false } = {}) {
   const page = await resolvePage(taskId);
   const root = resolveRoot(page, frame);
   markRefSensitive(taskId, ref);
+  // hashOnly (agent.js: card-number/CVV specifically) never puts the plaintext into
+  // sensitiveValues at all — only its HMAC digest goes into cardSecretHashes. Everything else
+  // (expiry, zip, name) keeps the plaintext-match path, which is fine for those.
+  if (hashOnly) markCardValueSensitive(taskId, value);
+  else markValueSensitive(taskId, value);
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout });

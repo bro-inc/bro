@@ -47,6 +47,27 @@
           </svg>
         </button>
       </div>
+
+      <!-- request_confirmation's Yes/No — replaces inputRow entirely while a confirmation is
+           pending (see resolveRequestConfirmation in agent.js / confirm_action in bridge.js).
+           No dictation surface here: it's a binary gate, not an open question. -->
+      <div id="confirmRow" class="confirm-row hidden">
+        <button id="confirmNo" class="confirm-btn no">No</button>
+        <button id="confirmYes" class="confirm-btn yes">Yes, confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wallet sheet: the one surface for load_login's three steps (confirmDefaultLogin/
+       pickLogin/collectIdentity) and load_saved_card's two (pickCard/collectCard), plus the
+       phone passphrase prompt (unlock_phone) — all bottom-sheet flows, structurally distinct
+       from the question bubble above. #sheetBody's content is swapped per bridge message; see
+       renderSheet() in app.js. Tapping the backdrop counts as cancel, same as the sheet's own
+       cancel row. -->
+  <div id="overlay" class="overlay hidden">
+    <div id="sheet" class="sheet">
+      <div class="grabber"></div>
+      <div id="sheetBody"></div>
     </div>
   </div>
 

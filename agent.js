@@ -26,8 +26,13 @@ const SITE_MAP_FIELD_KEYS = {
   "card-number": "cardNumber",
   "expiry-month": "cardExpirationMonth",
   "expiry-year": "cardExpirationYear",
+  // Combined MM/YY box — confirmed live on DoorDash (VGS Collect renders expiration as one
+  // field, not separate month/year inputs). Value is built specially in
+  // resolveFillMappedField below, since CARD_FIELDS has no single "expiry" property to read.
+  expiry: "cardExpirationDate",
   cvv: "cardCvv",
   name: "cardholderName",
+  zip: "zipCode",
   username: "username",
   password: "password",
   email: "email",
@@ -145,25 +150,35 @@ async function resolveFillMappedField(taskId, { category, field }) {
   }
 
   const url = await currentUrl(taskId);
-  const selector = findFieldSelector(url, category, mapKey);
-  if (!selector) {
+  const resolved = findFieldSelector(url, category, mapKey);
+  if (!resolved) {
     return { error: `No curated field map for this site/category/field — fall back to snapshot + type_saved for this one field.` };
   }
+  const { selector, frame } = resolved;
 
-  const cardProp = CARD_FIELDS[field];
   let value;
-  if (cardProp) {
+  if (field === "expiry") {
+    // Combined MM/YY box — see SITE_MAP_FIELD_KEYS above for why this can't go through
+    // CARD_FIELDS like every other card property.
     const active = activeCard.get(taskId);
     if (!active) return { error: "No card loaded — call load_saved_card first." };
-    value = active.card[cardProp];
+    const { expiryMonth, expiryYear } = active.card;
+    value = `${String(expiryMonth).padStart(2, "0")}/${String(expiryYear).slice(-2)}`;
   } else {
-    const active = activeIdentity.get(taskId);
-    if (!active) return { error: "No sign-in identity loaded — call load_login first." };
-    value = active.identity[field];
-    if (value == null) return { error: `The loaded identity has no "${field}" field.` };
+    const cardProp = CARD_FIELDS[field];
+    if (cardProp) {
+      const active = activeCard.get(taskId);
+      if (!active) return { error: "No card loaded — call load_saved_card first." };
+      value = active.card[cardProp];
+    } else {
+      const active = activeIdentity.get(taskId);
+      if (!active) return { error: "No sign-in identity loaded — call load_login first." };
+      value = active.identity[field];
+      if (value == null) return { error: `The loaded identity has no "${field}" field.` };
+    }
   }
 
-  const r = await typeSecretBySelector(taskId, { selector, value });
+  const r = await typeSecretBySelector(taskId, { selector, value, frame });
   return r.error ? { error: r.error } : { result: `Filled "${field}" via the curated site map — no ref, no page content involved in targeting it.` };
 }
 
@@ -457,7 +472,7 @@ const tools = [
           category: { type: "string", enum: ["account-login", "payment"] },
           field: {
             type: "string",
-            enum: ["email", "username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name"],
+            enum: ["email", "username", "password", "card-number", "expiry-month", "expiry-year", "expiry", "cvv", "name", "zip"],
           },
         },
         required: ["category", "field"],

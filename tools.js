@@ -146,10 +146,26 @@ export async function closePage(taskId) {
 }
 
 // --- iframes: aria snapshots don't descend into them, so scoping into one needs a
-// separate root (FrameLocator) instead of a plain page.locator(...) chain. ---
+// separate root (FrameLocator) instead of a plain page.locator(...) chain.
+//
+// `frame` accepts two shapes:
+//   - a number: positional index into ALL <iframe> elements on the page (original
+//     behavior). Fragile on any page with third-party iframes (ads, trackers, payment
+//     SDKs) that load in nondeterministic order/count — confirmed directly on
+//     DoorDash's checkout page, which has 15+ iframes (Stripe, PayPal, Venmo, reCAPTCHA,
+//     hCaptcha, ad pixels...) alongside the 4 that actually matter. Positional index is
+//     not safe to use there.
+//   - a string: a CSS selector for the iframe element itself, passed straight to
+//     Playwright's page.frameLocator(selector) — matches by a stable attribute (e.g.
+//     `iframe[title="Secure card number input frame"]`) instead of position. This is
+//     what curated site-map entries (siteMaps.js) use for iframe-hosted payment fields
+//     (VGS Collect, Stripe Elements, etc.) since those never render a same-origin
+//     <input> on the host page at all — the iframe itself has to be the target. ---
 
 function resolveRoot(page, frame) {
-  return frame === undefined ? page : page.frameLocator("iframe").nth(frame);
+  if (frame === undefined) return page;
+  if (typeof frame === "string") return page.frameLocator(frame);
+  return page.frameLocator("iframe").nth(frame);
 }
 
 // --- navigate: real Playwright goto, not exec_js's window.location.href = ... trick.

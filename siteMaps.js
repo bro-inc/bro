@@ -18,12 +18,20 @@
 //
 // Field key vocabulary (subset actually used below, matches Map the Web's forms.v1 schema):
 // username, password, email, cardholderName, cardNumber, cardExpirationMonth,
-// cardExpirationYear, cardCvv.
+// cardExpirationYear, cardExpirationDate (combined MM/YY — some processors render one box,
+// not two; use this instead of the Month/Year pair when that's what the live page has),
+// cardCvv, zipCode.
 //
 // Verification status is tracked per entry deliberately (see each site below) — a selector
 // that's never been checked against the real live page is a liability, not a convenience, if
 // it's trusted the same as one that has been. Never assume "looks right" is the same as
 // "verified live."
+//
+// A field entry is either a plain CSS selector string (targets the top-level page) or
+// { frame, selector } (selector scoped inside an iframe — `frame` is a CSS selector for the
+// <iframe> element itself, matched via Playwright's frameLocator, NOT a positional index; see
+// tools.js resolveRoot). findFieldSelector always normalizes to { selector, frame } so callers
+// don't need to check which shape a given site used.
 export const SITE_MAPS = {
   "doordash.com": {
     forms: [
@@ -41,20 +49,44 @@ export const SITE_MAPS = {
       },
       {
         category: "payment",
-        // NOT verified live — reaching DoorDash's actual payment form requires a real
-        // account + a live cart, which this agent shouldn't create speculatively just to
-        // inspect selectors. These follow the WHATWG autocomplete standard
-        // (https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill),
-        // which is the same signal real password managers check first — a reasonable
-        // default, but explicitly NOT the same confidence level as the login entry above.
-        // Treat as a starting point to confirm on a real run, not a proven selector.
-        verified: false,
+        // Verified live (2026) against a real, human-signed-in DoorDash account's
+        // "Add New Card" form on /consumer/checkout/. Materially different from the
+        // WHATWG-autocomplete guess this replaced: DoorDash's card fields are NOT
+        // same-origin <input> elements at all — they're hosted by VGS Collect
+        // (js.verygoodvault.com/vgs-collect/...), one cross-origin iframe PER field,
+        // dropped in among 15+ other iframes (Stripe controllers for other payment
+        // methods, PayPal, Venmo, reCAPTCHA, hCaptcha, ad pixels). Confirmed via
+        // document.querySelectorAll('iframe') from the top-level page — there is no
+        // input to select on doordash.com's own document; the iframe itself has to be
+        // the target (see tools.js resolveRoot's string-selector frame support).
+        // Each VGS iframe's `title` attribute is stable and field-specific (not an
+        // auto-generated id) — confirmed by reading the live src/title of all 4 field
+        // iframes side by side. Selector inside each iframe is `input` — VGS Collect
+        // renders exactly one field per iframe, so no further disambiguation is
+        // needed; the exact inner id/name/class was NOT directly readable (cross-origin
+        // page JS can't reach into a different-origin iframe's document the way this
+        // inspection ran), but Playwright's frameLocator crosses origins fine via CDP,
+        // so `input` inside the frame-scoped root is expected to resolve uniquely.
+        //
+        // IMPORTANT: expiration is ONE combined "MM / YY" box (confirmed from the live
+        // iframe's own src: type=card-expiration-date, placeholder="MM / YY", with a
+        // `serializers` param that splits it server-side into exp_month/exp_year) — NOT
+        // two separate inputs. Using cardExpirationMonth/cardExpirationYear here the way
+        // the placeholder guess originally did would type into the same box twice and
+        // corrupt it. cardExpirationDate (combined) is correct for this site.
+        //
+        // No cardholderName field exists in this form at all (DoorDash doesn't collect
+        // one separately) and there's no cardType field (brand is auto-detected from
+        // the number) — both omitted rather than guessed. zipCode's iframe title
+        // ("Secure text input frame") is generic/reused for any VGS type=text field, so
+        // its selector matches on the iframe's src containing the field's own `name`
+        // param instead, which is specific to this field.
+        verified: { selectors: "live, 2026 (frame title/src + field type only)", fields: ["cardNumber", "cardExpirationDate", "cardCvv", "zipCode"] },
         fields: {
-          cardholderName: ['input[autocomplete="cc-name"]'],
-          cardNumber: ['input[autocomplete="cc-number"]'],
-          cardExpirationMonth: ['input[autocomplete="cc-exp-month"]'],
-          cardExpirationYear: ['input[autocomplete="cc-exp-year"]'],
-          cardCvv: ['input[autocomplete="cc-csc"]'],
+          cardNumber: [{ frame: 'iframe[title="Secure card number input frame"]', selector: "input" }],
+          cardExpirationDate: [{ frame: 'iframe[title="Secure card expiration date input frame"]', selector: "input" }],
+          cardCvv: [{ frame: 'iframe[title="Secure card security code input frame"]', selector: "input" }],
+          zipCode: [{ frame: 'iframe[src*="name=zip-code"]', selector: "input" }],
         },
       },
     ],
@@ -81,13 +113,17 @@ export function getSiteMap(url) {
 // of form, and if so, what selector(s) exist for this specific field?" Returns null if there's
 // no map, no matching category, or no entry for that field — callers should fall back to the
 // normal snapshot/grep/type_saved path in every one of those cases, not treat null as an error.
+// Always returns { selector, frame } — frame is undefined for a top-level (non-iframe) field,
+// so callers can pass it straight through to typeSecretBySelector's `frame` option unchanged.
 export function findFieldSelector(url, category, field) {
   const map = getSiteMap(url);
   if (!map) return null;
   const form = map.forms.find((f) => f.category === category);
   if (!form) return null;
-  const selectors = form.fields[field];
-  return selectors && selectors.length > 0 ? selectors[0] : null;
+  const entries = form.fields[field];
+  if (!entries || entries.length === 0) return null;
+  const entry = entries[0];
+  return typeof entry === "string" ? { selector: entry, frame: undefined } : entry;
 }
 
 // Whether a domain has ANY curated entry for a category at all — lets a caller decide "try the

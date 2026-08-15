@@ -102,6 +102,10 @@ form is nested more than one iframe deep.
    real per-field inspection. Confirmed no downside to doing this from the very first
    navigation, and it avoids re-doing exploration in a browser you'll have to abandon
    anyway once a human needs to sign in.
+9. Before killing the throwaway Chromium and deleting its profile at the end of a site's
+   investigation, sign out via the site's own UI first. Deleting the local profile only
+   removes cookies on this machine — it does NOT invalidate the session server-side; signing
+   out does. Don't skip this step just because the profile is about to be deleted anyway.
 9. Expect at least one required-personal-data field (phone number, email, etc.) somewhere
    in a real checkout flow, even after sign-in — confirmed on Grubhub (address form
    required a phone number to proceed). That still counts as "entering personal data into a

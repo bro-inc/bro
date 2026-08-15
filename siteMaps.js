@@ -28,10 +28,13 @@
 // "verified live."
 //
 // A field entry is either a plain CSS selector string (targets the top-level page) or
-// { frame, selector } (selector scoped inside an iframe — `frame` is a CSS selector for the
-// <iframe> element itself, matched via Playwright's frameLocator, NOT a positional index; see
-// tools.js resolveRoot). findFieldSelector always normalizes to { selector, frame } so callers
-// don't need to check which shape a given site used.
+// { frame, selector } (selector scoped inside an iframe). `frame` is a CSS selector for the
+// <iframe> element itself, matched via Playwright's frameLocator, NOT a positional index — or
+// an ARRAY of selectors for a field nested inside more than one iframe (each resolved inside
+// the previous one; confirmed necessary for Uber Eats, whose card fields are a third-party
+// Braintree iframe nested inside Uber's own wrapper iframe). See tools.js resolveRoot.
+// findFieldSelector always normalizes to { selector, frame } so callers don't need to check
+// which shape a given site used.
 export const SITE_MAPS = {
   "doordash.com": {
     forms: [
@@ -95,34 +98,66 @@ export const SITE_MAPS = {
     forms: [
       {
         category: "payment",
-        // PARTIALLY verified live (2026), against a real signed-in account's "Add credit or
-        // debit card" form at ubereats.com/checkout. Confirmed real, on-screen fields: Card
-        // Number, Exp. Date (one combined MM/YY box, same as DoorDash — not separate
-        // month/year), Security Code, Country (dropdown, not in our vocab), Zip Code,
-        // Nickname (optional, not in our vocab). No cardholderName field.
+        // FULLY verified live (2026) via real Playwright/CDP access to a signed-in
+        // account's "Add credit or debit card" form (page-JS inspection alone, used for
+        // the first pass, could only confirm the outer frame — see git history on this
+        // entry for that partial state and why it was left blank on purpose rather than
+        // guessed).
         //
-        // Architecture is genuinely different from DoorDash's, not just a different
-        // selector: the ENTIRE payment form — "pick a saved card" list AND "add new card"
-        // subview both — lives inside ONE first-party iframe (payments.ubereats.com),
-        // titled "Uber - Payment Selection". Confirmed that title stays constant across
-        // both subviews (checked directly), so `iframe[title="Uber - Payment Selection"]`
-        // is a real, live-confirmed frame selector — NOT a guess.
+        // Real architecture, confirmed field-by-field: the outer wrapper is Uber's own
+        // first-party iframe (title "Uber - Payment Selection", stable across the "pick a
+        // saved card" list and "add new card" subviews). Nested INSIDE that, the actual
+        // card fields are Braintree Hosted Fields (src on
+        // d2rncz2hcm43rl.cloudfront.net/.../hosted-fields-frame.min.html) — a well-known
+        // third-party PCI vendor, same category of thing as DoorDash's VGS Collect, but
+        // nested one level deeper (page -> Uber's iframe -> Braintree's iframe -> input)
+        // instead of DoorDash's flat (page -> VGS iframe -> input). This is exactly why
+        // tools.js's resolveRoot grew array-of-selectors (frame chain) support — a single
+        // frameLocator can't reach a doubly-nested field.
         //
-        // What's NOT verified: the individual field selectors inside that iframe. Unlike
-        // DoorDash's VGS iframes (one field per iframe, so plain `input` needs zero
-        // disambiguation), this one iframe hosts every field together, so a real selector
-        // per field is required and none could be confirmed — payments.ubereats.com is a
-        // separate origin, and page-JS inspection is blocked from reading into it the same
-        // way it was for DoorDash's VGS frames (confirmed: reading .contentDocument throws
-        // SecurityError). Deliberately left the `fields` map below empty rather than guess
-        // field selectors with zero DOM evidence — a wrong guess here is worse than no
-        // entry, since multiple fields share this iframe and picking the wrong one could
-        // type a CVV into a card-number box instead of just failing cleanly. Someone with
-        // real Playwright/CDP access to this frame (which crosses this origin boundary
-        // fine, unlike this page-JS inspection) needs to fill these in for real before
-        // fill_mapped_field can work for Uber Eats payment.
-        verified: { selectors: "live, 2026 (frame only — inner fields NOT verified)", fields: [] },
-        fields: {},
+        // Each Braintree field iframe has its own stable, descriptive title
+        // ("Secure Credit Card Frame - Credit Card Number", "- Expiration Date", "- CVV",
+        // "- Postal Code" — a "- KCP Pin" one also exists for Korean cards, irrelevant
+        // here). Confirmed real inner <input> ids by reading each frame's actual DOM via
+        // Playwright (crosses the origin boundary fine, unlike page-JS): each frame has
+        // one PLAIN-id primary field (credit-card-number / expiration / cvv / postal-code)
+        // plus a full set of "-autofill-field"-suffixed decoy inputs alongside it — an
+        // anti-leakage technique so a browser's own autofill can't cross-fill the wrong
+        // value into the wrong frame. The plain-id one is the real target; the
+        // "-autofill-field" ones are deliberately NOT used here.
+        //
+        // Expiration is confirmed ONE combined "MM / YY" box (id="expiration",
+        // autocomplete="cc-exp") — same shape as DoorDash, not separate month/year.
+        // No cardholderName field renders in this form. Country (dropdown) and Nickname
+        // (optional text) exist in the OUTER Uber iframe but aren't in our field
+        // vocabulary, so intentionally omitted.
+        verified: { selectors: "live, 2026 (frame chain + field confirmed via Playwright/CDP)", fields: ["cardNumber", "cardExpirationDate", "cardCvv", "zipCode"] },
+        fields: {
+          cardNumber: [
+            {
+              frame: ['iframe[title="Uber - Payment Selection"]', 'iframe[title="Secure Credit Card Frame - Credit Card Number"]'],
+              selector: "#credit-card-number",
+            },
+          ],
+          cardExpirationDate: [
+            {
+              frame: ['iframe[title="Uber - Payment Selection"]', 'iframe[title="Secure Credit Card Frame - Expiration Date"]'],
+              selector: "#expiration",
+            },
+          ],
+          cardCvv: [
+            {
+              frame: ['iframe[title="Uber - Payment Selection"]', 'iframe[title="Secure Credit Card Frame - CVV"]'],
+              selector: "#cvv",
+            },
+          ],
+          zipCode: [
+            {
+              frame: ['iframe[title="Uber - Payment Selection"]', 'iframe[title="Secure Credit Card Frame - Postal Code"]'],
+              selector: "#postal-code",
+            },
+          ],
+        },
       },
     ],
   },

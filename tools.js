@@ -148,7 +148,7 @@ export async function closePage(taskId) {
 // --- iframes: aria snapshots don't descend into them, so scoping into one needs a
 // separate root (FrameLocator) instead of a plain page.locator(...) chain.
 //
-// `frame` accepts two shapes:
+// `frame` accepts three shapes:
 //   - a number: positional index into ALL <iframe> elements on the page (original
 //     behavior). Fragile on any page with third-party iframes (ads, trackers, payment
 //     SDKs) that load in nondeterministic order/count — confirmed directly on
@@ -159,11 +159,20 @@ export async function closePage(taskId) {
 //     Playwright's page.frameLocator(selector) — matches by a stable attribute (e.g.
 //     `iframe[title="Secure card number input frame"]`) instead of position. This is
 //     what curated site-map entries (siteMaps.js) use for iframe-hosted payment fields
-//     (VGS Collect, Stripe Elements, etc.) since those never render a same-origin
-//     <input> on the host page at all — the iframe itself has to be the target. ---
+//     (VGS Collect, etc.) since those never render a same-origin <input> on the host
+//     page at all — the iframe itself has to be the target.
+//   - an array of strings: a CHAIN of frame selectors, each resolved inside the previous
+//     one — for a field nested two (or more) iframes deep. Confirmed live on Uber Eats:
+//     the payment form is Braintree Hosted Fields wrapped inside Uber's own first-party
+//     iframe, so reaching e.g. the card-number field is page -> "Uber - Payment
+//     Selection" iframe -> "Secure Credit Card Frame - Credit Card Number" iframe -> the
+//     actual <input>. A single frameLocator can't express that; chaining
+//     .frameLocator(a).frameLocator(b) can, and Playwright/CDP crosses each origin
+//     boundary in the chain the same way it crosses one. ---
 
 function resolveRoot(page, frame) {
   if (frame === undefined) return page;
+  if (Array.isArray(frame)) return frame.reduce((root, selector) => root.frameLocator(selector), page);
   if (typeof frame === "string") return page.frameLocator(frame);
   return page.frameLocator("iframe").nth(frame);
 }

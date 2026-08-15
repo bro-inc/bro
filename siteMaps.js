@@ -217,6 +217,41 @@ export const SITE_MAPS = {
       },
     ],
   },
+  "grubhub.com": {
+    forms: [
+      {
+        category: "payment",
+        // Verified live (2026) via real Playwright/CDP access (account menu -> Payments ->
+        // Add a new credit/debit card, at grubhub.com/account/payment).
+        //
+        // A THIRD distinct card-field architecture, different from both other sites mapped
+        // so far — worth noting since it's the simplest one seen yet. Grubhub uses PayPal's
+        // "Zoid" cross-domain component framework (checkout.com/paypal's own open-source
+        // cross-domain UI library), hosted at cc.grubhub.com, component named
+        // "credit_card_entry_zoid_component". Unlike DoorDash (4 separate vendor iframes)
+        // or Uber (4 separate vendor iframes nested inside 1 wrapper), Grubhub puts ALL
+        // FOUR fields together in ONE single iframe — confirmed via Playwright crossing the
+        // origin boundary (page-JS inspection alone can't, same as every other site here).
+        //
+        // Frame selector uses the iframe's `title` attribute — confirmed stable and
+        // human-readable ("credit_card_entry_zoid_component"). Its `name` attribute is NOT
+        // usable: it's a long, per-session-encoded string containing the CDP-visible page
+        // state (confirmed different across two page loads), the zoid framework's own
+        // cross-domain wiring, not a stable identifier — don't be tempted to use it.
+        //
+        // Expiration confirmed as one combined "MM/YY" box (id="expirationDate",
+        // autocomplete="cc-exp") — same shape as every other site mapped so far. No
+        // cardholderName field in this form.
+        verified: { selectors: "live, 2026 (frame + field confirmed via Playwright/CDP)", fields: ["cardNumber", "cardExpirationDate", "cardCvv", "zipCode"] },
+        fields: {
+          cardNumber: [{ frame: ['iframe[title="credit_card_entry_zoid_component"]'], selector: "#cardNumber" }],
+          cardExpirationDate: [{ frame: ['iframe[title="credit_card_entry_zoid_component"]'], selector: "#expirationDate" }],
+          cardCvv: [{ frame: ['iframe[title="credit_card_entry_zoid_component"]'], selector: "#securityCode" }],
+          zipCode: [{ frame: ['iframe[title="credit_card_entry_zoid_component"]'], selector: "#postalCode" }],
+        },
+      },
+    ],
+  },
 };
 
 // Normalizes e.g. "https://m.doordash.com/store/x" -> "doordash.com", same convention as

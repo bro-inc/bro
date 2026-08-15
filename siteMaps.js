@@ -161,6 +161,62 @@ export const SITE_MAPS = {
       },
     ],
   },
+  // Uber rides — NOT the same host as the ubereats.com entry above, even though it's the
+  // same company/account. Deliberately keyed separately rather than merged under "uber.com"
+  // because siteKeyFromUrl only strips "www."/"m." prefixes, not arbitrary subdomains — a
+  // page on riders.uber.com or www.uber.com would NOT match a "uber.com"-keyed entry, and
+  // this was only verified on wallet.uber.com specifically (reached via account menu ->
+  // Wallet -> Add Payment Method, not via an in-progress ride-request checkout screen).
+  //
+  // Verified live (2026), via real Playwright/CDP access (same technique as the Uber Eats
+  // entry above — page-JS inspection alone can't cross into these frames). Confirmed: this
+  // reuses the EXACT SAME Braintree Hosted Fields payments infrastructure as Uber Eats —
+  // byte-identical field ids, names, and iframe titles, just a different outer wrapper
+  // title ("Uber - Add a payment method" here vs. "Uber - Payment Selection" for Eats) and
+  // different top-level host. Real shortcut, not assumed: this is genuinely the same vendor
+  // integration shared across Uber's products, confirmed rather than guessed from the
+  // company relationship alone.
+  //
+  // OPEN QUESTION, not yet answered: whether requesting/paying for an actual ride embeds
+  // this same payments_hub iframe inline on riders.uber.com/www.uber.com during checkout,
+  // or redirects through wallet.uber.com the way the account-menu path does. If it's
+  // inline on a different host, THIS entry won't be found by findFieldSelector for that
+  // flow and a second entry keyed under that host would be needed — don't assume this one
+  // entry covers every place Uber accepts a card without checking.
+  "wallet.uber.com": {
+    forms: [
+      {
+        category: "payment",
+        verified: { selectors: "live, 2026 (frame chain + field confirmed via Playwright/CDP)", fields: ["cardNumber", "cardExpirationDate", "cardCvv", "zipCode"] },
+        fields: {
+          cardNumber: [
+            {
+              frame: ['iframe[title="Uber - Add a payment method"]', 'iframe[title="Secure Credit Card Frame - Credit Card Number"]'],
+              selector: "#credit-card-number",
+            },
+          ],
+          cardExpirationDate: [
+            {
+              frame: ['iframe[title="Uber - Add a payment method"]', 'iframe[title="Secure Credit Card Frame - Expiration Date"]'],
+              selector: "#expiration",
+            },
+          ],
+          cardCvv: [
+            {
+              frame: ['iframe[title="Uber - Add a payment method"]', 'iframe[title="Secure Credit Card Frame - CVV"]'],
+              selector: "#cvv",
+            },
+          ],
+          zipCode: [
+            {
+              frame: ['iframe[title="Uber - Add a payment method"]', 'iframe[title="Secure Credit Card Frame - Postal Code"]'],
+              selector: "#postal-code",
+            },
+          ],
+        },
+      },
+    ],
+  },
 };
 
 // Normalizes e.g. "https://m.doordash.com/store/x" -> "doordash.com", same convention as

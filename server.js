@@ -46,10 +46,35 @@ function readJsonBody(req) {
   });
 }
 
+// The app calls this over plain HTTP from a Capacitor WebView, which sends it as a cross-origin
+// request (origin capacitor://localhost on iOS, http://localhost on Android) — the browser's own
+// CORS check runs before any app JS ever sees the response. Without these headers, WKWebView's
+// fetch() fails the request at the network layer and surfaces it as the generic, unhelpful
+// "TypeError: Load failed" (Safari/WebKit's version of what Chrome calls "Failed to fetch") —
+// confirmed directly: identical error text for a connection-refused server AND a CORS-blocked
+// one, which is exactly why this got missed at first. `*` is fine here specifically because this
+// endpoint issues a bearer-style sessionToken in the response body, not a cookie — no credentials
+// mode, so there's no reason to restrict/reflect a specific origin.
+function setCorsHeaders(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
 httpServer.on("request", (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
 
+  if (pathname === "/auth/google" && req.method === "OPTIONS") {
+    // Preflight: a POST with a JSON body isn't a CORS "simple request," so the WebView sends this
+    // first and expects a clean 2xx with the Allow-* headers before it'll even attempt the POST.
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   if (pathname === "/auth/google" && req.method === "POST") {
+    setCorsHeaders(res);
     readJsonBody(req)
       .then(async ({ idToken }) => {
         if (!idToken) throw new Error("Missing idToken");

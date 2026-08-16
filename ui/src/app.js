@@ -325,7 +325,15 @@ async function startListening() {
   sttSocket.addEventListener('message', (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
-    if (msg.type === 'error') { remoteLog(`[stt] error: ${msg.error}`); return; }
+    if (msg.type === 'error') {
+      // Unlike the socket-level 'error'/'close' handlers below, this fires on a JSON error
+      // message over an otherwise-healthy, still-OPEN connection (e.g. DEEPGRAM_API_KEY unset —
+      // see server.js) — nothing else here would ever stop listening on its own, so without this
+      // the mic stayed "on" indefinitely with zero chance of ever producing a transcript.
+      remoteLog(`[stt] error: ${msg.error}`);
+      stopListening();
+      return;
+    }
 
     const transcript = msg.channel?.alternatives?.[0]?.transcript;
     if (transcript === undefined) return;

@@ -31,7 +31,11 @@ const CARD_FIELDS = {
 // Which card is "loaded" right now, per task — set by load_saved_card, consumed by
 // type_saved's card-field branch. Cards aren't site-scoped (the same card is reused across
 // checkouts everywhere), so this is deliberately a separate step from the identity lookup
-// below, which is also global, not resolved automatically off the current domain.
+// below, which is also global-per-user, not resolved automatically off the current domain.
+// Keyed by taskId, same as activeIdentity below — taskId is already 1:1 with a single user's
+// single running task (runTask mints a fresh one per call and it's never reused), so no
+// separate userId key is needed on these maps themselves, only on the wallet.js/tools.js calls
+// that populate and consume them.
 //
 // CARD_TTL_MS bounds how long the decrypted plaintext can sit in this process's memory after
 // the phone unlocks it via the private key (getCard, wallet.js) — a real gap otherwise: without
@@ -86,8 +90,8 @@ function clearActiveCard(taskId) {
 
 // Which sign-in identity is "loaded" right now, per task — set by load_login, consumed by
 // type_saved's identity-field branch (email/username/password). Same shape as activeCard:
-// identities are global objects (see wallet.js), load_login is the one step that picks which
-// one applies to the current site and makes it active for typing.
+// identities are per-user wallet objects (see wallet.js), load_login is the one step that picks
+// which one applies to the current site and makes it active for typing.
 const activeIdentity = new Map();
 
 // Resolves one { ref, field } pair. Real keystrokes are inherently sequential/per-element —
@@ -96,7 +100,7 @@ const activeIdentity = new Map();
 // *tool-call* round trip, not the underlying keystrokes.
 //
 // Pure resolve-and-type — never itself prompts a human, and never looks anything up by
-// domain. Both identities and cards are global wallet objects now; the only thing that scopes
+// domain. Both identities and cards are per-user wallet objects; the only thing that scopes
 // either one to "this site" is whichever load_login/load_saved_card call the model already
 // made. If nothing's loaded, this just errors and tells the model which tool to call first.
 // Card number and CVV get the stronger, plaintext-free redaction path (tools.js's
@@ -105,12 +109,12 @@ const activeIdentity = new Map();
 // plaintext-match path, which is fine for those.
 const HASH_ONLY_CARD_FIELDS = new Set(["card-number", "cvv"]);
 
-async function resolveOneSavedField(taskId, { ref, field }) {
+async function resolveOneSavedField(taskId, userId, { ref, field }) {
   const cardProp = CARD_FIELDS[field];
   if (cardProp) {
     const active = activeCard.get(taskId);
     if (!active) return { ref, field, ok: false, error: "No card loaded — call load_saved_card first." };
-    const r = await typeSecret(taskId, { ref, value: active.card[cardProp], hashOnly: HASH_ONLY_CARD_FIELDS.has(field) });
+    const r = await typeSecret(taskId, userId, { ref, value: active.card[cardProp], hashOnly: HASH_ONLY_CARD_FIELDS.has(field) });
     return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
   }
 
@@ -120,7 +124,7 @@ async function resolveOneSavedField(taskId, { ref, field }) {
   if (value == null) {
     return { ref, field, ok: false, error: `The loaded identity has no "${field}" field. It has: ${Object.keys(active.identity).join(", ")}.` };
   }
-  const r = await typeSecret(taskId, { ref, value });
+  const r = await typeSecret(taskId, userId, { ref, value });
   return r.error ? { ref, field, ok: false, error: r.error } : { ref, field, ok: true };
 }
 
@@ -129,11 +133,11 @@ async function resolveOneSavedField(taskId, { ref, field }) {
 // failing the whole call on the first miss, so the model can re-snapshot and retry only
 // whichever fields actually failed (a stale ref, a validation popup that stole focus) rather
 // than re-typing everything.
-async function resolveTypeSaved(taskId, { fields }) {
+async function resolveTypeSaved(taskId, userId, { fields }) {
   const results = [];
   for (const pair of fields) {
     try {
-      results.push(await resolveOneSavedField(taskId, pair));
+      results.push(await resolveOneSavedField(taskId, userId, pair));
     } catch (e) {
       results.push({ ref: pair.ref, field: pair.field, ok: false, error: String(e.message ?? e) });
     }
@@ -148,13 +152,13 @@ async function resolveTypeSaved(taskId, { fields }) {
 // keep editing this one, even though an existing saved card might just work. collectCard's
 // `cancelled` outcome (new — see bridge.js/app.js) is what lets someone back out of the form and
 // land right back on the card list instead.
-async function pickOrAddCard(taskId, { retryOf } = {}) {
+async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
   let prefill = retryOf; // only pre-fills the very first "add new" — a fresh "add new" reached
   // by backing out to the card list and picking it again should start blank, not carry a stale
   // failure reason from a card the user has already moved past.
   while (true) {
-    const cards = listCards();
-    const pick = await pickCard({ cards });
+    const cards = listCards(userId);
+    const pick = await pickCard(userId, { cards });
 
     if (pick.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
@@ -165,7 +169,7 @@ async function pickOrAddCard(taskId, { retryOf } = {}) {
       // setPendingCard, not setActiveCard — this card was never decrypted via the phone (nothing
       // to unlock, it was just typed into the add-card form), so CARD_TTL_MS's short clock
       // doesn't apply; it lives for the task's duration until verified.
-      const collected = await collectCard(prefill ? { previousCard: prefill.card, error: prefill.reason } : {});
+      const collected = await collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {});
       prefill = null; // used once — a subsequent loop back to "add new" starts blank
       if (collected.cancelled) continue; // back to the card list, not stuck on this form
       setPendingCard(taskId, { label: collected.label, card: collected.card, pendingAdd: true });
@@ -180,7 +184,7 @@ async function pickOrAddCard(taskId, { retryOf } = {}) {
     // real value without it, and it only ever happens right here, after a real human pick.
     // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
     // doesn't get to sit in memory for however long the rest of the task takes.
-    setActiveCard(taskId, { label: picked.label, card: await getCard(picked.label) });
+    setActiveCard(taskId, { label: picked.label, card: await getCard(userId, picked.label) });
     return {
       result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
     };
@@ -190,9 +194,10 @@ async function pickOrAddCard(taskId, { retryOf } = {}) {
 // Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
 // always reachable and a wrong-guess tool call never forces a real choice out of the human.
 // The picker itself now lives in the wallet sheet (pickCard/collectCard, bridge.js) — this just
-// hands it the same data listCards() always returned, plus the plaintext expiry (see wallet.js).
-async function resolveLoadSavedCard(taskId) {
-  return pickOrAddCard(taskId);
+// hands it the same data listCards(userId) always returned, plus the plaintext expiry (see
+// wallet.js).
+async function resolveLoadSavedCard(taskId, userId) {
+  return pickOrAddCard(taskId, userId);
 }
 
 // Builds load_login's return message, branched on LOGIN_PROVIDERS[type].clickThrough — this
@@ -235,26 +240,27 @@ function loginResultMessage(entry, label) {
 // Same three-step flow as before (yes/no on the default, then a pick-or-add list, then a form
 // on add-new) — the picker itself now lives in the wallet sheet (confirmDefaultLogin/pickLogin/
 // collectIdentity, bridge.js), driven by "Login to {site}" and ordered most-recently-used
-// first, rather than a numbered terminal list.
-async function resolveLoadLogin(taskId, { providers = [] } = {}) {
-  const site = siteKeyFromUrl(await currentUrl(taskId));
+// first, rather than a numbered terminal list. Every wallet.js/bridge.js call here is scoped to
+// `userId` — a different user's saved identities are never visible to this picker.
+async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
+  const site = siteKeyFromUrl(await currentUrl(taskId, userId));
   const known = providers.filter((p) => LOGIN_PROVIDERS[p.type]);
   const labelFor = (type) => known.find((p) => p.type === type)?.label;
-  const siteLogin = getSiteLogin(site);
+  const siteLogin = getSiteLogin(userId, site);
 
   if (siteLogin?.default) {
-    const entry = getIdentity(siteLogin.default);
-    if (entry && (await confirmDefaultLogin({ site, identityLabel: describeIdentity(entry), providerType: entry.type }))) {
+    const entry = getIdentity(userId, siteLogin.default);
+    if (entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }))) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
       return { result: loginResultMessage(entry, labelFor(entry.type)) };
     }
   }
 
   const candidateKeys = new Set(siteLogin?.used ?? []);
-  for (const p of known) for (const c of listIdentitiesByType(p.type)) candidateKeys.add(c.key);
-  const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(key) })).filter((c) => c.entry);
+  for (const p of known) for (const c of listIdentitiesByType(userId, p.type)) candidateKeys.add(c.key);
+  const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(userId, key) })).filter((c) => c.entry);
 
-  const pick = await pickLogin({
+  const pick = await pickLogin(userId, {
     site,
     candidates: candidates.map((c) => ({
       key: c.key,
@@ -273,14 +279,14 @@ async function resolveLoadLogin(taskId, { providers = [] } = {}) {
 
   if (pick.pick) {
     const picked = candidates.find((c) => c.key === pick.pick);
-    linkIdentityToSite(site, picked.key);
+    linkIdentityToSite(userId, site, picked.key);
     activeIdentity.set(taskId, { key: picked.key, identity: picked.entry });
     return { result: loginResultMessage(picked.entry, labelFor(picked.entry.type)) };
   }
 
   const providerPicked = known.find((p) => p.type === pick.addNew);
   const provider = LOGIN_PROVIDERS[providerPicked.type];
-  const values = await collectIdentity({
+  const values = await collectIdentity(userId, {
     type: providerPicked.type,
     label: provider.label,
     identityFields: provider.identityFields,
@@ -306,8 +312,8 @@ async function resolveLoadLogin(taskId, { providers = [] } = {}) {
 // same surface as everything else: the mic/text bar, above the robot), so there's nothing here
 // to branch on besides the question text itself. Batched one at a time, sequential bubbles —
 // see askQuestions (bridge.js) / askQuestion (app.js).
-async function resolveAskUser(taskId, { questions = [] } = {}) {
-  const answers = await askQuestions(questions.map((q) => (typeof q === "string" ? q : q.text)));
+async function resolveAskUser(userId, { questions = [] } = {}) {
+  const answers = await askQuestions(userId, questions.map((q) => (typeof q === "string" ? q : q.text)));
   return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
 }
 
@@ -317,9 +323,9 @@ async function resolveAskUser(taskId, { questions = [] } = {}) {
 // to treat a decline as a cue to ask what to do differently (try another option, a different
 // site) and keep going in the same task — only stop_task, a distinct explicit signal, actually
 // ends the run early.
-async function resolveRequestConfirmation({ summary }) {
+async function resolveRequestConfirmation(userId, { summary }) {
   log("confirmation_requested", summary);
-  const approved = await confirmAction(summary);
+  const approved = await confirmAction(userId, summary);
   return { result: approved ? "approved" : "declined — do not proceed with that action, but stay in this task; ask the user what they'd like to do instead" };
 }
 
@@ -333,7 +339,7 @@ async function resolveRequestConfirmation({ summary }) {
 // (shown to the user as the failure text, and pre-filled so a typo is a one-field fix, not a
 // restart) — see collectIdentity/collectCard's previousValues/previousCard+error params
 // (bridge.js).
-async function resolveReportCredentialResult(taskId, { kind, success, reason }) {
+async function resolveReportCredentialResult(taskId, userId, { kind, success, reason }) {
   // The UI only ever shows a generic "check your details" message on failure (deliberately —
   // the model's raw reason is often verbose/technical), so this is the one place the real reason
   // is still visible, for debugging.
@@ -345,13 +351,13 @@ async function resolveReportCredentialResult(taskId, { kind, success, reason }) 
     if (!pending) return { error: 'No newly-added login is pending verification — report_credential_result only applies right after load_login\'s "add new" branch.' };
 
     if (success) {
-      const key = saveIdentity(pending.type, active.identity);
-      linkIdentityToSite(pending.site, key);
-      activeIdentity.set(taskId, { key, identity: getIdentity(key) });
+      const key = saveIdentity(userId, pending.type, active.identity);
+      linkIdentityToSite(userId, pending.site, key);
+      activeIdentity.set(taskId, { key, identity: getIdentity(userId, key) });
       return { result: "Saved — this login is now in the wallet for next time." };
     }
 
-    const values = await collectIdentity({
+    const values = await collectIdentity(userId, {
       type: pending.type,
       label: pending.label,
       identityFields: pending.identityFields,
@@ -369,7 +375,7 @@ async function resolveReportCredentialResult(taskId, { kind, success, reason }) 
     if (!active?.pendingAdd) return { error: 'No newly-added card is pending verification — report_credential_result only applies right after load_saved_card\'s "add new" branch.' };
 
     if (success) {
-      await saveCard(active.label, active.card);
+      await saveCard(userId, active.label, active.card);
       setActiveCard(taskId, { label: active.label, card: active.card });
       return { result: "Saved — this card is now in the wallet for next time." };
     }
@@ -379,7 +385,7 @@ async function resolveReportCredentialResult(taskId, { kind, success, reason }) 
     // of being stuck re-editing a card that might just not work. If they pick an existing saved
     // card instead, that's handled identically to load_saved_card's own pick path (no
     // verification needed — already-saved cards are already trusted).
-    return pickOrAddCard(taskId, { retryOf: { card: active.card, reason } });
+    return pickOrAddCard(taskId, userId, { retryOf: { card: active.card, reason } });
   }
 
   return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
@@ -681,23 +687,28 @@ function log(event, data) {
   console.log(`[${ts}] ${event}: ${line.slice(0, 500)}`);
 }
 
-async function dispatch(taskId, name, args) {
-  if (name === "navigate") return navigateTo(taskId, args);
-  if (name === "snapshot") return takeSnapshot(taskId, args);
-  if (name === "diff") return diffSnapshots(taskId, args);
+async function dispatch(taskId, userId, name, args) {
+  if (name === "navigate") return navigateTo(taskId, userId, args);
+  if (name === "snapshot") return takeSnapshot(taskId, userId, args);
+  if (name === "diff") return diffSnapshots(taskId, userId, args);
   if (name === "grep") return runGrep(args);
-  if (name === "exec_js") return execJs(taskId, args);
-  if (name === "type_saved") return resolveTypeSaved(taskId, args, log);
-  if (name === "load_saved_card") return resolveLoadSavedCard(taskId);
-  if (name === "load_login") return resolveLoadLogin(taskId, args);
-  if (name === "ask_user") return resolveAskUser(taskId, args);
-  if (name === "request_confirmation") return resolveRequestConfirmation(args);
-  if (name === "report_credential_result") return resolveReportCredentialResult(taskId, args);
+  if (name === "exec_js") return execJs(taskId, userId, args);
+  if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
+  if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
+  if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
+  if (name === "ask_user") return resolveAskUser(userId, args);
+  if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
+  if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
   return { error: `unknown tool: ${name}` };
 }
 
-export async function runTask(userPrompt) {
+// `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
+// wallet.js/phone.js/tools.js. taskId (below) is still what scopes in-memory task state
+// (activeCard/activeIdentity, tools.js's pages/sensitiveRefs/etc.) — the two ids answer
+// different questions ("which person" vs. "which single run of the agent loop") and both are
+// threaded through everywhere they're needed rather than trying to derive one from the other.
+export async function runTask(userId, userPrompt) {
   const taskId = randomUUID();
   const messages = [
     {
@@ -740,7 +751,7 @@ export async function runTask(userPrompt) {
         let result;
         try {
           const args = JSON.parse(call.function.arguments);
-          result = await dispatch(taskId, call.function.name, args);
+          result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
@@ -764,11 +775,13 @@ export async function runTask(userPrompt) {
   return stopped ?? messages.at(-1)?.content;
 }
 
-// Run directly: node agent.js "your task here"
+// Run directly: node agent.js "your task here" — uses a fixed local dev userId since there's no
+// real session to authenticate outside the app/server flow.
 if (import.meta.url === `file://${process.argv[1]}`) {
   const prompt = process.argv.slice(2).join(" ") || "Go to example.com and tell me the page title.";
+  const devUserId = process.env.DEV_USER_ID || "local-dev";
   const startedAt = Date.now();
-  runTask(prompt).then((final) => {
+  runTask(devUserId, prompt).then((final) => {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
     console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);

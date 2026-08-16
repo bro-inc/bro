@@ -32,6 +32,62 @@
       </div>
     </div>
 
+    <!-- Main app — hidden until a valid session exists (see checkSession() in src/app.js).
+         Ported from app/public/index.html/app.js/style.css: same robot homescreen, wallet
+         sheet, confirm screen, ask bar, all driven by the same WebSocket protocol, just now
+         opened with a session token (?token=...) instead of unauthenticated. -->
+    <div class="phone hidden" id="main-screen">
+      <div class="topbar"></div>
+
+      <div class="stage">
+        <div id="speechBubble" class="speech-bubble hidden">
+          <p id="speechBubbleText"></p>
+        </div>
+        <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+      </div>
+
+      <div class="bottom">
+        <button id="suggestionChip" class="chip hidden">
+          <span id="chipWaveIcon" class="chip-wave">
+            <span></span><span></span><span></span><span></span>
+          </span>
+          <span id="chipLiveDot" class="chip-live-dot hidden"></span>
+          <span id="suggestionText"></span>
+          <span id="transcriptCursor" class="transcript-cursor hidden">|</span>
+        </button>
+
+        <div id="inputRow" class="input-row">
+          <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
+          <button id="micBtn" class="mic-btn" aria-label="Speak">
+            <span id="micWaveIcon" class="mic-wave">
+              <span></span><span></span><span></span><span></span><span></span>
+            </span>
+            <svg id="micEnterIcon" class="mic-enter-icon hidden" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M12 19V5M12 5l-6 6M12 5l6 6" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="confirmRow" class="confirm-row hidden">
+          <button id="confirmNo" class="confirm-btn no">No</button>
+          <button id="confirmYes" class="confirm-btn yes">Yes, confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="overlay" class="overlay hidden">
+      <div id="sheet" class="sheet">
+        <div class="grabber"></div>
+        <div id="sheetBody"></div>
+      </div>
+    </div>
+
+    <!-- config.js: generated fresh by scripts/generate-config.js on every `npm run build` —
+         bakes in this Mac's current LAN IP as window.__BRO_API_BASE__ so src/app.js's API_BASE
+         never has to be hand-edited. Not tracked in git (see .gitignore) — machine/network-
+         specific, regenerated every build. Must load before app.js, which reads the global. -->
+    <script src="config.js"></script>
+
     <!-- app.js here is a BUILD OUTPUT (npm run build / esbuild), bundling src/app.js and its
          npm imports into one plain script a WKWebView can load directly — bare module
          specifiers like "@capawesome/capacitor-google-sign-in" have no meaning without a

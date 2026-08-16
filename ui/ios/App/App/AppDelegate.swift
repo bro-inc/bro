@@ -1,5 +1,7 @@
 import UIKit
 import Capacitor
+import AVFoundation
+import UserNotifications
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -7,6 +9,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // RECORD_AUDIO-equivalent: backs both the webview's getUserMedia() mic (app.js) and
+        // BroBackgroundService's native AVAudioEngine capture — one OS-level grant covers both.
+        // Requested once up front here (same reasoning as MainActivity.java on Android) rather
+        // than only reactively when getUserMedia first fires, since the hands-free voice loop
+        // needs it granted before a task can ever reach a listening step.
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+
+        // Lets BroBackgroundService post the "Bro needs you" alert when a wallet/login pick comes
+        // in while the app isn't open.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+
         // Override point for customization after application launch.
         return true
     }

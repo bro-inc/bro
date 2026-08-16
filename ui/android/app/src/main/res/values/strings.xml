@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">bro</string>
+    <string name="title_activity_main">bro</string>
+    <string name="package_name">com.akshat.bro</string>
+    <string name="custom_url_scheme">com.akshat.bro</string>
+</resources>

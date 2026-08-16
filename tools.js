@@ -17,24 +17,31 @@ const pages = new Map();
 
 // --- Browserbase Context: the cloud equivalent of LOCAL_CDP_URL's chrome-profile-copy/ —
 // cookies/localStorage/IndexedDB persist across sessions tied to this one ID, so a session
-// that logged into Google once doesn't have to do it again next time. Single-user for now
-// (same posture as WALLET_MASTER_KEY, wallet.js) — one context ID cached to disk and reused
-// on every future Browserbase run; per-user context provisioning is the multi-tenant version
-// of this later, same shape as the wallet's already-known single-user gap.
+// that logged into Google once doesn't have to do it again next time. One context per userId
+// now, not one global context shared by everyone — that single shared file used to mean every
+// task, regardless of who was running it, reused the exact same browser profile: one person's
+// cookies/logins would have been directly visible to another person's session. Each user gets
+// their own context file the first time they ever need one, and there is no code path that
+// looks up or reuses another user's context id.
 //
-// Created lazily, once, the first time a Browserbase session is actually needed — not at
-// import time — so LOCAL_CDP_URL-only runs (most local dev so far) never touch the
+// Created lazily, once per user, the first time a Browserbase session is actually needed for
+// them — not at import time — so LOCAL_CDP_URL-only runs (local dev) never touch the
 // Browserbase API at all, and so BROWSERBASE_API_KEY being unset doesn't break local runs.
 const BROWSERBASE_DIR = new URL("./data/browserbase/", import.meta.url).pathname;
-const CONTEXT_PATH = `${BROWSERBASE_DIR}context.json`;
 
-async function getOrCreateContextId() {
-  if (fs.existsSync(CONTEXT_PATH)) {
-    return JSON.parse(fs.readFileSync(CONTEXT_PATH, "utf8")).id;
+function safeUserId(userId) {
+  if (!userId) throw new Error("userId is required to resolve a Browserbase context.");
+  return String(userId).replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+async function getOrCreateContextId(userId) {
+  const contextPath = `${BROWSERBASE_DIR}${safeUserId(userId)}.json`;
+  if (fs.existsSync(contextPath)) {
+    return JSON.parse(fs.readFileSync(contextPath, "utf8")).id;
   }
   const context = await bb.contexts.create({ projectId: process.env.BROWSERBASE_PROJECT_ID });
   fs.mkdirSync(BROWSERBASE_DIR, { recursive: true });
-  fs.writeFileSync(CONTEXT_PATH, JSON.stringify({ id: context.id, createdAt: new Date().toISOString() }, null, 2));
+  fs.writeFileSync(contextPath, JSON.stringify({ id: context.id, createdAt: new Date().toISOString() }, null, 2));
   return context.id;
 }
 
@@ -200,21 +207,24 @@ function trackPage(taskId, page, parent) {
 // — not needed for LOCAL_CDP_URL, which never creates a Browserbase session at all.
 const sessionIds = new Map();
 
-async function resolvePage(taskId) {
+async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
   // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
-  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session.
-  // Otherwise, every Browserbase session is created against the one persistent Context (see
-  // getOrCreateContextId above) — persist: true is what makes it durable past this single
-  // session, not just shared within it.
+  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session —
+  // this path is inherently single-user (this Mac's own local Chrome), so userId isn't used
+  // here at all; it only matters for selecting which Browserbase Context to attach.
+  // Otherwise, every Browserbase session is created against THIS USER's own persistent Context
+  // (see getOrCreateContextId above) — persist: true is what makes it durable past this single
+  // session, not just shared within it, and getOrCreateContextId(userId) is what keeps it from
+  // ever being a different user's context.
   let browser;
   if (process.env.LOCAL_CDP_URL) {
     browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
-      browserSettings: { context: { id: await getOrCreateContextId(), persist: true } },
+      browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
     });
     sessionIds.set(taskId, session.id);
     browser = await chromium.connectOverCDP(session.connectUrl);
@@ -232,8 +242,8 @@ async function resolvePage(taskId) {
   return page;
 }
 
-export async function currentUrl(taskId) {
-  const page = await resolvePage(taskId);
+export async function currentUrl(taskId, userId) {
+  const page = await resolvePage(taskId, userId);
   return page.url();
 }
 
@@ -270,8 +280,8 @@ function resolveRoot(page, frame) {
 // cause of the "page may still be loading, let me wait and retry" pattern seen
 // throughout every run. page.goto() actually waits. ---
 
-export async function navigateTo(taskId, { url, timeout = 15000 } = {}) {
-  const page = await resolvePage(taskId);
+export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) {
+  const page = await resolvePage(taskId, userId);
   try {
     await page.goto(url, { waitUntil: "load", timeout });
     return { result: page.url() };
@@ -342,8 +352,8 @@ async function redactSnapshot(root, taskId, snap) {
   return redactCardValues(taskId, out);
 }
 
-export async function takeSnapshot(taskId, { ref, scope = "main", frame } = {}) {
-  const page = await resolvePage(taskId);
+export async function takeSnapshot(taskId, userId, { ref, scope = "main", frame } = {}) {
+  const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   const locator = ref
     ? root.locator(`aria-ref=${ref}`)
@@ -380,14 +390,14 @@ function stripRefs(text) {
   return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
 }
 
-export async function diffSnapshots(taskId, { ref, scope, frame } = {}) {
+export async function diffSnapshots(taskId, userId, { ref, scope, frame } = {}) {
   const prevPath = lastSnapshotPath.get(taskId);
   if (!prevPath) {
-    const first = await takeSnapshot(taskId, { ref, scope, frame });
+    const first = await takeSnapshot(taskId, userId, { ref, scope, frame });
     return { note: "No prior snapshot for this task yet — this snapshot is now the baseline for future diffs.", ...first };
   }
 
-  const after = await takeSnapshot(taskId, { ref, scope, frame });
+  const after = await takeSnapshot(taskId, userId, { ref, scope, frame });
   const newPath = after.path;
 
   try {
@@ -509,8 +519,8 @@ function buildFn(js, ...params) {
   return new AsyncFunction(...params, body);
 }
 
-export async function execJs(taskId, { ref, js, frame, timeout = 5000 } = {}) {
-  const page = await resolvePage(taskId);
+export async function execJs(taskId, userId, { ref, js, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   try {
     // Even for "page-level" JS (no ref), a FrameLocator has no bare .evaluate() —
@@ -557,8 +567,8 @@ function redactSecretValuesDeep(taskId, result) {
 // locator.pressSequentially / .press go through Input.dispatchKeyEvent, which is
 // indistinguishable from real hardware at the browser level. ---
 
-export async function typeText(taskId, { ref, text, pressEnter = false, frame, timeout = 5000 } = {}) {
-  const page = await resolvePage(taskId);
+export async function typeText(taskId, userId, { ref, text, pressEnter = false, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   try {
     const locator = root.locator(`aria-ref=${ref}`);
@@ -577,8 +587,8 @@ export async function typeText(taskId, { ref, text, pressEnter = false, frame, t
 // logged, not put in a tool result, and the ref gets marked sensitive so every later
 // snapshot/diff redacts it even after this call returns. ---
 
-export async function typeSecret(taskId, { ref, value, frame, timeout = 5000, hashOnly = false } = {}) {
-  const page = await resolvePage(taskId);
+export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 5000, hashOnly = false } = {}) {
+  const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   markRefSensitive(taskId, ref);
   // hashOnly (agent.js: card-number/CVV specifically) never puts the plaintext into
@@ -602,8 +612,8 @@ export async function typeSecret(taskId, { ref, value, frame, timeout = 5000, ha
 // buttons are the highest-risk case, even though most plain UI clicks work fine
 // either way. ---
 
-export async function clickRef(taskId, { ref, frame, timeout = 5000 } = {}) {
-  const page = await resolvePage(taskId);
+export async function clickRef(taskId, userId, { ref, frame, timeout = 5000 } = {}) {
+  const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   try {
     await root.locator(`aria-ref=${ref}`).click({ timeout });

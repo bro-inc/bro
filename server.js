@@ -1,36 +1,98 @@
-// Local process the app talks to (see project.md — agent.js stays local, not hosted). Owns two
-// WebSocket endpoints on one HTTP server:
-//   /bridge — the JSON round trip bridge.js uses for every human-in-the-loop gate (wallet
-//             sheet, question dropdown, phone unlock), plus the one plain message the app sends
-//             the other direction: { type: "start_task", prompt } to actually kick off runTask.
-//   /stt    — a thin audio proxy to Deepgram nova-3. Exists only so DEEPGRAM_API_KEY never has
-//             to ship inside the app bundle: the app streams mic audio in, this forwards it to
-//             Deepgram with the key attached server-side, and relays transcripts straight back
-//             unmodified (same JSON shape Deepgram sends — the app parses it directly).
-//
-// One app connected at a time (see bridge.js) — this is a local dev/personal-use process, not a
-// multi-tenant server.
+// Local process the app talks to (see project.md — agent.js stays local, not hosted). Owns:
+//   POST /auth/google — verifies a Google ID token (auth.js) and returns a session token. The
+//                        one plain HTTP route on this server; everything else is WebSocket.
+//   /bridge?token=...  — the JSON round trip bridge.js uses for every human-in-the-loop gate
+//                        (wallet sheet, question dropdown, phone unlock), plus the one plain
+//                        message the app sends the other direction: { type: "start_task",
+//                        prompt } to kick off runTask. The session token in the query string is
+//                        what makes this multi-user: it's verified before the upgrade completes,
+//                        and everything from here on is scoped to that one userId — a different
+//                        user's socket, wallet, phone keystore, and Browserbase context are never
+//                        reachable from this connection.
+//   /stt?token=...     — a thin audio proxy to Deepgram nova-3. Exists only so DEEPGRAM_API_KEY
+//                        never has to ship inside the app bundle. Also token-gated, even though
+//                        it never touches per-user data itself — an unauthenticated client
+//                        shouldn't get free use of the Deepgram key either.
 import { createServer } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket } from "./bridge.js";
 import { runTask } from "./agent.js";
+import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
-const PORT = Number(process.env.UI_BRIDGE_PORT || 8787);
+// PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
+// routes its public domain to whatever the container actually listens on, so it has to win over
+// UI_BRIDGE_PORT (the local-dev override name) when both are present.
+const PORT = Number(process.env.PORT || process.env.UI_BRIDGE_PORT || 8787);
 
 const httpServer = createServer();
 const bridgeWss = new WebSocketServer({ noServer: true });
 const sttWss = new WebSocketServer({ noServer: true });
 
-httpServer.on("upgrade", (req, socket, head) => {
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (chunk) => {
+      data += chunk;
+      if (data.length > 1_000_000) req.destroy(new Error("body too large")); // an ID token is a few KB at most
+    });
+    req.on("end", () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+httpServer.on("request", (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
-  if (pathname === "/bridge") bridgeWss.handleUpgrade(req, socket, head, (ws) => bridgeWss.emit("connection", ws, req));
-  else if (pathname === "/stt") sttWss.handleUpgrade(req, socket, head, (ws) => sttWss.emit("connection", ws, req));
-  else socket.destroy();
+
+  if (pathname === "/auth/google" && req.method === "POST") {
+    readJsonBody(req)
+      .then(async ({ idToken }) => {
+        if (!idToken) throw new Error("Missing idToken");
+        const { userId, email, name } = await verifyGoogleIdToken(idToken);
+        const sessionToken = createSessionToken(userId);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ sessionToken, userId, email, name }));
+      })
+      .catch((e) => {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
+    return;
+  }
+
+  res.writeHead(404);
+  res.end();
 });
 
-bridgeWss.on("connection", (ws) => {
-  console.log("[server] app connected");
-  setSocket(ws); // installs bridge.js's own message listener, filtered to its pending request ids
+httpServer.on("upgrade", (req, socket, head) => {
+  const { pathname, searchParams } = new URL(req.url, "http://localhost");
+  const userId = verifySessionToken(searchParams.get("token"));
+
+  if (pathname === "/bridge") {
+    if (!userId) return socket.destroy(); // no valid session — never even reaches bridgeWss
+    bridgeWss.handleUpgrade(req, socket, head, (ws) => bridgeWss.emit("connection", ws, userId));
+  } else if (pathname === "/stt") {
+    if (!userId) return socket.destroy();
+    // Browser clients (MediaRecorder/AAC-in-mp4) send a self-describing container Deepgram can
+    // auto-detect — no params needed, the default below. Android's native path (AudioRecord) has
+    // no container, just raw PCM, so it has to tell Deepgram the format explicitly. Allow-listed
+    // to these two keys only — never forward the query string wholesale into the upstream URL.
+    const encoding = searchParams.get("encoding");
+    const sampleRate = searchParams.get("sample_rate");
+    sttWss.handleUpgrade(req, socket, head, (ws) => sttWss.emit("connection", ws, userId, { encoding, sampleRate }));
+  } else {
+    socket.destroy();
+  }
+});
+
+bridgeWss.on("connection", (ws, userId) => {
+  console.log(`[server] app connected (${userId})`);
+  setSocket(userId, ws); // installs bridge.js's own message listener, filtered to its pending request ids
 
   ws.on("message", (raw) => {
     let msg;
@@ -41,15 +103,15 @@ bridgeWss.on("connection", (ws) => {
     }
     if (msg.type !== "start_task") return; // everything else is a bridge reply — bridge.js's own listener handles it
 
-    runTask(msg.prompt)
+    runTask(userId, msg.prompt)
       .then((result) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "task_done", result })))
       .catch((e) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "task_error", error: String(e.message ?? e) })));
   });
 
-  ws.on("close", () => console.log("[server] app disconnected"));
+  ws.on("close", () => console.log(`[server] app disconnected (${userId})`));
 });
 
-sttWss.on("connection", (clientWs) => {
+sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   const key = process.env.DEEPGRAM_API_KEY;
   if (!key) {
     clientWs.send(JSON.stringify({ type: "error", error: "DEEPGRAM_API_KEY is not set — voice dictation is unavailable until it is." }));
@@ -58,8 +120,12 @@ sttWss.on("connection", (clientWs) => {
   }
 
   // interim_results streams partial transcripts as they firm up — that's what drives the
-  // word-by-word live render; smart_format/punctuate clean up the final line.
-  const dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true";
+  // word-by-word live render; smart_format/punctuate clean up the final line. encoding/sample_rate
+  // are only present for raw-PCM clients (BroBackgroundService.kt) — omitted entirely for
+  // container-format clients (the web mic), same URL as before for them.
+  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true";
+  if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
+  if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });
 
   dgWs.on("message", (data) => clientWs.readyState === WebSocket.OPEN && clientWs.send(data));
@@ -70,4 +136,4 @@ sttWss.on("connection", (clientWs) => {
   clientWs.on("close", () => dgWs.close());
 });
 
-httpServer.listen(PORT, () => console.log(`[server] bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt`));
+httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${PORT}/auth/google, bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt`));

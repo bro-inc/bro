@@ -6,18 +6,22 @@
 // exactly like they called prompts.js's, just with structured payloads instead of pre-formatted
 // strings, so the UI can render logos/brand chips instead of a numbered text list.
 //
-// One assumption baked in: single local user, one app connected at a time (see project.md /
-// the "local process" decision) — `socket` below is a single slot, not a room. Reconnecting
-// (app backgrounded, phone locked) just calls setSocket again; any request already in flight
-// when the old socket dropped stays pending until a new one answers it — see `pending` below.
+// Multi-user: `sockets` is a userId -> ws map, not a single slot — server.js authenticates each
+// WebSocket connection (session token in the query string, see auth.js) before it ever reaches
+// setSocket, so every request/reply here is already scoped to one real user's own connection.
+// Two different users' pending requests can never cross paths: request ids are still globally
+// unique (randomUUID), but more importantly each user's replies only ever arrive on THAT user's
+// own socket, whose message listener only resolves entries this module itself queued. Reconnecting
+// (app backgrounded, phone locked) just calls setSocket(userId, ws) again; any request already in
+// flight when the old socket dropped stays pending until a new one for that same userId answers it.
 
 import { randomUUID } from "node:crypto";
 
-let socket = null;
-const pending = new Map(); // id -> { resolve, reject, type }
+const sockets = new Map(); // userId -> ws
+const pending = new Map(); // id -> { resolve, reject, type, userId }
 
-export function setSocket(ws) {
-  socket = ws;
+export function setSocket(userId, ws) {
+  sockets.set(userId, ws);
   ws.on("message", (raw) => {
     let msg;
     try {
@@ -26,30 +30,31 @@ export function setSocket(ws) {
       return;
     }
     const waiting = pending.get(msg.id);
-    if (!waiting) return; // stale/duplicate reply, or not a reply to anything we asked
+    if (!waiting || waiting.userId !== userId) return; // stale/duplicate reply, not ours, or not a reply to anything we asked
     pending.delete(msg.id);
     waiting.resolve(msg.payload);
   });
   ws.on("close", () => {
-    if (socket === ws) socket = null;
+    if (sockets.get(userId) === ws) sockets.delete(userId);
   });
 }
 
-export function hasSocket() {
-  return socket !== null;
+export function hasSocket(userId) {
+  return sockets.has(userId);
 }
 
-// Every UI round trip funnels through here: push { id, type, payload } down the socket, park a
-// resolver keyed by id, return the promise. No timeout — these all gate a real user action
+// Every UI round trip funnels through here: push { id, type, payload } down this user's socket,
+// park a resolver keyed by id, return the promise. No timeout — these all gate a real user action
 // (tap, dictate, type), which has no natural deadline; a task that's actually waiting on one of
 // these just... waits, same as the CLI did sitting at a readline prompt.
-function request(type, payload) {
-  if (!socket) return Promise.reject(new Error("No app connected — nothing can answer this prompt right now."));
+function request(userId, type, payload) {
+  const ws = sockets.get(userId);
+  if (!ws) return Promise.reject(new Error("No app connected for this user — nothing can answer this prompt right now."));
   const id = randomUUID();
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject, type });
+    pending.set(id, { resolve, reject, type, userId });
     try {
-      socket.send(JSON.stringify({ id, type, payload }));
+      ws.send(JSON.stringify({ id, type, payload }));
     } catch (e) {
       pending.delete(id);
       reject(e);
@@ -62,8 +67,8 @@ function request(type, payload) {
 // Step 1, only when a site has a saved default: two rows, "Use this" / "No, choose another" —
 // rendered inside the wallet sheet, not the question dropdown (this is a wallet decision, not a
 // generic agent question).
-export async function confirmDefaultLogin({ site, identityLabel, providerType }) {
-  const { value } = await request("wallet_confirm_default_login", { site, identityLabel, providerType });
+export async function confirmDefaultLogin(userId, { site, identityLabel, providerType }) {
+  const { value } = await request(userId, "wallet_confirm_default_login", { site, identityLabel, providerType });
   return value === true;
 }
 
@@ -71,8 +76,8 @@ export async function confirmDefaultLogin({ site, identityLabel, providerType })
 // (most-recent-used first, sheet renders the ordering), plus one "Add {Provider} account" row
 // per provider the current page actually supports. `candidates`/`addRows` are pre-shaped so the
 // UI never has to know about wallet.js's PROVIDERS table itself.
-export async function pickLogin({ site, candidates, addRows }) {
-  return request("wallet_pick_login", { site, candidates, addRows });
+export async function pickLogin(userId, { site, candidates, addRows }) {
+  return request(userId, "wallet_pick_login", { site, candidates, addRows });
   // -> { cancelled: true } | { pick: <identity key> } | { addNew: <provider type> }
 }
 
@@ -81,15 +86,15 @@ export async function pickLogin({ site, candidates, addRows }) {
 // `previousValues`/`error` are set on a retry after report_credential_result(success: false,
 // reason) — see agent.js: the sheet pre-fills the form with what was just typed and shows the
 // failure reason instead of starting the whole add-account flow over from a blank form.
-export async function collectIdentity({ type, label, identityFields, secretFields, previousValues, error }) {
-  const { values } = await request("wallet_collect_identity", { type, label, identityFields, secretFields, previousValues, error });
+export async function collectIdentity(userId, { type, label, identityFields, secretFields, previousValues, error }) {
+  const { values } = await request(userId, "wallet_collect_identity", { type, label, identityFields, secretFields, previousValues, error });
   return values;
 }
 
 // --- wallet sheet: load_saved_card's two steps (see agent.js's resolveLoadSavedCard) ---
 
-export async function pickCard({ cards }) {
-  return request("wallet_pick_card", { cards });
+export async function pickCard(userId, { cards }) {
+  return request(userId, "wallet_pick_card", { cards });
   // -> { cancelled: true } | { pick: <label> } | { addNew: true }
 }
 
@@ -101,8 +106,8 @@ export async function pickCard({ cards }) {
 // `{ cancelled: true }` now — a "back" out of the form to the card list, for when the card that
 // was just entered (or just failed) isn't the one to keep fighting with; agent.js's
 // pickOrAddCard loops back to pickCard on that outcome rather than being stuck on this form.
-export async function collectCard({ previousCard, error } = {}) {
-  const result = await request("wallet_collect_card", { previousCard, error });
+export async function collectCard(userId, { previousCard, error } = {}) {
+  const result = await request(userId, "wallet_collect_card", { previousCard, error });
   return result.cancelled ? { cancelled: true } : { label: result.label, card: result.card };
 }
 
@@ -114,25 +119,29 @@ export async function collectCard({ previousCard, error } = {}) {
 // `questions`: string[]. Always free text — no tappable-options rendering. Batched into one
 // round trip (the app walks through them sequentially), same as the old ask_user did with
 // askPlain in a loop, just resolved together instead of one at a time.
-export async function askQuestions(questions) {
-  const { answers } = await request("ask_questions", { questions });
+export async function askQuestions(userId, questions) {
+  const { answers } = await request(userId, "ask_questions", { questions });
   return answers; // string[], one per question, same order
 }
 
-export async function confirmAction(summary) {
-  const { value } = await request("confirm_action", { summary });
+export async function confirmAction(userId, summary) {
+  const { value } = await request(userId, "confirm_action", { summary });
   return value === true;
 }
 
 // --- phone.js's passphrase gate — structurally a secret prompt, not a wallet browse/pick step,
 // so it gets its own type even though it renders as a simple secure field. ---
 
-export async function unlockPhone(reason) {
-  const { value } = await request("unlock_phone", { reason });
+export async function unlockPhone(userId, reason) {
+  const { value } = await request(userId, "unlock_phone", { reason });
   return value;
 }
 
-export function closeBridge() {
-  pending.forEach(({ reject }) => reject(new Error("Bridge closed")));
-  pending.clear();
+// No args -> close every connection (process shutdown); pass a userId to close just theirs.
+export function closeBridge(userId) {
+  for (const [id, waiting] of pending) {
+    if (userId && waiting.userId !== userId) continue;
+    waiting.reject(new Error("Bridge closed"));
+    pending.delete(id);
+  }
 }

@@ -1,0 +1,114 @@
+package com.akshat.bro
+
+import android.content.Intent
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import org.json.JSONObject
+
+/**
+ * JS-facing half of BroBackgroundService — see that file for the actual TTS/mic/websocket logic.
+ * Registered manually in MainActivity (local plugin, not an npm package) and called from
+ * ui/src/app.js via `registerPlugin('BroBackground')`.
+ *
+ * The `current` static is how BroBackgroundService (a separate Android component with no direct
+ * reference to the Activity) reaches back into JS — set while this plugin's owning Activity is
+ * alive, null the instant it isn't. That's exactly the signal the service needs to decide between
+ * "forward this wallet request live" (app is open) and "cache it + notify" (it isn't).
+ */
+@CapacitorPlugin(name = "BroBackground")
+class BroBackgroundPlugin : Plugin() {
+
+  companion object {
+    private var current: BroBackgroundPlugin? = null
+
+    /** Raw passthrough (e.g. task_done/task_error) — no id/type/payload envelope needed. */
+    fun forwardRaw(event: String, jsonText: String): Boolean {
+      val plugin = current ?: return false
+      val obj = try { JSONObject(jsonText) } catch (e: Exception) { JSONObject() }
+      plugin.notifyListeners(event, JSObject.fromJSONObject(obj))
+      return true
+    }
+
+    /** Returns true only if a JS listener actually received it (app was open). */
+    fun forwardBridgeMessage(id: String, type: String, payloadJson: String): Boolean {
+      val plugin = current ?: return false
+      val payload = try { JSONObject(payloadJson) } catch (e: Exception) { JSONObject() }
+      val data = JSObject()
+      data.put("id", id)
+      data.put("type", type)
+      data.put("payload", JSObject.fromJSONObject(payload))
+      plugin.notifyListeners("bridgeMessage", data)
+      return true
+    }
+  }
+
+  override fun load() {
+    current = this
+  }
+
+  override fun handleOnDestroy() {
+    if (current === this) current = null
+    super.handleOnDestroy()
+  }
+
+  @PluginMethod
+  fun start(call: PluginCall) {
+    val token = call.getString("token")
+    val apiBase = call.getString("apiBase")
+    if (token == null || apiBase == null) {
+      call.reject("token and apiBase are both required")
+      return
+    }
+    val intent = Intent(context, BroBackgroundService::class.java)
+    intent.putExtra("token", token)
+    intent.putExtra("apiBase", apiBase)
+    context.startForegroundService(intent)
+    call.resolve()
+  }
+
+  @PluginMethod
+  fun stop(call: PluginCall) {
+    context.stopService(Intent(context, BroBackgroundService::class.java))
+    call.resolve()
+  }
+
+  /** JS resolved a wallet-type request it rendered itself — forward the reply over the one live
+   *  bridge socket, which the service (not this plugin) owns for the duration of the task. */
+  @PluginMethod
+  fun reply(call: PluginCall) {
+    val id = call.getString("id")
+    if (id == null) { call.reject("id is required"); return }
+    val payload = call.getObject("payload") ?: JSObject()
+    val service = BroBackgroundService.instance
+    if (service == null) { call.reject("background service is not running"); return }
+    service.replyFromPlugin(id, payload.toString())
+    call.resolve()
+  }
+
+  /** Picks up a wallet request that arrived while the app wasn't open — cached to disk
+   *  (SharedPreferences) by the service, so this works even if Android killed the service itself
+   *  while backgrounded. Called from app.js right after sign-in / on resume. */
+  @PluginMethod
+  fun consumePendingRequest(call: PluginCall) {
+    val prefs = context.getSharedPreferences(BroBackgroundService.PENDING_PREFS, 0)
+    val id = prefs.getString("id", null)
+    if (id == null) {
+      call.resolve(JSObject().put("pending", false))
+      return
+    }
+    val type = prefs.getString("type", "")
+    val payloadText = prefs.getString("payload", "{}")
+    prefs.edit().clear().apply()
+
+    val payload = try { JSONObject(payloadText ?: "{}") } catch (e: Exception) { JSONObject() }
+    val result = JSObject()
+    result.put("pending", true)
+    result.put("id", id)
+    result.put("type", type)
+    result.put("payload", JSObject.fromJSONObject(payload))
+    call.resolve(result)
+  }
+}

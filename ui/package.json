@@ -21,6 +21,7 @@
     "@capacitor/android": "^8",
     "@capacitor/cli": "^8",
     "@capacitor/ios": "^8",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }

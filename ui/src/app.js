@@ -269,7 +269,11 @@ async function startListening() {
     // stream, so no encoding/sample_rate query params are needed on the server side.
     mediaRecorder = new MediaRecorder(mediaStream, { mimeType: 'audio/mp4' });
     mediaRecorder.addEventListener('dataavailable', (e) => {
-      if (e.data.size > 0 && sttSocket.readyState === WebSocket.OPEN) sttSocket.send(e.data);
+      // sttSocket can already be null here: MediaRecorder.stop() fires one final dataavailable
+      // event asynchronously, after teardownListening() has already run and nulled it out — hit
+      // directly (uncaught TypeError, "null is not an object (evaluating 'sttSocket.readyState')").
+      // Same null-check teardownListening() itself already uses below, just missing here.
+      if (e.data.size > 0 && sttSocket && sttSocket.readyState === WebSocket.OPEN) sttSocket.send(e.data);
     });
     mediaRecorder.start(250);
   });

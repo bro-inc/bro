@@ -240,6 +240,27 @@ function exitLiveTranscriptMode() {
   suggestionText.textContent = '';
 }
 
+// Shows a short-lived message where the live transcript would normally appear, reusing the
+// existing suggestionChip/suggestionText UI instead of a separate toast/banner mechanism.
+// Previously every mic/stt failure below was console.error-only — invisible to an actual user,
+// so "the server rejected the connection" and "nothing is wrong, just speak" looked identical.
+// Hit directly: DEEPGRAM_API_KEY unset in production sends back a real, specific error message
+// (see server.js) that was reaching the client and then going nowhere.
+let sttErrorTimer = null;
+function showSttError(message) {
+  clearTimeout(sttErrorTimer);
+  suggestionChip.classList.remove('hidden');
+  suggestionChip.classList.remove('live'); // static line, no live dot/cursor
+  chipWaveIcon.classList.add('hidden');
+  chipLiveDot.classList.add('hidden');
+  transcriptCursor.classList.add('hidden');
+  suggestionText.textContent = message;
+  sttErrorTimer = setTimeout(() => {
+    suggestionChip.classList.add('hidden');
+    suggestionText.textContent = '';
+  }, 4000);
+}
+
 async function startListening() {
   listening = true;
   micBtn.classList.add('listening');
@@ -248,6 +269,7 @@ async function startListening() {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
     console.error('[stt] mic permission denied or unavailable', e);
+    showSttError('Mic access unavailable — check permissions.');
     stopListening();
     return;
   }
@@ -281,7 +303,16 @@ async function startListening() {
   sttSocket.addEventListener('message', (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
-    if (msg.type === 'error') { console.error('[stt]', msg.error); return; }
+    if (msg.type === 'error') {
+      // Unlike the socket-level 'error'/'close' handlers below, this fires on a JSON error
+      // message over an otherwise-healthy, still-OPEN connection (e.g. DEEPGRAM_API_KEY unset —
+      // see server.js) — nothing else here would ever stop listening on its own, so without this
+      // the mic stayed "on" indefinitely with zero chance of ever producing a transcript.
+      console.error('[stt]', msg.error);
+      showSttError(msg.error || 'Voice dictation is unavailable right now.');
+      stopListening();
+      return;
+    }
 
     const transcript = msg.channel?.alternatives?.[0]?.transcript;
     if (transcript === undefined) return;

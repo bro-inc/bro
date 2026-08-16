@@ -142,6 +142,24 @@ body {
   color: #d64545;
 }
 
+/* Dev-only no-login shortcut — see index.html/app.js. Deliberately understated (plain
+   underlined text, no button chrome) so it never reads as a real, user-facing sign-in option. */
+.dev-login-btn {
+  margin: 8px 0 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: 12px;
+  color: var(--ink-muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.dev-login-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* =============================================================================
    Main app (post-login) — ported from app/public/style.css. Deliberately does NOT
    re-declare *, html/body, or body's flex-centering from that file: those existed
@@ -233,7 +251,7 @@ button, input {
 
 .chip {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   background: #ffffffcc;
   border: 1px solid #ffffff;
@@ -245,6 +263,22 @@ button, input {
   text-align: left;
   cursor: pointer;
   box-shadow: 0 4px 16px rgba(91, 33, 182, 0.08);
+  /* Live dictation can run several sentences long (see: no longer auto-finalizes on
+     Deepgram's speech_final — only stops when the mic button is tapped again) — the chip has
+     to grow downward with it instead of clipping to one line. */
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.chip-wave, .chip-live-dot {
+  margin-top: 2px; /* keeps the icon aligned with the first line once the chip wraps to multiple */
+}
+
+#suggestionText {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 .chip:hover {
@@ -312,7 +346,7 @@ button, input {
 
 .input-row {
   display: flex;
-  align-items: center;
+  align-items: center; /* keeps the placeholder/text vertically centered against the mic button at any height */
   gap: 10px;
   background: #ffffff;
   border-radius: 28px;
@@ -320,24 +354,30 @@ button, input {
   box-shadow: 0 6px 20px rgba(91, 33, 182, 0.12);
 }
 
-.input-row input {
+.input-row textarea {
   flex: 1;
   border: none;
   outline: none;
+  resize: none;
   background: transparent;
+  font: inherit;
   font-size: 16px;
   color: #2e1065;
   padding: 8px 0;
+  /* Height is driven by autoGrowInput() in app.js (scrollHeight-based) up to this cap; beyond
+     it the textarea scrolls internally instead of pushing the rest of the layout around. */
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
-.input-row input::placeholder {
+.input-row textarea::placeholder {
   color: #a89bcf;
 }
 
 /* Input blocked while a task is running and nothing of that task's own is waiting on an answer
    (see updateInputAvailability() in app.js) — dimmed rather than hidden, so it's clear why
    nothing happens on tap rather than looking like the app froze. */
-.input-row input:disabled {
+.input-row textarea:disabled {
   color: #a89bcf;
   cursor: default;
 }

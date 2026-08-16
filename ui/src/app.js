@@ -31,9 +31,23 @@ const API_BASE = window.__BRO_API_BASE__ || "http://localhost:8787";
 // authenticated /stt connection (separate socket from the main /bridge one; see startListening).
 let currentSessionToken = null;
 
+// TEMP DEBUG: WKWebView console.log never reaches the OS unified log (Capacitor doesn't bridge
+// it), so `xcrun simctl log stream` can't see it — this forwards to server.js's /log so it shows
+// up in the terminal running `npm run server` instead. Fire-and-forget, never throws. Remove once
+// simulator testing is done.
+function remoteLog(message) {
+  console.log(message);
+  fetch(`${API_BASE}/log`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message }),
+  }).catch(() => {});
+}
+
 const loginScreen = document.getElementById("login-screen");
 const mainScreen = document.getElementById("main-screen");
 const button = document.getElementById("google-btn");
+const devLoginButton = document.getElementById("dev-login-btn");
 const finePrint = document.querySelector(".fine-print");
 
 async function init() {
@@ -106,7 +120,26 @@ async function checkExistingSession() {
   if (value) enterApp(value);
 }
 
+// Dev-only no-login path — POSTs to /auth/dev (server.js), which only responds when the
+// backend has ALLOW_DEV_LOGIN=1 set; a 404 here just means it's off, same shape of failure as
+// any other disabled route, so it's shown as a normal sign-in error rather than special-cased.
+async function handleDevSignIn() {
+  devLoginButton.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE}/auth/dev`, { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "Dev login is not enabled on this backend.");
+    await Preferences.set({ key: "sessionToken", value: body.sessionToken });
+    enterApp(body.sessionToken);
+  } catch (e) {
+    setError(`Dev sign-in failed: ${e.message ?? e}`);
+  } finally {
+    devLoginButton.disabled = false;
+  }
+}
+
 button.addEventListener("click", handleSignIn);
+devLoginButton.addEventListener("click", handleDevSignIn);
 init();
 checkExistingSession();
 
@@ -216,6 +249,14 @@ let speaking = false;
 let mediaStream = null;
 let mediaRecorder = null;
 let sttSocket = null;
+// Accumulated across the whole listening session (module-level, not local to startListening())
+// so the mic button's stop-click handler can read the latest transcript when the user decides
+// to end it — dictation no longer auto-finalizes on Deepgram's speech_final (a real pause is
+// not the same as "done talking"), only on an explicit second tap. finalTranscript holds
+// confirmed is_final segments joined together; latestInterim holds whatever's still in flight
+// so a stop mid-sentence doesn't drop the words spoken since the last is_final.
+let finalTranscript = '';
+let latestInterim = '';
 
 function setSpeaking(on) {
   speaking = on;
@@ -260,9 +301,11 @@ async function startListening() {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   sttSocket = new WebSocket(`${wsBase}/stt?token=${encodeURIComponent(currentSessionToken)}`);
 
-  let finalTranscript = '';
+  finalTranscript = '';
+  latestInterim = '';
 
   sttSocket.addEventListener('open', () => {
+    remoteLog('[stt] socket open');
     if (!listening) return;
     // audio/mp4 (AAC) — the format Safari/WKWebView's MediaRecorder actually supports; webm/opus
     // (Chrome's default) isn't available here. Deepgram auto-detects the container from the
@@ -273,6 +316,7 @@ async function startListening() {
       // event asynchronously, after teardownListening() has already run and nulled it out — hit
       // directly (uncaught TypeError, "null is not an object (evaluating 'sttSocket.readyState')").
       // Same null-check teardownListening() itself already uses below, just missing here.
+      remoteLog(`[stt] chunk size=${e.data.size}`);
       if (e.data.size > 0 && sttSocket && sttSocket.readyState === WebSocket.OPEN) sttSocket.send(e.data);
     });
     mediaRecorder.start(250);
@@ -281,10 +325,11 @@ async function startListening() {
   sttSocket.addEventListener('message', (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
-    if (msg.type === 'error') { console.error('[stt]', msg.error); return; }
+    if (msg.type === 'error') { remoteLog(`[stt] error: ${msg.error}`); return; }
 
     const transcript = msg.channel?.alternatives?.[0]?.transcript;
     if (transcript === undefined) return;
+    if (transcript) remoteLog(`[stt] ${msg.is_final ? 'final' : 'interim'}: "${transcript}"${msg.speech_final ? ' (speech_final)' : ''}`);
 
     if (!speaking && (transcript || finalTranscript)) {
       setSpeaking(true);
@@ -293,18 +338,23 @@ async function startListening() {
 
     if (msg.is_final) {
       if (transcript) finalTranscript = finalTranscript ? `${finalTranscript} ${transcript}` : transcript;
+      latestInterim = '';
       suggestionText.textContent = finalTranscript;
     } else if (transcript) {
+      // Not committed to finalTranscript yet — Deepgram may still revise this segment on the
+      // next partial. Tracked separately so a stop-click mid-utterance can still grab it (see
+      // finishListening()) instead of only ever finalizing on is_final.
+      latestInterim = transcript;
       suggestionText.textContent = finalTranscript ? `${finalTranscript} ${transcript}` : transcript;
     }
 
-    if (msg.speech_final && (finalTranscript || transcript)) {
-      finishListening(finalTranscript || transcript);
-    }
+    // speech_final (a detected pause) no longer ends the session — dictation now keeps
+    // listening across pauses and only stops when the mic button is tapped again (see
+    // finishListening(), wired to the mic button's click handler below).
   });
 
-  sttSocket.addEventListener('error', () => { if (listening) stopListening(); });
-  sttSocket.addEventListener('close', () => { if (listening) stopListening(); });
+  sttSocket.addEventListener('error', () => { remoteLog('[stt] socket error'); if (listening) stopListening(); });
+  sttSocket.addEventListener('close', (e) => { remoteLog(`[stt] socket close (code=${e.code})`); if (listening) stopListening(); });
 }
 
 function teardownListening() {
@@ -316,24 +366,40 @@ function teardownListening() {
   sttSocket = null;
 }
 
-function finishListening(transcript) {
+// Called only when the user taps the mic button again to stop (see the click handler below) —
+// dictation no longer self-finalizes on a detected pause. Joins whatever was confirmed
+// (finalTranscript) with whatever was still mid-flight (latestInterim) so nothing spoken since
+// the last is_final gets dropped just because the user stopped before it firmed up.
+function finishListening() {
+  const transcript = finalTranscript ? (latestInterim ? `${finalTranscript} ${latestInterim}` : finalTranscript) : latestInterim;
+
   listening = false;
   setSpeaking(false);
   micBtn.classList.remove('listening');
   exitLiveTranscriptMode();
   teardownListening();
+  finalTranscript = '';
+  latestInterim = '';
 
-  askInput.value = transcript;
-  updateMicIconMode();
-  askInput.focus();
+  if (transcript) {
+    askInput.value = transcript;
+    updateMicIconMode();
+    autoGrowInput();
+    askInput.focus();
+  }
 }
 
+// Involuntary stop only (mic permission denied, socket error/close) — discards whatever was
+// transcribed so far rather than dumping a partial/garbled fragment into the input. The
+// deliberate "tap mic again" stop is finishListening() below, not this.
 function stopListening() {
   listening = false;
   setSpeaking(false);
   micBtn.classList.remove('listening');
   exitLiveTranscriptMode();
   teardownListening();
+  finalTranscript = '';
+  latestInterim = '';
 }
 
 // --- Mic button ↔ enter/send button ---------------------------------------------------------
@@ -341,6 +407,15 @@ function updateMicIconMode() {
   const hasText = askInput.value.trim().length > 0;
   micWaveIcon.classList.toggle('hidden', hasText);
   micEnterIcon.classList.toggle('hidden', !hasText);
+}
+
+// askInput is a <textarea> (multiline, for long dictated/typed asks) — its height tracks
+// content via scrollHeight, reset to 'auto' first so shrinking (e.g. after clearing) isn't
+// stuck at the tallest height it ever reached. Needed after every programmatic value change,
+// since only real user typing fires the 'input' event on its own.
+function autoGrowInput() {
+  askInput.style.height = 'auto';
+  askInput.style.height = `${askInput.scrollHeight}px`;
 }
 
 function submitAsk() {
@@ -353,6 +428,7 @@ function submitAsk() {
   }
   askInput.value = '';
   updateMicIconMode();
+  autoGrowInput();
 }
 
 micBtn.addEventListener('click', () => {
@@ -363,16 +439,22 @@ micBtn.addEventListener('click', () => {
     return;
   }
   if (listening) {
-    stopListening();
+    finishListening();
   } else {
     startListening();
   }
 });
 
-askInput.addEventListener('input', updateMicIconMode);
+askInput.addEventListener('input', () => {
+  updateMicIconMode();
+  autoGrowInput();
+});
 
 askInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') {
+  // Shift+Enter (or any IME composition) inserts a real newline instead — standard multiline
+  // chat-input convention, now that askInput is a <textarea>.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
     submitAsk();
   }
 });

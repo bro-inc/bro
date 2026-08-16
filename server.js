@@ -90,6 +90,58 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
+  // Dev-only no-login path: issues a session for a fixed, shared test account instead of
+  // requiring a real Google sign-in — for local/simulator testing where clicking through OAuth
+  // every rebuild is friction, not a security boundary worth enforcing. Only responds when
+  // ALLOW_DEV_LOGIN=1 is set in .env (never set that in a deployed/production environment) —
+  // absent that, this route 404s exactly like it doesn't exist, same as /auth/google would if
+  // GOOGLE_WEB_CLIENT_ID were unset. The userId is a fixed constant ("dev:test-account"), not
+  // random, so repeated dev logins all land on the same wallet/phone/task state instead of each
+  // one being a fresh blank user.
+  if (pathname === "/auth/dev" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/auth/dev" && req.method === "POST") {
+    if (process.env.ALLOW_DEV_LOGIN !== "1") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    setCorsHeaders(res);
+    const userId = "dev:test-account";
+    const sessionToken = createSessionToken(userId);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ sessionToken, userId, email: "dev@test.local", name: "Test Account" }));
+    return;
+  }
+
+  // TEMP DEBUG: lets the app forward its console output here since WKWebView console.log never
+  // reaches the OS unified log (Capacitor doesn't bridge it) — makes client-side logs visible in
+  // this process's stdout instead of requiring Safari Web Inspector. Remove once simulator
+  // testing is done; unauthenticated on purpose, it's not touching any per-user state.
+  if (pathname === "/log" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/log" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ message }) => console.log(`[client] ${message}`))
+      .catch(() => {})
+      .finally(() => {
+        res.writeHead(204);
+        res.end();
+      });
+    return;
+  }
+
   res.writeHead(404);
   res.end();
 });
@@ -137,6 +189,9 @@ bridgeWss.on("connection", (ws, userId) => {
 });
 
 sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
+  console.log(`[stt] connection opened (${userId})`);
+  clientWs.on("close", () => console.log(`[stt] connection closed (${userId})`));
+
   const key = process.env.DEEPGRAM_API_KEY;
   if (!key) {
     clientWs.send(JSON.stringify({ type: "error", error: "DEEPGRAM_API_KEY is not set — voice dictation is unavailable until it is." }));
@@ -153,9 +208,26 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });
 
-  dgWs.on("message", (data) => clientWs.readyState === WebSocket.OPEN && clientWs.send(data));
-  dgWs.on("error", (e) => clientWs.readyState === WebSocket.OPEN && clientWs.send(JSON.stringify({ type: "error", error: String(e.message ?? e) })));
-  dgWs.on("close", () => clientWs.readyState === WebSocket.OPEN && clientWs.close());
+  dgWs.on("open", () => console.log(`[stt] deepgram connected (${userId})`));
+  // Deepgram always sends JSON text frames here, but the `ws` library hands every incoming
+  // message to this callback as a Buffer regardless of the frame's original text/binary bit —
+  // and clientWs.send(buffer) infers BINARY framing from the argument being a Buffer, silently
+  // flipping a text frame into a binary one. The browser then receives a Blob instead of a
+  // string, JSON.parse(blob) throws, and app.js's `catch { return; }` swallows it with zero
+  // visible symptom — transcripts just never arrive, no error anywhere. Forwarding as
+  // data.toString() forces clientWs.send() down its string branch instead, preserving text framing.
+  dgWs.on("message", (data) => {
+    console.log(`[stt] deepgram raw: ${data.toString().slice(0, 300)}`); // TEMP DEBUG
+    clientWs.readyState === WebSocket.OPEN && clientWs.send(data.toString());
+  });
+  dgWs.on("error", (e) => {
+    console.error(`[stt] deepgram error (${userId})`, e.message ?? e);
+    clientWs.readyState === WebSocket.OPEN && clientWs.send(JSON.stringify({ type: "error", error: String(e.message ?? e) }));
+  });
+  dgWs.on("close", (code) => {
+    console.log(`[stt] deepgram closed (${userId}, code=${code})`);
+    clientWs.readyState === WebSocket.OPEN && clientWs.close();
+  });
 
   clientWs.on("message", (chunk) => dgWs.readyState === WebSocket.OPEN && dgWs.send(chunk));
   clientWs.on("close", () => dgWs.close());

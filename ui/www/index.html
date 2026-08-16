@@ -29,6 +29,10 @@
         </div>
 
         <p class="fine-print">That's all you need to get started.</p>
+        <!-- Dev-only shortcut — POSTs to /auth/dev, which 404s unless the backend has
+             ALLOW_DEV_LOGIN=1 set (see server.js). Harmless to leave visible against a
+             deployed backend that hasn't opted in: the click just errors. -->
+        <button id="dev-login-btn" class="dev-login-btn" type="button">Use test account (dev)</button>
       </div>
     </div>
 
@@ -57,7 +61,7 @@
         </button>
 
         <div id="inputRow" class="input-row">
-          <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
+          <textarea id="askInput" rows="1" placeholder="Ask Bro anything..." autocomplete="off"></textarea>
           <button id="micBtn" class="mic-btn" aria-label="Speak">
             <span id="micWaveIcon" class="mic-wave">
               <span></span><span></span><span></span><span></span><span></span>

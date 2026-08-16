@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Bro — Sign in</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="wallet-picker.css" />
+</head>
+<body>
+  <!-- Whatever page prompted this (the site's own login form) sits dimmed behind the sheet —
+       this is a placeholder standing in for that; the real thing is just the sheet itself,
+       shown over top of an actual live page mid-task. -->
+  <div class="site-backdrop">
+    <div class="site-mock">
+      <div class="site-logo">🐙</div>
+      <h2>Sign in to GitHub</h2>
+      <p class="site-sub">Enter your credentials to continue</p>
+      <label>Username or email address</label>
+      <input disabled placeholder="Enter username or email" />
+      <label>Password</label>
+      <input disabled placeholder="Enter password" />
+    </div>
+  </div>
+
+  <div class="sheet">
+    <div class="grabber"></div>
+
+    <div class="search-row">
+      <span class="search-icon">✨</span>
+      <input id="searchInput" placeholder="Search Bro..." autocomplete="off" />
+    </div>
+
+    <div id="loginList" class="login-list"></div>
+
+    <button id="addNewBtn" class="add-new-row">
+      <span class="add-icon">+</span>
+      <span>Add new login</span>
+    </button>
+  </div>
+
+  <script src="wallet-picker.js"></script>
+</body>
+</html>

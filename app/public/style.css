@@ -1,0 +1,707 @@
+* {
+  box-sizing: border-box;
+}
+
+/* Form controls don't inherit the page font by default (browser UA stylesheets give
+   button/input their own platform font) — without this, "Ask Bro anything...", the live
+   transcript, and the question text above the robot visibly render in different fonts even
+   though the same font-family is set on <body>. */
+button, input {
+  font-family: inherit;
+}
+
+.hidden {
+  display: none !important;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #e8e4f3;
+  /* Same stack as the other modals (see mockups/account-picker.html) — keep it consistent
+     across the app rather than each screen picking its own. */
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif;
+}
+
+body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.phone {
+  position: relative;
+  width: 100%;
+  max-width: 430px;
+  height: 100vh;
+  max-height: 932px;
+  background: linear-gradient(180deg, #f3f1fa 0%, #eae6f6 60%, #e2dcf3 100%);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.topbar {
+  height: env(safe-area-inset-top, 24px);
+  flex-shrink: 0;
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+}
+
+.robot {
+  width: 42%;
+  max-width: 190px;
+  height: auto;
+  filter: drop-shadow(0 20px 30px rgba(91, 33, 182, 0.15));
+  cursor: pointer;
+}
+
+/* Agent questions appear here, above the robot's head, typed out word by word — see
+   showQuestion() in app.js. A real chat bubble (not floating text): white card with a tail
+   pointing down at the robot, centered above it. */
+.speech-bubble {
+  position: absolute;
+  left: 50%;
+  bottom: 74%;
+  transform: translateX(-50%);
+  max-width: 78%;
+  animation: bubbleIn 0.2s ease-out;
+}
+
+.speech-bubble p {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 400;
+  color: #4c1d95;
+  text-align: center;
+  line-height: 1.35;
+}
+
+@keyframes bubbleIn {
+  from { opacity: 0; transform: translateX(-50%) translateY(6px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+.bottom {
+  flex-shrink: 0;
+  padding: 0 20px calc(20px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #ffffffcc;
+  border: 1px solid #ffffff;
+  border-radius: 18px;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.3;
+  color: #4c1d95;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(91, 33, 182, 0.08);
+}
+
+.chip:hover {
+  background: #ffffff;
+}
+
+.chip-wave, .mic-wave {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.chip-wave span {
+  width: 3px;
+  height: 12px;
+  background: #7c3aed;
+  border-radius: 2px;
+  animation: wave 1s ease-in-out infinite;
+}
+
+.chip-wave span:nth-child(2) { animation-delay: 0.1s; }
+.chip-wave span:nth-child(3) { animation-delay: 0.2s; }
+.chip-wave span:nth-child(4) { animation-delay: 0.3s; }
+
+@keyframes wave {
+  0%, 100% { transform: scaleY(0.5); }
+  50% { transform: scaleY(1); }
+}
+
+/* Live-transcript mode: the chip swaps its default suggestion content for the growing spoken
+   transcript while the mic is capturing speech (see startListening() in app.js). */
+.chip.live {
+  cursor: default;
+}
+
+.chip.live #suggestionText {
+  color: #6d28d9;
+}
+
+.chip-live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #7c3aed;
+  flex-shrink: 0;
+  animation: pulseDot 1s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% { transform: scale(0.75); opacity: 0.6; }
+  50% { transform: scale(1); opacity: 1; }
+}
+
+.transcript-cursor {
+  display: inline-block;
+  width: 2px;
+  margin-left: 1px;
+  animation: cursorBlink 0.9s step-start infinite;
+}
+
+@keyframes cursorBlink {
+  50% { opacity: 0; }
+}
+
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #ffffff;
+  border-radius: 28px;
+  padding: 8px 8px 8px 20px;
+  box-shadow: 0 6px 20px rgba(91, 33, 182, 0.12);
+}
+
+.input-row input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 16px;
+  color: #2e1065;
+  padding: 8px 0;
+}
+
+.input-row input::placeholder {
+  color: #a89bcf;
+}
+
+/* Input blocked while a task is running and nothing of that task's own is waiting on an answer
+   (see updateInputAvailability() in app.js) — dimmed rather than hidden, so it's clear why
+   nothing happens on tap rather than looking like the app froze. */
+.input-row input:disabled {
+  color: #a89bcf;
+  cursor: default;
+}
+
+.mic-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mic-btn {
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: none;
+  background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(109, 40, 217, 0.4);
+}
+
+.mic-btn:active {
+  transform: scale(0.94);
+}
+
+.mic-btn .mic-wave span {
+  width: 3px;
+  height: 14px;
+  background: #fff;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.mic-btn.listening .mic-wave span {
+  animation: wave 0.8s ease-in-out infinite;
+}
+.mic-btn.listening .mic-wave span:nth-child(2) { animation-delay: 0.1s; }
+.mic-btn.listening .mic-wave span:nth-child(3) { animation-delay: 0.2s; }
+.mic-btn.listening .mic-wave span:nth-child(4) { animation-delay: 0.3s; }
+.mic-btn.listening .mic-wave span:nth-child(5) { animation-delay: 0.4s; }
+
+/* Voice actually detected (not just armed/listening) — the button itself pulsates, on top of
+   whatever the bar icon inside it is doing. See setSpeaking() in app.js. */
+.mic-btn.speaking {
+  animation: micPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes micPulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 4px 12px rgba(109, 40, 217, 0.4), 0 0 0 0 rgba(139, 92, 246, 0.45);
+  }
+  50% {
+    transform: scale(1.08);
+    box-shadow: 0 4px 12px rgba(109, 40, 217, 0.4), 0 0 0 10px rgba(139, 92, 246, 0);
+  }
+}
+
+/* Once there's text ready to send — typed, or dropped in after a spoken transcript finishes —
+   the mic icon swaps for an enter/send arrow (see updateMicIconMode() in app.js). */
+.mic-enter-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* --- request_confirmation: Yes/No ------------------------------------------------------- */
+/* Same row/gap shape as .input-row, but two full-width buttons instead of a text field — see
+   #confirmRow in index.html / showConfirm() in app.js. */
+.confirm-row {
+  display: flex;
+  gap: 10px;
+}
+
+.confirm-btn {
+  flex: 1;
+  border: none;
+  border-radius: 22px;
+  padding: 16px;
+  font-size: 16px;
+  font-weight: 400;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.confirm-btn.no {
+  background: #ffffff;
+  color: #4c1d95;
+  box-shadow: 0 4px 16px rgba(91, 33, 182, 0.08);
+}
+
+.confirm-btn.no:active {
+  background: #f3f1fa;
+}
+
+.confirm-btn.yes {
+  background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(109, 40, 217, 0.35);
+}
+
+.confirm-btn.yes:active {
+  transform: scale(0.98);
+}
+
+/* --- Wallet sheet ------------------------------------------------------------------------ */
+/* One bottom-sheet surface reused for every step of load_login/load_saved_card plus the phone
+   passphrase prompt — see renderSheet()/openSheet() in app.js. */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(46, 16, 101, 0.28);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  z-index: 20;
+}
+
+.sheet {
+  width: 100%;
+  max-width: 430px;
+  background: #efeaf9;
+  border-radius: 28px 28px 0 0;
+  padding: 10px 14px calc(16px + env(safe-area-inset-bottom, 0px));
+  max-height: 82vh;
+  overflow-y: auto;
+  animation: sheetIn 0.2s ease-out;
+}
+
+@keyframes sheetIn {
+  from { transform: translateY(16px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.sheet .grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  background: #d0c9ea;
+  margin: 6px auto 14px;
+}
+
+.sheet-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px 14px;
+}
+
+.sheet-header .site-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: #d9cff5;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #6d28d9;
+}
+
+/* Favicon layers on top of the fallback letter; onerror hides it, leaving the letter visible
+   underneath — see siteIconHtml() in app.js. */
+.sheet-header .site-icon img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.sheet-header .back {
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #4a4560;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.sheet-header .provider-icon {
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #4a4560;
+  flex-shrink: 0;
+}
+
+.sheet-header .title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #29253d;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-header .cancel {
+  font-size: 14px;
+  font-weight: 500;
+  color: #8f8aa8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #8f8aa8;
+  text-transform: uppercase;
+  padding: 0 6px 8px;
+}
+
+.sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px;
+  background: #efeaf9;
+  border: 1px solid #e1dbf1;
+  border-radius: 14px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+.sheet-row .icon {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sheet-row .icon svg, .sheet-row .icon img { width: 100%; height: 100%; }
+
+.sheet-row .avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #d9cff5;
+  color: #6d28d9;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sheet-row .label {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  color: #3a3a45;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-row .sublabel {
+  font-size: 12.5px;
+  color: #8f8aa8;
+  margin-top: 1px;
+}
+
+.sheet-row .star { flex-shrink: 0; }
+.sheet-row .chevron { color: #b3aecb; flex-shrink: 0; }
+
+.sheet-divider {
+  height: 1px;
+  background: #ddd6ef;
+  margin: 6px 2px 12px;
+}
+
+.add-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 6px 4px;
+  cursor: pointer;
+}
+
+.add-row .icon {
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6d28d9;
+  flex-shrink: 0;
+}
+
+.add-row .label {
+  font-size: 15px;
+  font-weight: 600;
+  color: #6d28d9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.add-row .label img, .add-row .label svg { width: 16px; height: 16px; flex-shrink: 0; }
+
+/* Shown on a retry after report_credential_result(success: false, reason) — see
+   handleCollectIdentity/handleCollectCard in app.js. The model's real, page-grounded reason,
+   not a generic "something went wrong". */
+.form-error {
+  background: #fdeceb;
+  border: 1px solid #f6c9c5;
+  color: #a4302a;
+  font-size: 13.5px;
+  line-height: 1.4;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin: 0 2px 14px;
+}
+
+.form-wrap { padding: 2px 2px 0; }
+
+.field-row { display: flex; gap: 10px; }
+.field-row .field-group { flex: 1; min-width: 0; }
+
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #4a4560;
+  padding: 0 2px 6px;
+}
+
+.field-input {
+  width: 100%;
+  padding: 13px 14px;
+  border: 1px solid #e1dbf1;
+  border-radius: 14px;
+  background: #ffffff;
+  font-size: 15px;
+  color: #29253d;
+  margin-bottom: 14px;
+  font-family: inherit;
+  display: block;
+}
+
+.field-input::placeholder { color: #b3aecb; }
+.field-input:focus { outline: none; border-color: #6d28d9; }
+
+.sheet-btn-primary {
+  width: 100%;
+  padding: 14px;
+  border: none;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+  background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+  cursor: pointer;
+  font-family: inherit;
+  margin-top: 4px;
+}
+
+.sheet-btn-primary:disabled {
+  background: #cfc8ea;
+  cursor: default;
+}
+
+/* --- mini credit-card thumbnail + full-size add-card preview ----------------------------- */
+.card-thumb {
+  width: 46px;
+  height: 30px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(41, 37, 61, 0.15);
+}
+
+.card-thumb .network {
+  position: absolute;
+  bottom: 3px;
+  right: 4px;
+  left: 4px;
+  font-size: 7px;
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.15);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.card-thumb .network[data-long="true"] { font-size: 5.5px; letter-spacing: -0.02em; }
+
+.card-thumb.visa-purple, .card-preview.visa-purple { background: linear-gradient(135deg, #8b7bf7 0%, #9d4fe0 55%, #7c2fc0 100%); }
+.card-thumb.dark, .card-preview.dark { background: linear-gradient(135deg, #4a4440 0%, #221f1c 55%, #0a0908 100%); }
+.card-thumb.dark .network { color: #f3ede6; }
+.card-thumb.pastel, .card-preview.pastel { background: linear-gradient(135deg, #f6d9f2 0%, #dbe4fb 55%, #cdeee2 100%); }
+.card-thumb.pastel .network { color: #4a3f66; text-shadow: none; }
+.card-thumb.navy, .card-preview.navy { background: linear-gradient(135deg, #5b7bb8 0%, #2c3f66 55%, #10182c 100%); }
+.card-thumb.sunset, .card-preview.sunset { background: linear-gradient(135deg, #ffb15e 0%, #fd7a5e 55%, #d43a5c 100%); }
+.card-thumb.gold, .card-preview.gold { background: linear-gradient(135deg, #f4dfa0 0%, #cf9d4e 55%, #8f6420 100%); }
+.card-thumb.teal, .card-preview.teal { background: linear-gradient(135deg, #6fe3c8 0%, #2f9e8f 55%, #14544f 100%); }
+.card-thumb.slate, .card-preview.slate { background: linear-gradient(135deg, #9aa6bd 0%, #5c6884 55%, #2e3547 100%); }
+
+.card-preview {
+  width: 100%;
+  aspect-ratio: 85.6 / 54;
+  border-radius: 16px;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 10px 24px -8px rgba(41, 37, 61, 0.35);
+  margin-bottom: 20px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: background 0.25s ease;
+}
+
+.card-preview .chip {
+  width: 32px;
+  height: 24px;
+  border-radius: 5px;
+  background: linear-gradient(135deg, rgba(255,255,255,0.85), rgba(255,255,255,0.5));
+}
+
+.card-preview .pan {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+  font-family: "SF Mono", "Menlo", monospace;
+}
+
+.card-preview .bottom-row { display: flex; align-items: flex-end; justify-content: space-between; }
+
+.card-preview .holder {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.85);
+  text-transform: uppercase;
+}
+
+.card-preview .holder .exp {
+  display: block;
+  font-size: 10px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.6);
+  margin-top: 2px;
+  text-transform: none;
+  letter-spacing: 0.02em;
+}
+
+.card-preview .network { position: static; font-size: 15px; }
+
+.card-preview.pastel .pan, .card-preview.pastel .holder, .card-preview.pastel .holder .exp, .card-preview.pastel .network {
+  color: #4a3f66;
+  text-shadow: none;
+}
+
+.card-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: #ffffff;
+  border-radius: 14px;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+
+.card-row .details { flex: 1; min-width: 0; }
+.card-row .masked { font-size: 15px; font-weight: 500; color: #29253d; letter-spacing: 0.02em; }
+.card-row .expires { font-size: 12.5px; color: #8f8aa8; margin-top: 1px; }
+.card-row .star { flex-shrink: 0; }
+
+/* --- passphrase prompt (unlock_phone) ----------------------------------------------------- */
+.unlock-copy {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: #6b6580;
+  padding: 0 2px 16px;
+}
+

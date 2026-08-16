@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif;
+  }
+
+  .modal {
+    width: 360px;
+    background: #efeaf9;
+    border-radius: 28px;
+    padding: 10px 14px 16px;
+    overflow: hidden;
+  }
+
+  .grabber {
+    width: 36px;
+    height: 4px;
+    border-radius: 2px;
+    background: #d0c9ea;
+    margin: 6px auto 14px;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px 14px;
+  }
+
+  .header .provider-icon {
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #4a4560;
+    flex-shrink: 0;
+  }
+
+  .header .title {
+    font-size: 16px;
+    font-weight: 600;
+    color: #29253d;
+    flex: 1;
+  }
+
+  .header .side-icon {
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #8f8aa8;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .list {
+    background: #ffffff;
+    border-radius: 16px;
+    overflow: hidden;
+    margin-bottom: 14px;
+  }
+
+  .card-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    background: #ffffff;
+    cursor: pointer;
+  }
+
+  .card-row + .card-row {
+    border-top: 1px solid #ede9f7;
+  }
+
+  /* --- mini credit-card thumbnail --- */
+  .card-thumb {
+    width: 46px;
+    height: 30px;
+    border-radius: 6px;
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 1px 2px rgba(41, 37, 61, 0.15);
+  }
+
+  .card-thumb .network {
+    position: absolute;
+    bottom: 3px;
+    right: 4px;
+    left: 4px;
+    font-size: 7px;
+    font-weight: 800;
+    font-style: italic;
+    letter-spacing: 0.01em;
+    color: #ffffff;
+    text-shadow: 0 1px 1px rgba(0, 0, 0, 0.15);
+    text-align: right;
+    white-space: nowrap;
+    transform-origin: right bottom;
+  }
+
+  .card-thumb .network[data-long="true"] {
+    font-size: 5.5px;
+    letter-spacing: -0.02em;
+  }
+
+  .card-thumb.visa-purple, .card-preview.visa-purple {
+    background: linear-gradient(135deg, #8b7bf7 0%, #9d4fe0 55%, #7c2fc0 100%);
+  }
+
+  .card-thumb.dark, .card-preview.dark {
+    background: linear-gradient(135deg, #4a4440 0%, #221f1c 55%, #0a0908 100%);
+  }
+  .card-thumb.dark .network { color: #f3ede6; }
+
+  .card-thumb.pastel, .card-preview.pastel {
+    background: linear-gradient(135deg, #f6d9f2 0%, #dbe4fb 55%, #cdeee2 100%);
+  }
+  .card-thumb.pastel .network {
+    color: #4a3f66;
+    text-shadow: none;
+  }
+
+  .card-thumb.navy, .card-preview.navy {
+    background: linear-gradient(135deg, #5b7bb8 0%, #2c3f66 55%, #10182c 100%);
+  }
+
+  .card-thumb.sunset, .card-preview.sunset {
+    background: linear-gradient(135deg, #ffb15e 0%, #fd7a5e 55%, #d43a5c 100%);
+  }
+
+  .card-thumb.gold, .card-preview.gold {
+    background: linear-gradient(135deg, #f4dfa0 0%, #cf9d4e 55%, #8f6420 100%);
+  }
+
+  .card-thumb.teal, .card-preview.teal {
+    background: linear-gradient(135deg, #6fe3c8 0%, #2f9e8f 55%, #14544f 100%);
+  }
+
+  .card-thumb.slate, .card-preview.slate {
+    background: linear-gradient(135deg, #9aa6bd 0%, #5c6884 55%, #2e3547 100%);
+  }
+
+  /* --- full-size preview card on the Add Card screen --- */
+  .card-preview {
+    width: 100%;
+    aspect-ratio: 85.6 / 54;
+    border-radius: 16px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 10px 24px -8px rgba(41, 37, 61, 0.35);
+    margin-bottom: 20px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: background 0.25s ease;
+  }
+
+  .card-preview .chip {
+    width: 32px;
+    height: 24px;
+    border-radius: 5px;
+    background: linear-gradient(135deg, rgba(255,255,255,0.85), rgba(255,255,255,0.5));
+  }
+
+  .card-preview .pan {
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+    font-family: "SF Mono", "Menlo", monospace;
+  }
+
+  .card-preview .bottom-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+
+  .card-preview .holder {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: rgba(255, 255, 255, 0.85);
+    text-transform: uppercase;
+  }
+
+  .card-preview .holder .exp {
+    display: block;
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.6);
+    margin-top: 2px;
+    text-transform: none;
+    letter-spacing: 0.02em;
+  }
+
+  .card-preview .network {
+    position: static;
+    font-size: 15px;
+  }
+
+  .card-preview.pastel .pan,
+  .card-preview.pastel .holder,
+  .card-preview.pastel .holder .exp,
+  .card-preview.pastel .network {
+    color: #4a3f66;
+    text-shadow: none;
+  }
+  .card-preview.pastel .holder .exp { color: rgba(74, 63, 102, 0.6); }
+  .card-preview.pastel .chip {
+    background: linear-gradient(135deg, rgba(74,63,102,0.35), rgba(74,63,102,0.15));
+  }
+
+  .form-wrap {
+    padding: 2px 2px 0;
+  }
+
+  .field-row {
+    display: flex;
+    gap: 10px;
+  }
+
+  .field-row .field-group { flex: 1; min-width: 0; }
+
+  .field-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #4a4560;
+    padding: 0 2px 6px;
+  }
+
+  .field-input {
+    width: 100%;
+    padding: 13px 14px;
+    border: 1px solid #e1dbf1;
+    border-radius: 14px;
+    background: #ffffff;
+    font-size: 15px;
+    color: #29253d;
+    margin-bottom: 14px;
+    font-family: inherit;
+    display: block;
+  }
+
+  .field-input::placeholder { color: #b3aecb; }
+  .field-input:focus { outline: none; border-color: #6d5ce8; }
+
+  .btn-primary {
+    width: 100%;
+    padding: 14px;
+    border: none;
+    border-radius: 14px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #ffffff;
+    background: #6d5ce8;
+    cursor: pointer;
+    font-family: inherit;
+    margin-top: 4px;
+  }
+
+  .btn-primary:disabled {
+    background: #cfc8ea;
+    cursor: default;
+  }
+
+  .card-row .details {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .card-row .masked {
+    font-size: 15px;
+    font-weight: 500;
+    color: #29253d;
+    letter-spacing: 0.02em;
+  }
+
+  .card-row .expires {
+    font-size: 12.5px;
+    color: #8f8aa8;
+    margin-top: 1px;
+  }
+
+  .card-row .star {
+    flex-shrink: 0;
+  }
+
+  .add-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 6px 14px;
+    cursor: pointer;
+  }
+
+  .add-row .icon {
+    width: 16px;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #6d5ce8;
+    flex-shrink: 0;
+  }
+
+  .add-row .label {
+    font-size: 15px;
+    font-weight: 600;
+    color: #6d5ce8;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 14px;
+    background: #ffffff;
+    border-radius: 14px;
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+
+  .row .icon {
+    width: 22px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .row .label-group {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .row .label {
+    font-size: 15px;
+    color: #29253d;
+    font-weight: 500;
+  }
+
+  .row .sublabel {
+    font-size: 12.5px;
+    color: #8f8aa8;
+    margin-top: 1px;
+  }
+
+  .row .chevron {
+    color: #b3aecb;
+    flex-shrink: 0;
+  }
+
+  .header .back {
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #4a4560;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .view { display: none; }
+  .view.active { display: block; }
+</style>
+</head>
+<body>
+
+<div class="modal">
+  <div class="grabber"></div>
+
+  <!-- MAIN VIEW -->
+  <div class="view active" id="view-main">
+    <div class="header">
+      <div class="provider-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <rect x="2" y="5" width="20" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M2 9.5h20" stroke="currentColor" stroke-width="1.8"/>
+        </svg>
+      </div>
+      <div class="title">My Cards</div>
+      <div class="side-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+          <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
+        </svg>
+      </div>
+    </div>
+
+    <div class="list" id="card-list"></div>
+
+    <div class="add-row" onclick="showView('add')">
+      <div class="icon">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+          <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="label">Add card</div>
+    </div>
+  </div>
+
+  <!-- ADD CARD VIEW -->
+  <div class="view" id="view-add">
+    <div class="header">
+      <div class="back" onclick="showView('main')">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="title">Add Card</div>
+    </div>
+
+    <div class="card-preview visa-purple" id="preview">
+      <div class="chip"></div>
+      <div class="pan" id="preview-pan">&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;</div>
+      <div class="bottom-row">
+        <div class="holder" id="preview-holder">
+          YOUR NAME
+          <span class="exp" id="preview-exp">MM/YY</span>
+        </div>
+        <div class="network" id="preview-network"></div>
+      </div>
+    </div>
+
+    <div class="form-wrap">
+      <div class="field-label">Card number</div>
+      <input class="field-input" id="input-number" type="text" inputmode="numeric" placeholder="1234 5678 9012 3456" maxlength="23">
+
+      <div class="field-row">
+        <div class="field-group">
+          <div class="field-label">Expiry</div>
+          <input class="field-input" id="input-expiry" type="text" inputmode="numeric" placeholder="MM/YY" maxlength="5">
+        </div>
+        <div class="field-group">
+          <div class="field-label">CVV</div>
+          <input class="field-input" id="input-cvv" type="text" inputmode="numeric" placeholder="123" maxlength="4">
+        </div>
+      </div>
+
+      <div class="field-label">Name on card</div>
+      <input class="field-input" id="input-name" type="text" placeholder="Full name">
+
+      <button class="btn-primary" id="submit-btn" disabled>Add card</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  // Resolve a card network from the number itself (IIN/BIN prefix ranges) —
+  // no lookup table or network call needed.
+  function getCardBrand(number) {
+    const n = number.replace(/\D/g, '');
+    if (/^4/.test(n)) return 'VISA';
+    if (/^5[1-5]/.test(n) || /^2(22[1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)/.test(n)) return 'MASTERCARD';
+    if (/^3[47]/.test(n)) return 'AMEX';
+    if (/^6(011|5)/.test(n)) return 'DISCOVER';
+    if (/^3(0[0-5]|[68])/.test(n)) return 'DINERS';
+    if (/^35(2[89]|[3-8]\d)/.test(n)) return 'JCB';
+    return 'CARD';
+  }
+
+  // Demo data — same shape a real wallet record would have; only the last 4
+  // digits + brand ever render, the full PAN stays server-side. One card per
+  // network so every brand + gradient skin is visible.
+  const cards = [
+    { number: '4111111111114242', last4: '4242', expires: '04/27', skin: 'visa-purple', isDefault: true },
+    { number: '5500000000005678', last4: '5678', expires: '11/25', skin: 'pastel',       isDefault: false },
+    { number: '340000000001234',  last4: '1234', expires: '02/28', skin: 'gold',         isDefault: false },
+    { number: '6011000000009012', last4: '9012', expires: '06/26', skin: 'sunset',       isDefault: false },
+    { number: '30000000003456',   last4: '3456', expires: '09/27', skin: 'navy',         isDefault: false },
+    { number: '3530000000007890', last4: '7890', expires: '01/29', skin: 'teal',         isDefault: false },
+    { number: '9999000000005555', last4: '5555', expires: '03/26', skin: 'slate',        isDefault: false },
+  ];
+
+  function renderList() {
+    const list = document.getElementById('card-list');
+    list.innerHTML = cards.map(c => {
+      const brand = getCardBrand(c.number);
+      return `
+        <div class="card-row">
+          <div class="card-thumb ${c.skin}">
+            <div class="network" data-long="${brand.length > 5}">${brand}</div>
+          </div>
+          <div class="details">
+            <div class="masked">&bull;&bull;&bull;&bull; ${c.last4}</div>
+            <div class="expires">Expires ${c.expires}</div>
+          </div>
+          ${c.isDefault ? `
+          <div class="star">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="#6d5ce8">
+              <path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.3 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8L12 2z"/>
+            </svg>
+          </div>` : ''}
+        </div>
+      `;
+    }).join('');
+  }
+  renderList();
+
+  function showView(name) {
+    document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+    document.getElementById('view-' + name).classList.add('active');
+    if (name === 'add') resetForm();
+  }
+
+  // A brand determines both the network label and which of the seven
+  // gradient skins the live preview + eventual list row use.
+  const BRAND_SKIN = {
+    VISA: 'visa-purple',
+    MASTERCARD: 'pastel',
+    AMEX: 'gold',
+    DISCOVER: 'sunset',
+    DINERS: 'navy',
+    JCB: 'teal',
+    CARD: 'slate',
+  };
+
+  const numberInput = document.getElementById('input-number');
+  const expiryInput = document.getElementById('input-expiry');
+  const cvvInput = document.getElementById('input-cvv');
+  const nameInput = document.getElementById('input-name');
+  const submitBtn = document.getElementById('submit-btn');
+  const preview = document.getElementById('preview');
+  const previewPan = document.getElementById('preview-pan');
+  const previewHolder = document.getElementById('preview-holder');
+  const previewExp = document.getElementById('preview-exp');
+  const previewNetwork = document.getElementById('preview-network');
+
+  function resetForm() {
+    numberInput.value = '';
+    expiryInput.value = '';
+    cvvInput.value = '';
+    nameInput.value = '';
+    updatePreview();
+    validate();
+  }
+
+  // Amex groups digits 4-6-5 (and takes a 4-digit CVV); everyone else is 4-4-4-4.
+  function formatCardNumber(digits, brand) {
+    if (brand === 'AMEX') {
+      const parts = [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 15)].filter(Boolean);
+      return parts.join(' ');
+    }
+    return digits.replace(/(.{4})/g, '$1 ').trim();
+  }
+
+  numberInput.addEventListener('input', () => {
+    const digits = numberInput.value.replace(/\D/g, '').slice(0, 16);
+    const brand = getCardBrand(digits);
+    numberInput.value = formatCardNumber(digits, brand);
+    updatePreview();
+    validate();
+  });
+
+  expiryInput.addEventListener('input', () => {
+    let digits = expiryInput.value.replace(/\D/g, '').slice(0, 4);
+    if (digits.length >= 3) digits = digits.slice(0, 2) + '/' + digits.slice(2);
+    expiryInput.value = digits;
+    updatePreview();
+    validate();
+  });
+
+  cvvInput.addEventListener('input', () => {
+    cvvInput.value = cvvInput.value.replace(/\D/g, '').slice(0, 4);
+    validate();
+  });
+
+  nameInput.addEventListener('input', () => {
+    updatePreview();
+    validate();
+  });
+
+  function updatePreview() {
+    const digits = numberInput.value.replace(/\D/g, '');
+    const brand = digits ? getCardBrand(digits) : '';
+    const skin = BRAND_SKIN[brand] || 'visa-purple';
+
+    preview.className = 'card-preview ' + skin;
+    previewNetwork.textContent = brand;
+    previewNetwork.setAttribute('data-long', brand.length > 5);
+
+    const padded = (digits + '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;').slice(0, 16);
+    const shown = digits.length
+      ? formatCardNumber(digits.padEnd(16, ' '), brand).replace(/ /g, '&bull;')
+      : '&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;';
+    previewPan.innerHTML = shown;
+
+    previewHolder.childNodes[0].textContent = (nameInput.value || 'YOUR NAME').toUpperCase() + ' ';
+    previewExp.textContent = expiryInput.value || 'MM/YY';
+  }
+
+  function validate() {
+    const digits = numberInput.value.replace(/\D/g, '');
+    const brand = getCardBrand(digits);
+    const numOk = brand === 'AMEX' ? digits.length === 15 : digits.length === 16;
+    const expOk = /^\d{2}\/\d{2}$/.test(expiryInput.value);
+    const cvvOk = cvvInput.value.length >= 3;
+    const nameOk = nameInput.value.trim().length > 1;
+    submitBtn.disabled = !(numOk && expOk && cvvOk && nameOk);
+  }
+
+  submitBtn.addEventListener('click', () => {
+    if (submitBtn.disabled) return;
+    const digits = numberInput.value.replace(/\D/g, '');
+    const brand = getCardBrand(digits);
+    cards.push({
+      number: digits,
+      last4: digits.slice(-4),
+      expires: expiryInput.value,
+      skin: BRAND_SKIN[brand] || 'slate',
+      isDefault: false,
+    });
+    renderList();
+    showView('main');
+  });
+
+  updatePreview();
+</script>
+
+</body>
+</html>

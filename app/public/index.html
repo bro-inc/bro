@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Bro</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="phone">
+    <!-- top status/safe-area spacer only — no wallet icon, per spec -->
+    <div class="topbar"></div>
+
+    <div class="stage">
+      <!-- Agent questions surface here, word by word, above the robot's head rather than in a
+           text field down by the input — see askQuestion() in app.js. Hidden until the first
+           question. Tap the robot to try the demo flow. -->
+      <div id="speechBubble" class="speech-bubble hidden">
+        <p id="speechBubbleText"></p>
+      </div>
+
+      <!-- Real logo asset, not a drawn stand-in — see app/public/assets/bro-logo.png. -->
+      <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+    </div>
+
+    <div class="bottom">
+      <!-- Live-transcript bar only — no default suggestion prompt. Hidden until the mic
+           actually picks up speech, and hidden again once the transcript drops into the
+           input row (see startListening()/finishListening() in app.js). -->
+      <button id="suggestionChip" class="chip hidden">
+        <span id="chipWaveIcon" class="chip-wave">
+          <span></span><span></span><span></span><span></span>
+        </span>
+        <span id="chipLiveDot" class="chip-live-dot hidden"></span>
+        <span id="suggestionText"></span>
+        <span id="transcriptCursor" class="transcript-cursor hidden">|</span>
+      </button>
+
+      <div id="inputRow" class="input-row">
+        <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
+        <button id="micBtn" class="mic-btn" aria-label="Speak">
+          <span id="micWaveIcon" class="mic-wave">
+            <span></span><span></span><span></span><span></span><span></span>
+          </span>
+          <svg id="micEnterIcon" class="mic-enter-icon hidden" width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 19V5M12 5l-6 6M12 5l6 6" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- request_confirmation's Yes/No — replaces inputRow entirely while a confirmation is
+           pending (see resolveRequestConfirmation in agent.js / confirm_action in bridge.js).
+           No dictation surface here: it's a binary gate, not an open question. -->
+      <div id="confirmRow" class="confirm-row hidden">
+        <button id="confirmNo" class="confirm-btn no">No</button>
+        <button id="confirmYes" class="confirm-btn yes">Yes, confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wallet sheet: the one surface for load_login's three steps (confirmDefaultLogin/
+       pickLogin/collectIdentity) and load_saved_card's two (pickCard/collectCard), plus the
+       phone passphrase prompt (unlock_phone) — all bottom-sheet flows, structurally distinct
+       from the question bubble above. #sheetBody's content is swapped per bridge message; see
+       renderSheet() in app.js. Tapping the backdrop counts as cancel, same as the sheet's own
+       cancel row. -->
+  <div id="overlay" class="overlay hidden">
+    <div id="sheet" class="sheet">
+      <div class="grabber"></div>
+      <div id="sheetBody"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

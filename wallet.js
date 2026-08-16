@@ -3,14 +3,18 @@
 // against this store and types the real value directly — the value itself never becomes a
 // string the model wrote or read, never appears in a log line or a request/response trace.
 //
-// At rest: one JSON file (data/wallet/wallet.enc.json, gitignored), encrypted whole with
-// AES-256-GCM. The key is derived (scrypt) from WALLET_MASTER_KEY in .env — never hardcoded,
-// never logged. Single local user for now (this is being built/tested locally, not deployed
-// multi-tenant yet) — a per-user key derivation is a straightforward extension later if this
-// ever needs to serve more than one person.
+// At rest: one JSON file per user (data/wallet/<safe userId>.enc.json, gitignored), encrypted
+// whole with AES-256-GCM. The key is derived (scrypt) from WALLET_MASTER_KEY *combined with the
+// userId* — WALLET_MASTER_KEY alone was the whole story in the single-user version of this file;
+// now it's still required (the same global pepper), but it's no longer sufficient on its own to
+// read anyone's file without also knowing their exact userId, and critically, two different
+// users' files are cryptographically independent of each other — there's no shared key that
+// opens both. Every exported function below takes `userId` first, for exactly the same reason
+// activeCard/activeIdentity in agent.js are keyed by taskId: one person's wallet must never be
+// reachable from another person's request, by construction, not by convention.
 //
-// Three namespaces, because they scope differently:
-//   - `identities` — global, keyed by "type:identityValue" (e.g.
+// Three namespaces, because they scope differently (all now inside one user's store):
+//   - `identities` — keyed by "type:identityValue" (e.g.
 //     "google_oauth:mundra.akshat1218@gmail.com"), NOT by domain. Mirrors how `cards` already
 //     work: a Google account is a reusable sign-in method used across many sites, not owned by
 //     any one of them, so it's stored once and referenced everywhere — this is what un-defers
@@ -60,28 +64,39 @@ import path from "path";
 import { getOrCreatePublicKey, phoneUnlockAesKey } from "./phone.js";
 
 const WALLET_DIR = path.join(process.cwd(), "data", "wallet");
-const WALLET_PATH = path.join(WALLET_DIR, "wallet.enc.json");
-const SALT = "bro-wallet-v1"; // fixed salt: the file already requires the master key to read at all
+const SALT = "bro-wallet-v1"; // fixed salt: the file already requires the master key + userId to read at all
 
-function deriveKey(masterKey) {
+// userId (e.g. "google:1234567890") isn't filesystem-safe as-is — this is ONLY for the filename;
+// the raw userId string (colon and all) still goes into key derivation below, so sanitizing it
+// for a path never weakens or collides the actual encryption key.
+function safeUserId(userId) {
+  if (!userId) throw new Error("userId is required for every wallet operation.");
+  return String(userId).replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function walletPath(userId) {
+  return path.join(WALLET_DIR, `${safeUserId(userId)}.enc.json`);
+}
+
+function deriveKey(masterKey, userId) {
   if (!masterKey) {
     throw new Error("WALLET_MASTER_KEY is not set — required to read/write the wallet. Set it in .env.");
   }
-  return scryptSync(masterKey, SALT, 32);
+  // Combines the one global pepper with this specific user's id — see the top-of-file note.
+  return scryptSync(`${masterKey}:${userId}`, SALT, 32);
 }
 
-// Card secrets are encrypted to the PHONE's public key (phone.js), not WALLET_MASTER_KEY —
-// this is the actual zero-knowledge property, not just per-card isolation. RSA can't
-// directly encrypt an arbitrary-length payload, so this is standard hybrid encryption: a
-// random per-card AES-256-GCM key encrypts the real secret, and only that small AES key gets
-// RSA-wrapped to the phone's public key. WALLET_MASTER_KEY (deriveKey above) still gates the
-// outer wallet FILE — labels, brand/last4, which cards exist at all — but getting past that
+// Card secrets are encrypted to the PHONE's public key (phone.js, also per-user now), not
+// WALLET_MASTER_KEY — this is the actual zero-knowledge property, not just per-card isolation.
+// RSA can't directly encrypt an arbitrary-length payload, so this is standard hybrid encryption:
+// a random per-card AES-256-GCM key encrypts the real secret, and only that small AES key gets
+// RSA-wrapped to the phone's public key. WALLET_MASTER_KEY+userId (deriveKey above) still gates
+// the outer wallet FILE — labels, brand/last4, which cards exist at all — but getting past that
 // only ever reveals opaque ciphertext + a wrapped key here, never the card itself. Decrypting
-// requires phoneUnlockAesKey, which always prompts live for the phone passphrase — a
-// structurally separate secret the backend never holds on its own. Even someone with full
-// WALLET_MASTER_KEY + filesystem access cannot produce a usable card without it.
-async function encryptCardSecret(secret) {
-  const publicKey = await getOrCreatePublicKey();
+// requires phoneUnlockAesKey, which always prompts live for THIS user's own phone passphrase — a
+// structurally separate secret the backend never holds on its own, and never shared across users.
+async function encryptCardSecret(userId, secret) {
+  const publicKey = await getOrCreatePublicKey(userId);
   const aesKey = randomBytes(32);
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", aesKey, iv);
@@ -95,18 +110,19 @@ async function encryptCardSecret(secret) {
   };
 }
 
-async function decryptCardSecret(encrypted) {
-  const aesKey = await phoneUnlockAesKey(encrypted.wrappedKey);
+async function decryptCardSecret(userId, encrypted) {
+  const aesKey = await phoneUnlockAesKey(userId, encrypted.wrappedKey);
   const decipher = createDecipheriv("aes-256-gcm", aesKey, Buffer.from(encrypted.iv, "base64"));
   decipher.setAuthTag(Buffer.from(encrypted.authTag, "base64"));
   const plaintext = Buffer.concat([decipher.update(Buffer.from(encrypted.ciphertext, "base64")), decipher.final()]);
   return JSON.parse(plaintext.toString("utf8"));
 }
 
-function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
-  if (!existsSync(WALLET_PATH)) return { identities: {}, siteLogins: {}, cards: {} };
-  const key = deriveKey(masterKey);
-  const raw = JSON.parse(readFileSync(WALLET_PATH, "utf8"));
+function loadStore(userId, masterKey = process.env.WALLET_MASTER_KEY) {
+  const filePath = walletPath(userId);
+  if (!existsSync(filePath)) return { identities: {}, siteLogins: {}, cards: {} };
+  const key = deriveKey(masterKey, userId);
+  const raw = JSON.parse(readFileSync(filePath, "utf8"));
   const iv = Buffer.from(raw.iv, "base64");
   const authTag = Buffer.from(raw.authTag, "base64");
   const ciphertext = Buffer.from(raw.ciphertext, "base64");
@@ -120,15 +136,15 @@ function loadStore(masterKey = process.env.WALLET_MASTER_KEY) {
   return store;
 }
 
-function saveStore(store, masterKey = process.env.WALLET_MASTER_KEY) {
+function saveStore(userId, store, masterKey = process.env.WALLET_MASTER_KEY) {
   mkdirSync(WALLET_DIR, { recursive: true });
-  const key = deriveKey(masterKey);
+  const key = deriveKey(masterKey, userId);
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   const ciphertext = Buffer.concat([cipher.update(JSON.stringify(store), "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   writeFileSync(
-    WALLET_PATH,
+    walletPath(userId),
     JSON.stringify({
       iv: iv.toString("base64"),
       authTag: authTag.toString("base64"),
@@ -148,7 +164,7 @@ export function siteKeyFromUrl(url) {
   }
 }
 
-// --- identities (global, provider-scoped — see PROVIDERS above) ---
+// --- identities (per-user, provider-scoped — see PROVIDERS above) ---
 
 // "type:identityValue", e.g. "google_oauth:mundra.akshat1218@gmail.com" — keyed on the
 // identity field alone (never the secret), so the same real-world account always resolves to
@@ -159,60 +175,60 @@ function identityKey(type, values) {
   return `${type}:${values[provider.identityFields[0]]}`;
 }
 
-export function getIdentity(key) {
-  return loadStore().identities[key] || null;
+export function getIdentity(userId, key) {
+  return loadStore(userId).identities[key] || null;
 }
 
 // `values` must cover every identityField + secretField for this provider type (email_otp has
 // no secretFields, so just the identity fields there). Returns the key so the caller can link
 // it to a site and set it active for the task immediately.
-export function saveIdentity(type, values) {
-  const store = loadStore();
+export function saveIdentity(userId, type, values) {
+  const store = loadStore(userId);
   const key = identityKey(type, values);
   store.identities[key] = { type, ...values, savedAt: new Date().toISOString() };
-  saveStore(store);
+  saveStore(userId, store);
   return key;
 }
 
-// All identities of one provider type, across every site they've ever been used at — this is
-// what lets "add new Google" on a second site offer your existing Google identity instead of
-// asking you to retype the password, the same way a wallet doesn't ask you to re-enter a card
-// you already have just because a new merchant accepts it.
-export function listIdentitiesByType(type) {
-  return Object.entries(loadStore().identities)
+// All identities of one provider type this user has, across every site they've ever used it at
+// — this is what lets "add new Google" on a second site offer your existing Google identity
+// instead of asking you to retype the password, the same way a wallet doesn't ask you to
+// re-enter a card you already have just because a new merchant accepts it.
+export function listIdentitiesByType(userId, type) {
+  return Object.entries(loadStore(userId).identities)
     .filter(([, entry]) => entry.type === type)
     .map(([key, entry]) => ({ key, ...entry }));
 }
 
-export function deleteIdentity(key) {
-  const store = loadStore();
+export function deleteIdentity(userId, key) {
+  const store = loadStore(userId);
   delete store.identities[key];
-  saveStore(store);
+  saveStore(userId, store);
 }
 
 // --- siteLogins (thin pointers, domain -> identity keys — no credential data here) ---
 
-export function getSiteLogin(site) {
-  return loadStore().siteLogins[site] || null;
+export function getSiteLogin(userId, site) {
+  return loadStore(userId).siteLogins[site] || null;
 }
 
 // Records that `key` has been used at `site`. The first identity ever linked to a site
 // becomes its default automatically; after that, default only changes if `makeDefault` is
 // passed explicitly — picking a non-default option from the wallet once shouldn't silently
 // redefine what "yes" means next time.
-export function linkIdentityToSite(site, key, { makeDefault } = {}) {
-  const store = loadStore();
+export function linkIdentityToSite(userId, site, key, { makeDefault } = {}) {
+  const store = loadStore(userId);
   const existing = store.siteLogins[site] ?? { default: null, used: [] };
   const used = existing.used.includes(key) ? existing.used : [...existing.used, key];
   const shouldDefault = makeDefault ?? existing.default === null;
   store.siteLogins[site] = { default: shouldDefault ? key : existing.default, used };
-  saveStore(store);
+  saveStore(userId, store);
 }
 
-export function deleteSiteLogin(site) {
-  const store = loadStore();
+export function deleteSiteLogin(userId, site) {
+  const store = loadStore(userId);
   delete store.siteLogins[site];
-  saveStore(store);
+  saveStore(userId, store);
 }
 
 // Display string for pickers/confirmations — logo + identity value, never the secret.
@@ -222,52 +238,60 @@ export function describeIdentity(entry) {
   return `${provider.logo} ${provider.label} — ${idValue}`;
 }
 
-// --- cards ---
+// --- cards (per-user) ---
 // Card fields resolvable via type_saved once a card is active: card-number, expiry-month,
 // expiry-year, cvv, name, zip. `brand`/`last4` are plaintext at the file level (derived once
-// at save time, purely for display in the CLI picker — never treated as authoritative,
-// re-derived from the real number if they ever disagree) — everything else
-// (cardNumber/expiry/cvv/name/zip) lives only inside `encrypted`, see encryptCardSecret
-// above. This split is deliberate: listCards() (the picker) never decrypts a single card's
-// secret fields, only getCard(label) does, and only for the one label actually requested.
+// at save time, purely for display in the picker — never treated as authoritative, re-derived
+// from the real number if they ever disagree) — everything else (cardNumber/expiry/cvv/name/
+// zip) lives only inside `encrypted`, see encryptCardSecret above. This split is deliberate:
+// listCards() (the picker) never decrypts a single card's secret fields, only getCard(userId,
+// label) does, and only for the one label actually requested.
 
-export function listCards() {
-  return Object.entries(loadStore().cards).map(([label, c]) => ({
+export function listCards(userId) {
+  return Object.entries(loadStore(userId).cards).map(([label, c]) => ({
     label,
     brand: c.brand,
     last4: c.last4,
+    expiryMonth: c.expiryMonth,
+    expiryYear: c.expiryYear,
   }));
 }
 
 // Decrypts ONLY this card's inner ciphertext — call this after a card has actually been
 // selected (e.g. from load_saved_card's picker), never speculatively for every saved card.
-// Async now: decryptCardSecret goes through phone.js, which always prompts live for the
+// Async: decryptCardSecret goes through phone.js, which always prompts live for this user's own
 // phone passphrase — there's no synchronous path to a card's real value anymore.
-export async function getCard(label) {
-  const entry = loadStore().cards[label];
-  return entry ? decryptCardSecret(entry.encrypted) : null;
+export async function getCard(userId, label) {
+  const entry = loadStore(userId).cards[label];
+  return entry ? decryptCardSecret(userId, entry.encrypted) : null;
 }
 
-export async function saveCard(label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
-  const store = loadStore();
+// expiryMonth/expiryYear are duplicated in plaintext alongside brand/last4 — unlike the number/
+// CVV/zip, an expiry date is what any physical card already shows on its face, so gating it
+// behind the phone unlock (like the rest of `encrypted`) would only cost the picker its
+// "Expires 04/27" line for no real confidentiality gain.
+export async function saveCard(userId, label, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }) {
+  const store = loadStore(userId);
   store.cards[label] = {
     brand: detectBrand(cardNumber),
     last4: String(cardNumber).replace(/\D/g, "").slice(-4),
-    encrypted: await encryptCardSecret({ cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
+    expiryMonth,
+    expiryYear,
+    encrypted: await encryptCardSecret(userId, { cardNumber, expiryMonth, expiryYear, cvv, name, zip }),
     savedAt: new Date().toISOString(),
   };
-  saveStore(store);
+  saveStore(userId, store);
 }
 
-export function deleteCard(label) {
-  const store = loadStore();
+export function deleteCard(userId, label) {
+  const store = loadStore(userId);
   delete store.cards[label];
-  saveStore(store);
+  saveStore(userId, store);
 }
 
 // --- card validation: same class of checks a password manager does at save time —
 // typo-catching, NOT proof the card is real/active/funded. Only the actual payment
-// processor at checkout can tell you that. ---
+// processor at checkout can tell you that. (Pure functions — no userId, no storage.) ---
 
 export function luhnCheck(cardNumber) {
   const digits = String(cardNumber).replace(/\D/g, "");

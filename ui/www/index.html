@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <title>bro</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="screen" id="login-screen">
+      <div class="wordmark">bro</div>
+
+      <div class="hero">
+        <h1 class="headline">Tell bro what you need.<br />It handles the rest.</h1>
+      </div>
+
+      <div class="bottom">
+        <div class="google-btn-wrap">
+          <img src="assets/mascot.png" alt="" class="mascot-on-button" />
+          <button id="google-btn" class="google-btn" type="button">
+            <svg class="google-icon" viewBox="0 0 48 48" aria-hidden="true">
+              <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+              <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.9-2.26 5.36-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+              <path fill="#FBBC05" d="M10.53 28.59A14.5 14.5 0 0 1 9.5 24c0-1.59.27-3.13.76-4.59l-7.98-6.19A23.94 23.94 0 0 0 0 24c0 3.87.93 7.53 2.56 10.78l7.97-6.19z"/>
+              <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.97 6.19C6.51 42.62 14.62 48 24 48z"/>
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+        </div>
+
+        <p class="fine-print">That's all you need to get started.</p>
+      </div>
+    </div>
+
+    <!-- Main app — hidden until a valid session exists (see checkSession() in src/app.js).
+         Ported from app/public/index.html/app.js/style.css: same robot homescreen, wallet
+         sheet, confirm screen, ask bar, all driven by the same WebSocket protocol, just now
+         opened with a session token (?token=...) instead of unauthenticated. -->
+    <div class="phone hidden" id="main-screen">
+      <div class="topbar"></div>
+
+      <div class="stage">
+        <div id="speechBubble" class="speech-bubble hidden">
+          <p id="speechBubbleText"></p>
+        </div>
+        <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+      </div>
+
+      <div class="bottom">
+        <button id="suggestionChip" class="chip hidden">
+          <span id="chipWaveIcon" class="chip-wave">
+            <span></span><span></span><span></span><span></span>
+          </span>
+          <span id="chipLiveDot" class="chip-live-dot hidden"></span>
+          <span id="suggestionText"></span>
+          <span id="transcriptCursor" class="transcript-cursor hidden">|</span>
+        </button>
+
+        <div id="inputRow" class="input-row">
+          <input id="askInput" type="text" placeholder="Ask Bro anything..." autocomplete="off" />
+          <button id="micBtn" class="mic-btn" aria-label="Speak">
+            <span id="micWaveIcon" class="mic-wave">
+              <span></span><span></span><span></span><span></span><span></span>
+            </span>
+            <svg id="micEnterIcon" class="mic-enter-icon hidden" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M12 19V5M12 5l-6 6M12 5l6 6" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="confirmRow" class="confirm-row hidden">
+          <button id="confirmNo" class="confirm-btn no">No</button>
+          <button id="confirmYes" class="confirm-btn yes">Yes, confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="overlay" class="overlay hidden">
+      <div id="sheet" class="sheet">
+        <div class="grabber"></div>
+        <div id="sheetBody"></div>
+      </div>
+    </div>
+
+    <!-- config.js: generated fresh by scripts/generate-config.js on every `npm run build` —
+         bakes in this Mac's current LAN IP as window.__BRO_API_BASE__ so src/app.js's API_BASE
+         never has to be hand-edited. Not tracked in git (see .gitignore) — machine/network-
+         specific, regenerated every build. Must load before app.js, which reads the global. -->
+    <script src="config.js"></script>
+
+    <!-- app.js here is a BUILD OUTPUT (npm run build / esbuild), bundling src/app.js and its
+         npm imports into one plain script a WKWebView can load directly — bare module
+         specifiers like "@capawesome/capacitor-google-sign-in" have no meaning without a
+         bundler, which is what broke this the first time. Never edit this file directly. -->
+    <script src="app.js"></script>
+  </body>
+</html>

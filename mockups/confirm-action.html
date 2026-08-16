@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Bro — confirm</title>
+<style>
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #e8e4f3;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif;
+  }
+
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .phone {
+    position: relative;
+    width: 100%;
+    max-width: 430px;
+    height: 100vh;
+    max-height: 932px;
+    background: linear-gradient(180deg, #f3f1fa 0%, #eae6f6 60%, #e2dcf3 100%);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .topbar {
+    height: env(safe-area-inset-top, 24px);
+    flex-shrink: 0;
+  }
+
+  .stage {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+  }
+
+  .robot {
+    width: 42%;
+    max-width: 190px;
+    height: auto;
+    filter: drop-shadow(0 20px 30px rgba(91, 33, 182, 0.15));
+  }
+
+  /* Same bubble as app.js's question bubble — request_confirmation is just ask_user with a
+     fixed two-option answer, so it reuses the exact same "text above the robot's head" surface
+     rather than inventing a new one. */
+  .speech-bubble {
+    position: absolute;
+    left: 50%;
+    bottom: 74%;
+    transform: translateX(-50%);
+    max-width: 82%;
+    animation: bubbleIn 0.2s ease-out;
+  }
+
+  .speech-bubble p {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 400;
+    color: #4c1d95;
+    text-align: center;
+    line-height: 1.35;
+  }
+
+  @keyframes bubbleIn {
+    from { opacity: 0; transform: translateX(-50%) translateY(6px); }
+    to { opacity: 1; transform: translateX(-50%) translateY(0); }
+  }
+
+  .bottom {
+    flex-shrink: 0;
+    padding: 0 20px calc(20px + env(safe-area-inset-bottom, 0px));
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* --- Yes/No: replaces the text/mic input row entirely while a confirmation is pending. No
+     dictation surface here at all — this isn't a question with an open-ended answer, it's a
+     binary gate, so the only way to answer it is to tap one of these two. --- */
+  .confirm-row {
+    display: flex;
+    gap: 10px;
+  }
+
+  .confirm-btn {
+    flex: 1;
+    border: none;
+    border-radius: 22px;
+    padding: 16px;
+    font-size: 16px;
+    font-weight: 400;
+    font-family: inherit;
+    cursor: pointer;
+  }
+
+  .confirm-btn.no {
+    background: #ffffff;
+    color: #4c1d95;
+    box-shadow: 0 4px 16px rgba(91, 33, 182, 0.08);
+  }
+
+  .confirm-btn.no:active {
+    background: #f3f1fa;
+  }
+
+  .confirm-btn.yes {
+    background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+    color: #ffffff;
+    box-shadow: 0 6px 20px rgba(109, 40, 217, 0.35);
+  }
+
+  .confirm-btn.yes:active {
+    transform: scale(0.98);
+  }
+
+  /* Answered state — swaps the buttons out for a short settled confirmation so the tap has
+     visible feedback before the sheet/bubble clears. */
+  .confirm-result {
+    text-align: center;
+    font-size: 15px;
+    font-weight: 400;
+    color: #4c1d95;
+    padding: 14px;
+  }
+</style>
+</head>
+<body>
+
+<div class="phone">
+  <div class="topbar"></div>
+
+  <div class="stage">
+    <div class="speech-bubble" id="speechBubble">
+      <p id="speechBubbleText">Pay $238.00 to DoorDash with your Visa ending 4242 — confirm?</p>
+    </div>
+    <img class="robot" src="../app/public/assets/bro-logo.png" alt="Bro">
+  </div>
+
+  <div class="bottom">
+    <div class="confirm-row" id="confirmRow">
+      <button class="confirm-btn no" id="btnNo">No</button>
+      <button class="confirm-btn yes" id="btnYes">Yes, confirm</button>
+    </div>
+    <div class="confirm-result hidden" id="confirmResult"></div>
+  </div>
+</div>
+
+<script>
+  const confirmRow = document.getElementById('confirmRow');
+  const confirmResult = document.getElementById('confirmResult');
+  const speechBubbleText = document.getElementById('speechBubbleText');
+
+  function answer(value) {
+    confirmRow.style.display = 'none';
+    confirmResult.textContent = value ? 'Confirmed — going ahead.' : 'Declined — stopped here.';
+    confirmResult.classList.remove('hidden');
+  }
+
+  document.getElementById('btnYes').addEventListener('click', () => answer(true));
+  document.getElementById('btnNo').addEventListener('click', () => answer(false));
+</script>
+
+</body>
+</html>

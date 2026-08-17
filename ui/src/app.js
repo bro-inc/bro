@@ -11,6 +11,13 @@ import { registerPlugin } from "@capacitor/core";
 // foreground.
 const BroBackground = registerPlugin("BroBackground");
 
+// Native on-device wake-word detection (iOS only for now — see ui/ios/App/App/WakeWordDetector.swift).
+// Currently listens for "hey jarvis" as a stand-in for "hey bro" (that needs a real trained
+// model — see project.md); same handoff either way: a "wake" event means jump straight into
+// startListening() below without the user tapping the mic button first. No Android
+// implementation yet, so WakeWord.start() below just silently does nothing there.
+const WakeWord = registerPlugin("WakeWord");
+
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
 // plugin's own docs, even for the native iOS/Android flows (it's used as the "server client
 // ID" so the resulting idToken is verifiable). Nothing here works until this is real. This MUST
@@ -111,6 +118,9 @@ function enterApp(sessionToken) {
   mainScreen.classList.remove("hidden");
   connectBridge(sessionToken);
   checkPendingBackgroundRequest();
+  // Arms hands-free activation for the whole session — no native impl on Android yet, so this
+  // just silently no-ops there (see the WakeWord registerPlugin comment above).
+  WakeWord.start().catch((e) => console.warn('[wakeword] unavailable', e));
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -1110,6 +1120,18 @@ BroBackground.addListener('bridgeMessage', async (msg) => {
 BroBackground.addListener('taskFinished', (msg) => {
   if (msg.type === 'task_done') onTaskDone(msg.result);
   else if (msg.type === 'task_error') onTaskError(msg.error);
+});
+
+// --- Wake-word activation (iOS) ---------------------------------------------------------------
+// Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see
+// project.md). Reuses the exact same startListening()/dictation flow the mic button already
+// drives — the wake word is just an alternate way to arm it, not a separate code path. Guarded
+// against firing mid-conversation (already listening) or while the input's disabled (a task is
+// running and not waiting on an answer) so it can't steal focus from something already happening.
+WakeWord.addListener('wake', ({ score }) => {
+  console.log(`[wakeword] triggered (score=${score})`);
+  if (listening || askInput.disabled) return;
+  startListening();
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

@@ -38,6 +38,11 @@ anything else that isn't a login/payment method (those go through `load_login`/
 `load_saved_card` instead). `request_confirmation({summary})` is a general pre-commit gate
 (Book/Pay/Submit/Confirm/Send, not just payments) — declining stops the task.
 
+What we're building towards: a hands-free wearable — always-listening, voice-in/voice-out,
+no screen to look at. The phone app (`ui/`) is just the prototype for that, not the end
+target — every voice-interaction decision there should be judged against "does this make
+sense on a wearable with no screen," not "does this make sense as a phone app."
+
 ## Current State
 Card/payment flow: working, run repeatedly against real sites (Fandango showtime/seat
 lookups) and, separately, a local test harness (fake login + checkout page) — verified end
@@ -373,3 +378,15 @@ that doesn't exist yet), Android platform, and the phone-side pieces discussed f
 zero-knowledge cards (Secure Enclave/Keystore-backed key custody, push-notification
 approval) — this login screen is Google auth for the app itself, a separate concern from
 that.
+
+Also not built, both in service of the hands-free-wearable direction above, planned but
+deliberately not started yet:
+- When Bro asks a question and is waiting on a spoken answer, dictation should wait for a
+  long pause (several seconds of silence) before treating the answer as finished, not
+  Deepgram's normal `speech_final` (a much shorter pause — fine for a quick command, wrong
+  for "let me think" mid-answer). Distinct from the always-listening dictation mic, which
+  already waits for an explicit second tap to finish (see `ui/src/app.js`'s
+  `finishListening()`) — this is specifically about the question-answering turn.
+- Wake-word activation — say "Hey Bro" to start listening, the same interaction shape as
+  "Hey Siri"/"Hey Google" — instead of requiring a tap to arm the mic. The obvious
+  precondition for anything actually hands-free/screen-free.

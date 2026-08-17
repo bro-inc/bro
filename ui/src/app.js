@@ -185,10 +185,11 @@ let bubbleTypeToken = 0;
 function typeBubble(text) {
   // Every bit of text the assistant ever shows the user (question / confirmation / final result)
   // passes through here — single choke point, so this is the one place that needs instrumenting
-  // to get it into Xcode's console. BroBackground.log is a no-op-if-rejected fire-and-forget: on
-  // iOS it print()s (see BroBackgroundPlugin.swift's `log`), on Android/web it just rejects
-  // silently since neither implements the method.
-  BroBackground.log({ message: text }).catch(() => {});
+  // to get it into Xcode's console. Turns out Capacitor already bridges plain console.log to
+  // Xcode's console on its own (confirmed directly — the [stt] debug lines from remoteLog() show
+  // up there with a "⚡️ [log] -" prefix), despite this file's own stale comment elsewhere
+  // claiming otherwise. So no native plugin round trip needed here — plain console.log does it.
+  console.log(`[Bro says] ${text}`);
 
   const token = ++bubbleTypeToken;
   speechBubble.classList.remove('hidden');

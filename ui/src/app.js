@@ -183,6 +183,13 @@ function speak(text) {
 let bubbleTypeToken = 0;
 
 function typeBubble(text) {
+  // Every bit of text the assistant ever shows the user (question / confirmation / final result)
+  // passes through here — single choke point, so this is the one place that needs instrumenting
+  // to get it into Xcode's console. BroBackground.log is a no-op-if-rejected fire-and-forget: on
+  // iOS it print()s (see BroBackgroundPlugin.swift's `log`), on Android/web it just rejects
+  // silently since neither implements the method.
+  BroBackground.log({ message: text }).catch(() => {});
+
   const token = ++bubbleTypeToken;
   speechBubble.classList.remove('hidden');
   speechBubbleText.textContent = '';

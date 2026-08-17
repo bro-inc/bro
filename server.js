@@ -216,8 +216,13 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // interim_results streams partial transcripts as they firm up — that's what drives the
   // word-by-word live render; smart_format/punctuate clean up the final line. encoding/sample_rate
   // are only present for raw-PCM clients (BroBackgroundService.kt) — omitted entirely for
-  // container-format clients (the web mic), same URL as before for them.
-  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true";
+  // container-format clients (the web mic), same URL as before for them. endpointing=10000 makes
+  // speech_final wait for 10s of silence instead of Deepgram's default (~10ms) — the only
+  // consumer of speech_final left is BroBackgroundService's native ask_questions/confirm_action/
+  // wake-word listen loop (iOS + Android); the web mic's own dictation UI ignores speech_final
+  // entirely now (see app.js's finishListening() comment) so this only affects that hands-free
+  // path, which is exactly where a "let me think" pause shouldn't get cut off — see project.md.
+  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=10000";
   if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });

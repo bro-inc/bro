@@ -42,6 +42,11 @@ final class WakeWordDetector {
   private let featureBufferCap = 120  // ~10s, matches openWakeWord's feature_buffer_max_len
   private var chunksProcessed = 0   // warm-up counter — mirrors "zero predictions for first 5 frames"
   private var pending: [Int16] = [] // leftover samples smaller than one full chunk
+  // Score can stay above threshold for several consecutive 80ms chunks while the phrase is being
+  // said — without this, onTrigger would fire repeatedly for one utterance before stop() (called
+  // async, on the main queue, from the trigger handler) actually tears the tap down. Cleared by
+  // start(), so the very next start()/stop() cycle re-arms it.
+  private var hasTriggered = false
 
   /// Called (on the main queue) whenever a chunk's score crosses `threshold`.
   var onTrigger: ((Float) -> Void)?
@@ -70,6 +75,7 @@ final class WakeWordDetector {
     featureBuffer = []
     chunksProcessed = 0
     pending = []
+    hasTriggered = false
 
     let session = AVAudioSession.sharedInstance()
     try session.setCategory(.record, mode: .measurement, options: [.mixWithOthers])
@@ -180,7 +186,8 @@ final class WakeWordDetector {
     let featureSlice = Array(featureBuffer.suffix(embedWindow))
     guard let score = runWakeword(featureSlice) else { return }
 
-    if score > threshold {
+    if score > threshold && !hasTriggered {
+      hasTriggered = true
       DispatchQueue.main.async { [weak self] in
         self?.onTrigger?(score)
       }

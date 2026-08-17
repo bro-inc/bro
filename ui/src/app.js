@@ -13,8 +13,11 @@ const BroBackground = registerPlugin("BroBackground");
 
 // Native on-device wake-word detection (iOS only for now — see ui/ios/App/App/WakeWordDetector.swift).
 // Currently listens for "hey jarvis" as a stand-in for "hey bro" (that needs a real trained
-// model — see project.md); same handoff either way: a "wake" event means jump straight into
-// startListening() below without the user tapping the mic button first. No Android
+// model — see project.md). On trigger, WakeWordPlugin.swift hands off entirely natively to
+// BroBackgroundService.startFromWake() — speaks, listens, and starts the task over the bridge
+// socket itself, with no JS involved, so it works with the screen off/app backgrounded, not just
+// foregrounded. The 'wake' event below (see the addListener call further down) is only a
+// best-effort UI hook for whenever the app happens to be open when it fires. No Android
 // implementation yet, so WakeWord.start() below just silently does nothing there.
 const WakeWord = registerPlugin("WakeWord");
 
@@ -119,8 +122,10 @@ function enterApp(sessionToken) {
   connectBridge(sessionToken);
   checkPendingBackgroundRequest();
   // Arms hands-free activation for the whole session — no native impl on Android yet, so this
-  // just silently no-ops there (see the WakeWord registerPlugin comment above).
-  WakeWord.start().catch((e) => console.warn('[wakeword] unavailable', e));
+  // just silently no-ops there (see the WakeWord registerPlugin comment above). token/apiBase are
+  // captured natively for reuse on every future trigger, not just this call — see
+  // WakeWordPlugin.swift.
+  WakeWord.start({ token: sessionToken, apiBase: API_BASE }).catch((e) => console.warn('[wakeword] unavailable', e));
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -1124,14 +1129,12 @@ BroBackground.addListener('taskFinished', (msg) => {
 
 // --- Wake-word activation (iOS) ---------------------------------------------------------------
 // Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see
-// project.md). Reuses the exact same startListening()/dictation flow the mic button already
-// drives — the wake word is just an alternate way to arm it, not a separate code path. Guarded
-// against firing mid-conversation (already listening) or while the input's disabled (a task is
-// running and not waiting on an answer) so it can't steal focus from something already happening.
+// project.md) — but by the time this listener runs, BroBackgroundService.startFromWake() has
+// already spoken, listened, and started the task natively (see WakeWordPlugin.swift); this fires
+// purely as a best-effort UI hook for whenever the app happens to be foregrounded when it
+// happens, and nothing about the actual task depends on it running.
 WakeWord.addListener('wake', ({ score }) => {
   console.log(`[wakeword] triggered (score=${score})`);
-  if (listening || askInput.disabled) return;
-  startListening();
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

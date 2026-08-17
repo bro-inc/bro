@@ -51,6 +51,11 @@ final class BroBackgroundService: NSObject {
     self.apiBase = apiBase
     shuttingDown = false
 
+    // Only one AVAudioEngine can own the mic at a time — release WakeWordDetector's tap before
+    // grabbing the session ourselves. Harmless no-op if it wasn't running (e.g. a task started
+    // from the mic button, not a wake word).
+    WakeWordDetector.shared.stop()
+
     do {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
@@ -68,6 +73,36 @@ final class BroBackgroundService: NSObject {
     bridgeTask = nil
     stopListening()
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    // Hand the mic back for the next "Hey Bro" — whether this task started from the wake word or
+    // the mic button, listening for the next one resumes the moment this one's done.
+    try? WakeWordDetector.shared.start()
+  }
+
+  // MARK: - Wake-word handoff
+
+  /// Called by WakeWordPlugin the instant WakeWordDetector fires — entirely native, no JS round
+  /// trip, so it works with the app backgrounded/screen off, not just foregrounded (a WKWebView
+  /// that's actually suspended can't be relied on to run a JS listener promptly, or at all). Opens
+  /// the bridge socket via the normal start(), asks what's up, and sends whatever's heard as a
+  /// fresh start_task over that same socket — from there it's a completely normal task, so every
+  /// ask_questions/confirm_action/task_done handler above already applies unchanged.
+  func startFromWake(token: String, apiBase: String) {
+    start(token: token, apiBase: apiBase)
+    speakThenListen("Yeah?") { [weak self] transcript in
+      guard let self else { return }
+      let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else {
+        self.speak("Didn't catch that.") { self.stop() }
+        return
+      }
+      self.sendStartTask(trimmed)
+    }
+  }
+
+  private func sendStartTask(_ prompt: String) {
+    guard let data = try? JSONSerialization.data(withJSONObject: ["type": "start_task", "prompt": prompt]),
+          let text = String(data: data, encoding: .utf8) else { return }
+    bridgeTask?.send(.string(text)) { _ in }
   }
 
   // MARK: - Bridge websocket
@@ -210,14 +245,16 @@ final class BroBackgroundService: NSObject {
 
   // MARK: - Speak (TTS) + listen (AVAudioEngine -> /stt)
 
-  private func speak(_ text: String) {
-    let utterance = AVSpeechUtterance(string: text)
-    synthesizer.speak(utterance)
+  /// `then` (if given) fires via the delegate once speech actually finishes, not immediately —
+  /// deactivating the audio session (e.g. in stop()) while an utterance is still mid-playback
+  /// would cut it off.
+  private func speak(_ text: String, then completion: (() -> Void)? = nil) {
+    if let completion { pendingSpeechCompletion = completion }
+    synthesizer.speak(AVSpeechUtterance(string: text))
   }
 
   private func speakThenListen(_ text: String, onResult: @escaping (String) -> Void) {
-    pendingSpeechCompletion = { [weak self] in self?.startListening(onResult: onResult) }
-    synthesizer.speak(AVSpeechUtterance(string: text))
+    speak(text) { [weak self] in self?.startListening(onResult: onResult) }
   }
 
   private func startListening(onResult: @escaping (String) -> Void) {
@@ -305,8 +342,11 @@ final class BroBackgroundService: NSObject {
       return
     }
 
-    // Safety net — never listen forever if endpointing never fires (e.g. total silence).
-    DispatchQueue.main.asyncAfter(deadline: .now() + 15) { stopAndReport() }
+    // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
+    // clear server.js's 10s endpointing wait with real room left for actual speech before it, not
+    // just barely exceed the pause itself — 15s was fine against the old ~10ms default but would
+    // now cut someone off mid-thought right as a legitimate pause was about to finalize.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { stopAndReport() }
   }
 
   private func stopListening() {

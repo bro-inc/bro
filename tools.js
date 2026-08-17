@@ -8,6 +8,11 @@ import Browserbase from "@browserbasehq/sdk";
 const execFileAsync = promisify(execFile);
 
 const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
+// Not committed to git (.gitignore excludes snapshots/*.txt and there's no placeholder
+// file for the dir itself), so a fresh clone/deploy — e.g. Railway — has no snapshots/
+// folder on disk until something creates it. Do that here at import time rather than
+// assuming it already exists, or every write fails with ENOENT ("no file on device").
+fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
 const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });

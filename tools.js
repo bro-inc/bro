@@ -225,7 +225,7 @@ async function resolvePage(taskId, userId) {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
       browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
-      timeout: 900, // seconds (15 min)
+      timeout: Number(process.env.BROWSERBASE_SESSION_TIMEOUT || 300), // seconds; defaults to 5 min
     });
     sessionIds.set(taskId, session.id);
     browser = await chromium.connectOverCDP(session.connectUrl);

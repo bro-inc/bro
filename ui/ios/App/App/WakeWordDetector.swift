@@ -123,6 +123,7 @@ final class WakeWordDetector {
     engine.prepare()
     try engine.start()
     isRunning = true
+    NSLog("[WakeWordDetector] started — listening for wake word")
   }
 
   func stop() {
@@ -136,6 +137,7 @@ final class WakeWordDetector {
     wakewordSession = nil
     ortEnv = nil
     isRunning = false
+    NSLog("[WakeWordDetector] stopped")
   }
 
   // MARK: - Chunking
@@ -185,6 +187,12 @@ final class WakeWordDetector {
 
     let featureSlice = Array(featureBuffer.suffix(embedWindow))
     guard let score = runWakeword(featureSlice) else { return }
+
+    // Heartbeat so "is it actually listening" is answerable from the console without waiting on
+    // a real trigger — every ~2s (25 chunks * 80ms), not every chunk, to keep this readable.
+    if chunksProcessed % 25 == 0 {
+      NSLog("[WakeWordDetector] listening — score=\(score)")
+    }
 
     if score > threshold && !hasTriggered {
       hasTriggered = true

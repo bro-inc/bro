@@ -47,6 +47,7 @@ final class BroBackgroundService: NSObject {
   // MARK: - Lifecycle (called by BroBackgroundPlugin)
 
   func start(token: String, apiBase: String) {
+    NSLog("[BroBackground] start() — apiBase=\(apiBase)")
     self.token = token
     self.apiBase = apiBase
     shuttingDown = false
@@ -68,6 +69,7 @@ final class BroBackgroundService: NSObject {
   }
 
   func stop() {
+    NSLog("[BroBackground] stop() — task ending, handing mic back to wake-word detector")
     shuttingDown = true
     bridgeTask?.cancel(with: .normalClosure, reason: nil)
     bridgeTask = nil
@@ -75,7 +77,11 @@ final class BroBackgroundService: NSObject {
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     // Hand the mic back for the next "Hey Bro" — whether this task started from the wake word or
     // the mic button, listening for the next one resumes the moment this one's done.
-    try? WakeWordDetector.shared.start()
+    do {
+      try WakeWordDetector.shared.start()
+    } catch {
+      NSLog("[BroBackground] failed to restart wake-word detector after stop(): \(error)")
+    }
   }
 
   // MARK: - Wake-word handoff
@@ -87,6 +93,7 @@ final class BroBackgroundService: NSObject {
   /// fresh start_task over that same socket — from there it's a completely normal task, so every
   /// ask_questions/confirm_action/task_done handler above already applies unchanged.
   func startFromWake(token: String, apiBase: String) {
+    NSLog("[BroBackground] startFromWake() — wake word fired, handing off from WakeWordDetector")
     start(token: token, apiBase: apiBase)
     speakThenListen("Yeah?") { [weak self] transcript in
       guard let self else { return }
@@ -109,7 +116,11 @@ final class BroBackgroundService: NSObject {
 
   private func connectBridge() {
     let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
-    guard let url = URL(string: "\(wsBase)/bridge?token=\(token)") else { return }
+    guard let url = URL(string: "\(wsBase)/bridge?token=\(token)") else {
+      NSLog("[BroBackground] connectBridge() — could not build a valid /bridge URL from apiBase=\(apiBase)")
+      return
+    }
+    NSLog("[BroBackground] connecting bridge socket to \(url)")
     let task = urlSession.webSocketTask(with: url)
     bridgeTask = task
     task.resume()
@@ -124,10 +135,13 @@ final class BroBackgroundService: NSObject {
       case .success(let message):
         if case .string(let text) = message { self.handleBridgeMessage(text) }
         self.receiveBridgeMessage()
-      case .failure:
+      case .failure(let error):
         // Mirrors app.js's own reconnect-on-close logic, just native. shuttingDown guards
         // against reconnecting after an intentional stop() from the plugin.
-        if !self.shuttingDown {
+        if self.shuttingDown {
+          NSLog("[BroBackground] bridge socket closed (shutting down, no reconnect)")
+        } else {
+          NSLog("[BroBackground] bridge socket dropped (\(error)) — reconnecting in 2s")
           DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             if !self.shuttingDown { self.connectBridge() }
           }
@@ -153,6 +167,7 @@ final class BroBackgroundService: NSObject {
 
     guard let id = msg["id"] as? String else {
       let type = msg["type"] as? String
+      NSLog("[BroBackground] bridge message: type=\(type ?? "?") (no id)")
       if type == "task_done" || type == "task_error" {
         BroBackgroundPlugin.forwardRaw(event: "taskFinished", jsonText: text)
         stop()
@@ -162,6 +177,7 @@ final class BroBackgroundService: NSObject {
 
     let type = msg["type"] as? String ?? ""
     let payload = msg["payload"] as? [String: Any] ?? [:]
+    NSLog("[BroBackground] bridge message: type=\(type) id=\(id)")
 
     switch type {
     case "ask_questions": handleAskQuestions(id: id, payload: payload)
@@ -200,9 +216,12 @@ final class BroBackgroundService: NSObject {
     let prompt = walletPrompt(for: type)
     speak(prompt)
     let delivered = BroBackgroundPlugin.forwardBridgeMessage(id: id, type: type, payload: payload)
-    if !delivered {
+    if delivered {
+      NSLog("[BroBackground] wallet message (\(type)) delivered live to foregrounded app")
+    } else {
       // No JS listener attached (app not open) — cache it so app.js's consumePendingRequest()
       // picks it back up the moment the app opens, and let the notification carry the rest.
+      NSLog("[BroBackground] wallet message (\(type)) — app not open, caching + notifying")
       cachePendingRequest(id: id, type: type, payload: payload)
       showNeedsAttentionNotification(prompt)
     }

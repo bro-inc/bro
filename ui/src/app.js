@@ -125,7 +125,9 @@ function enterApp(sessionToken) {
   // just silently no-ops there (see the WakeWord registerPlugin comment above). token/apiBase are
   // captured natively for reuse on every future trigger, not just this call — see
   // WakeWordPlugin.swift.
-  WakeWord.start({ token: sessionToken, apiBase: API_BASE }).catch((e) => console.warn('[wakeword] unavailable', e));
+  WakeWord.start({ token: sessionToken, apiBase: API_BASE })
+    .then(() => console.log('[wakeword] detector armed'))
+    .catch((e) => console.warn('[wakeword] unavailable', e));
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -516,13 +518,15 @@ function startTask(prompt) {
   // stops this socket's own close handler from racing the handoff and reconnecting on top of it.
   suspendReconnect = true;
   socket.close();
-  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE }).catch((e) => {
-    // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
-    // the app still works, just without the hands-free background loop.
-    console.warn('[bro-background] unavailable, staying on direct socket', e);
-    suspendReconnect = false;
-    connectBridge(currentSessionToken);
-  });
+  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
+    .then(() => console.log('[bro-background] running — bridge handed off for hands-free task'))
+    .catch((e) => {
+      // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
+      // the app still works, just without the hands-free background loop.
+      console.warn('[bro-background] unavailable, staying on direct socket', e);
+      suspendReconnect = false;
+      connectBridge(currentSessionToken);
+    });
 }
 
 async function showTransient(text) {

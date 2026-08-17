@@ -43,6 +43,17 @@ export function hasSocket(userId) {
   return sockets.has(userId);
 }
 
+// Returns whichever connection is *currently* live for this user, not necessarily the one that
+// was live when some earlier async operation (e.g. runTask) started. server.js needs this for the
+// task_done/task_error notification specifically: startTask() in app.js closes the connection
+// that sent start_task and hands off to a new one (BroBackgroundService on Android, a reconnected
+// direct socket on iOS/fallback) almost immediately, well before a real runTask() finishes — so a
+// closure over the original ws is stale by the time the result is ready. Looking it up fresh here
+// is the same trick the wallet/question requests above already rely on via setSocket().
+export function getSocket(userId) {
+  return sockets.get(userId);
+}
+
 // Every UI round trip funnels through here: push { id, type, payload } down this user's socket,
 // park a resolver keyed by id, return the promise. No timeout — these all gate a real user action
 // (tap, dictate, type), which has no natural deadline; a task that's actually waiting on one of

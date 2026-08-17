@@ -15,7 +15,7 @@
 //                        shouldn't get free use of the Deepgram key either.
 import { createServer } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
-import { setSocket } from "./bridge.js";
+import { setSocket, getSocket } from "./bridge.js";
 import { runTask } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
@@ -180,9 +180,23 @@ bridgeWss.on("connection", (ws, userId) => {
     }
     if (msg.type !== "start_task") return; // everything else is a bridge reply — bridge.js's own listener handles it
 
+    // Deliberately NOT closing over `ws` for the completion notification below — startTask() in
+    // app.js closes this exact connection and hands off to a new one (BroBackgroundService on
+    // Android, a reconnected direct socket on iOS/fallback) within milliseconds of sending
+    // start_task, long before a real runTask() finishes. Sending on the stale `ws` here would
+    // silently no-op forever (readyState never OPEN again), leaving the app stuck on "Bro is
+    // working…" with no error surfaced. getSocket(userId) re-resolves to whichever connection is
+    // actually current when the result is ready — same mechanism setSocket()/request() already
+    // use for wallet/question prompts mid-task.
     runTask(userId, msg.prompt)
-      .then((result) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "task_done", result })))
-      .catch((e) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "task_error", error: String(e.message ?? e) })));
+      .then((result) => {
+        const current = getSocket(userId);
+        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "task_done", result }));
+      })
+      .catch((e) => {
+        const current = getSocket(userId);
+        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "task_error", error: String(e.message ?? e) }));
+      });
   });
 
   ws.on("close", () => console.log(`[server] app disconnected (${userId})`));

@@ -126,8 +126,8 @@ function enterApp(sessionToken) {
   // captured natively for reuse on every future trigger, not just this call — see
   // WakeWordPlugin.swift.
   WakeWord.start({ token: sessionToken, apiBase: API_BASE })
-    .then(() => console.log('[wakeword] detector armed'))
-    .catch((e) => console.warn('[wakeword] unavailable', e));
+    .then(() => remoteLog('[wakeword] detector armed'))
+    .catch((e) => remoteLog(`[wakeword] unavailable: ${e}`));
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -519,11 +519,11 @@ function startTask(prompt) {
   suspendReconnect = true;
   socket.close();
   BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
-    .then(() => console.log('[bro-background] running — bridge handed off for hands-free task'))
+    .then(() => remoteLog('[bro-background] running — bridge handed off for hands-free task'))
     .catch((e) => {
       // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
       // the app still works, just without the hands-free background loop.
-      console.warn('[bro-background] unavailable, staying on direct socket', e);
+      remoteLog(`[bro-background] unavailable, staying on direct socket: ${e}`);
       suspendReconnect = false;
       connectBridge(currentSessionToken);
     });
@@ -1084,7 +1084,7 @@ const HANDLERS = {
 function connectBridge(sessionToken) {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   socket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
-  socket.addEventListener('open', () => console.log('[bridge] connected'));
+  socket.addEventListener('open', () => remoteLog('[bridge] connected'));
   socket.addEventListener('close', () => { if (!suspendReconnect) setTimeout(() => connectBridge(sessionToken), 2000); });
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
@@ -1138,7 +1138,7 @@ BroBackground.addListener('taskFinished', (msg) => {
 // purely as a best-effort UI hook for whenever the app happens to be foregrounded when it
 // happens, and nothing about the actual task depends on it running.
 WakeWord.addListener('wake', ({ score }) => {
-  console.log(`[wakeword] triggered (score=${score})`);
+  remoteLog(`[wakeword] triggered (score=${score})`);
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

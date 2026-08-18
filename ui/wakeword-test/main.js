@@ -25,6 +25,12 @@ const scoreEl = document.getElementById("score");
 const barFillEl = document.getElementById("barFill");
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
+const apiBaseEl = document.getElementById("apiBase");
+const statusEl = document.getElementById("status");
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
 
 function log(msg) {
   const line = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
@@ -144,6 +150,7 @@ async function processChunk(chunk /* Float32Array len CHUNK_SIZE, Int16-scaled *
   if (score > THRESHOLD && !hasTriggered) {
     hasTriggered = true;
     log(`*** TRIGGERED *** score=${score.toFixed(4)}`);
+    onWakeTriggered();
   }
 }
 
@@ -155,17 +162,23 @@ function feed(samples /* Float32Array, Int16-scaled */) {
   }
 }
 
-async function start() {
-  startBtn.disabled = true;
-  await loadModels();
+let apiBase = "";
+let sessionToken = null;
 
+async function getDevToken() {
+  const res = await fetch(`${apiBase}/auth/dev`, { method: "POST" });
+  if (!res.ok) throw new Error(`/auth/dev -> ${res.status} (is ALLOW_DEV_LOGIN=1 set on that server?)`);
+  const { sessionToken: token } = await res.json();
+  return token;
+}
+
+async function startWakeWordCapture() {
   rawBuffer = [];
   melBuffer = new Array(MEL_WINDOW).fill(null).map(() => new Array(MEL_BINS).fill(1.0)); // matches Swift's init
   featureBuffer = [];
   pending = [];
   chunksProcessed = 0;
   hasTriggered = false;
-  firstChunkLogged = false;
 
   micStream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
@@ -187,18 +200,208 @@ async function start() {
   processorNode.connect(audioCtx.destination); // required by some browsers to keep the node alive; silent (no gain change to output)
 
   log(`mic started — audioCtx.sampleRate=${audioCtx.sampleRate}`);
-  stopBtn.disabled = false;
+  setStatus("listening for “Hey Jarvis”");
 }
 
-function stop() {
+function stopWakeWordCapture() {
   processorNode?.disconnect();
   sourceNode?.disconnect();
   micStream?.getTracks().forEach((t) => t.stop());
   audioCtx?.close();
+  processorNode = sourceNode = audioCtx = micStream = null;
+}
+
+async function start() {
+  startBtn.disabled = true;
+  apiBase = apiBaseEl.value.trim().replace(/\/$/, "");
+  apiBaseEl.disabled = true;
+
+  sessionToken = await getDevToken();
+  log(`got dev session token from ${apiBase}`);
+
+  await loadModels();
+  firstChunkLogged = false;
+  await startWakeWordCapture();
+  stopBtn.disabled = false;
+}
+
+function stop() {
+  stopWakeWordCapture();
+  closeBridge();
   startBtn.disabled = false;
   stopBtn.disabled = true;
+  setStatus("idle");
   log("stopped");
 }
 
 startBtn.addEventListener("click", () => start().catch((e) => log(`ERROR: ${e.stack || e}`)));
 stopBtn.addEventListener("click", stop);
+
+// ------------------------------------------------------------------------------------------
+// Voice pipeline — mirrors BroBackgroundService.swift's startFromWake() -> speakThenListen()
+// -> /bridge start_task -> ask_questions/confirm_action loop -> task_done, then re-arms the
+// wake-word detector exactly like BroBackgroundService.stop() does.
+// ------------------------------------------------------------------------------------------
+
+function speak(text) {
+  return new Promise((resolve) => {
+    log(`[speak] "${text}"`);
+    setStatus(`speaking: "${text}"`);
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.onend = resolve;
+    utterance.onerror = resolve;
+    window.speechSynthesis.speak(utterance);
+  });
+}
+
+// One-shot listen: opens /stt (browser MediaRecorder path — same one ui/src/app.js's
+// startListening() uses, Deepgram auto-detects the audio/mp4 container), collects a final
+// transcript, and resolves once Deepgram reports speech_final (a detected pause) or a 15s
+// safety-net timeout fires — same role as BroBackgroundService's DispatchQueue timeout.
+function listen() {
+  return new Promise(async (resolve) => {
+    setStatus("listening for your answer…");
+    let listenStream;
+    try {
+      listenStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      log(`[stt] mic permission denied: ${e}`);
+      resolve("");
+      return;
+    }
+
+    const wsBase = apiBase.replace(/^http/, "ws");
+    const sttSocket = new WebSocket(`${wsBase}/stt?token=${encodeURIComponent(sessionToken)}`);
+    let finalTranscript = "";
+    let mediaRecorder;
+    let done = false;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(safetyTimer);
+      if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+      listenStream.getTracks().forEach((t) => t.stop());
+      if (sttSocket.readyState === WebSocket.OPEN) sttSocket.close();
+      log(`[stt] final transcript: "${finalTranscript}"`);
+      resolve(finalTranscript.trim());
+    };
+
+    const safetyTimer = setTimeout(finish, 15000);
+
+    sttSocket.addEventListener("open", () => {
+      log("[stt] socket open");
+      mediaRecorder = new MediaRecorder(listenStream, { mimeType: "audio/webm" });
+      mediaRecorder.addEventListener("dataavailable", (e) => {
+        if (e.data.size > 0 && sttSocket.readyState === WebSocket.OPEN) sttSocket.send(e.data);
+      });
+      mediaRecorder.start(250);
+    });
+
+    sttSocket.addEventListener("message", (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+      if (msg.type === "error") {
+        log(`[stt] error: ${msg.error}`);
+        finish();
+        return;
+      }
+      const transcript = msg.channel?.alternatives?.[0]?.transcript;
+      if (transcript === undefined) return;
+      if (transcript) log(`[stt] ${msg.is_final ? "final" : "interim"}: "${transcript}"`);
+      if (msg.is_final && transcript) {
+        finalTranscript = finalTranscript ? `${finalTranscript} ${transcript}` : transcript;
+      }
+      if (msg.speech_final) finish();
+    });
+
+    sttSocket.addEventListener("error", () => { log("[stt] socket error"); finish(); });
+    sttSocket.addEventListener("close", () => finish());
+  });
+}
+
+let bridgeSocket = null;
+
+function closeBridge() {
+  if (bridgeSocket) { bridgeSocket.close(); bridgeSocket = null; }
+}
+
+function sendBridge(obj) {
+  if (bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) bridgeSocket.send(JSON.stringify(obj));
+}
+
+function connectBridgeAndSendTask(prompt) {
+  const wsBase = apiBase.replace(/^http/, "ws");
+  bridgeSocket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
+  bridgeSocket.addEventListener("open", () => {
+    log("[bridge] connected");
+    sendBridge({ type: "start_task", prompt });
+    setStatus(`task running: "${prompt}"`);
+  });
+  bridgeSocket.addEventListener("message", async (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    await handleBridgeMessage(msg);
+  });
+  bridgeSocket.addEventListener("close", () => log("[bridge] closed"));
+  bridgeSocket.addEventListener("error", () => log("[bridge] socket error"));
+}
+
+async function handleBridgeMessage(msg) {
+  if (!msg.id) {
+    if (msg.type === "task_done") {
+      log(`[bridge] task_done: ${JSON.stringify(msg.result)}`);
+      await onTaskFinished();
+    } else if (msg.type === "task_error") {
+      log(`[bridge] task_error: ${msg.error}`);
+      await onTaskFinished();
+    }
+    return;
+  }
+
+  log(`[bridge] message: type=${msg.type} id=${msg.id}`);
+  const payload = msg.payload || {};
+
+  if (msg.type === "ask_questions") {
+    const questions = payload.questions || [];
+    const spoken = questions.join(". ") || "I have a question for you.";
+    await speak(spoken);
+    const transcript = await listen();
+    const answers = questions.length ? questions.map(() => transcript) : [transcript];
+    sendBridge({ id: msg.id, payload: { answers } });
+    return;
+  }
+
+  if (msg.type === "confirm_action") {
+    await speak(`${payload.summary || ""}. Say yes or no.`);
+    const transcript = (await listen()).toLowerCase();
+    const yes = /\b(yes|yeah|yep|sure|confirm|go ahead|do it|okay)\b/.test(transcript);
+    const no = /\b(no|nope|cancel|don't|stop)\b/.test(transcript);
+    sendBridge({ id: msg.id, payload: { value: yes && !no } });
+    return;
+  }
+
+  // wallet_*/unlock_phone need real UI this harness doesn't have — log and leave unanswered
+  // rather than pretending to handle it, same as this harness has no wallet sheets to render.
+  await speak("I need you in the real app for that one.");
+  log(`[bridge] no handler for "${msg.type}" in this harness — leaving it unanswered`);
+}
+
+async function onTaskFinished() {
+  closeBridge();
+  setStatus("re-arming wake-word detector…");
+  firstChunkLogged = false;
+  await startWakeWordCapture();
+}
+
+async function onWakeTriggered() {
+  stopWakeWordCapture(); // only one mic owner at a time, same as BroBackgroundService.start()
+  await speak("Yeah?");
+  const prompt = await listen();
+  if (!prompt) {
+    await speak("Didn't catch that.");
+    await startWakeWordCapture();
+    return;
+  }
+  connectBridgeAndSendTask(prompt);
+}

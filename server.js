@@ -16,7 +16,7 @@
 import { createServer } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { runTask } from "./agent.js";
+import { runTask, judgeModel, judgeModelName } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
@@ -142,6 +142,67 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
+  // Mid-listening "was that actually directed at me" judgment call — see project.md. Called after
+  // every ~5s pause Deepgram's endpointing detects, not on a fixed schedule. The instant a pause's
+  // content comes back "directed": true, the caller acts on it immediately — this route has no
+  // memory of its own between calls, so the client always sends the full transcript-so-far, not
+  // just the newest segment.
+  if (pathname === "/judge-listening" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/judge-listening" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(async ({ token, taskPrompt, transcriptSoFar }) => {
+        if (!verifySessionToken(token)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const completion = await judgeModel.chat.completions.create({
+          model: judgeModelName,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are deciding whether something a person just said, while talking near a voice assistant, was " +
+                "actually meant for the assistant — or clearly just background noise/them talking to someone else " +
+                "nearby (they may have gotten briefly interrupted mid-conversation with the assistant). You're given " +
+                "the request that started this listening session and the full transcript picked up so far, in " +
+                "order. The person just paused for about 5 seconds. The instant something directed at the " +
+                "assistant comes through, it acts on it immediately — so only mark \"directed\": true once the " +
+                "content genuinely reads as addressed to/intended for the assistant, not merely plausible-sounding " +
+                "words. Respond with only a JSON object: {\"directed\": boolean, \"reason\": \"short string\"}.",
+            },
+            {
+              role: "user",
+              content: `Request that started this listening session: ${JSON.stringify(taskPrompt || "")}\n\nTranscript so far:\n${transcriptSoFar || ""}`,
+            },
+          ],
+        });
+        const raw = completion.choices[0]?.message?.content ?? "{}";
+        let judgment;
+        try {
+          judgment = JSON.parse(raw);
+        } catch {
+          judgment = { directed: true, reason: "judge model returned unparseable output — defaulting to directed so the app doesn't hang" };
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(judgment));
+      })
+      .catch((e) => {
+        console.error("[judge-listening] error:", e);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ directed: true, reason: `error: ${e.message ?? e}` }));
+      });
+    return;
+  }
+
   res.writeHead(404);
   res.end();
 });
@@ -216,13 +277,17 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // interim_results streams partial transcripts as they firm up — that's what drives the
   // word-by-word live render; smart_format/punctuate clean up the final line. encoding/sample_rate
   // are only present for raw-PCM clients (BroBackgroundService.kt) — omitted entirely for
-  // container-format clients (the web mic), same URL as before for them. endpointing=10000 makes
-  // speech_final wait for 10s of silence instead of Deepgram's default (~10ms) — the only
-  // consumer of speech_final left is BroBackgroundService's native ask_questions/confirm_action/
-  // wake-word listen loop (iOS + Android); the web mic's own dictation UI ignores speech_final
-  // entirely now (see app.js's finishListening() comment) so this only affects that hands-free
-  // path, which is exactly where a "let me think" pause shouldn't get cut off — see project.md.
-  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=10000";
+  // container-format clients (the web mic), same URL as before for them. endpointing=5000 makes
+  // speech_final wait for 5s of silence instead of Deepgram's default (~10ms) — the only
+  // consumer of speech_final left is the hands-free ask_questions/confirm_action/wake-word listen
+  // loop (iOS + Android + this web test harness); the web mic's own dictation UI ignores
+  // speech_final entirely now (see app.js's finishListening() comment) so this only affects that
+  // hands-free path. A pause no longer ends listening by itself — it just triggers a
+  // /judge-listening call (see that route above) that decides whether the person's actually done
+  // or just paused mid-thought/got briefly interrupted, so 5s (vs the old 10s, tuned back when a
+  // raw pause WAS the end-of-listening signal) is deliberately snappier now that a bad guess here
+  // just costs one more judge round trip instead of cutting someone off outright.
+  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=5000";
   if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });

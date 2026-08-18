@@ -418,6 +418,12 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// Reused by server.js's /judge-listening — the same cheap/fast model (deepseek-v4-flash by
+// default) already configured here, so the mid-conversation "are they still talking to me"
+// judgment call doesn't need its own separate API key/client setup.
+export const judgeModel = llm;
+export const judgeModelName = provider.model;
+
 const tools = [
   {
     type: "function",

@@ -254,13 +254,41 @@ function speak(text) {
   });
 }
 
-// One-shot listen: opens /stt (browser MediaRecorder path — same one ui/src/app.js's
-// startListening() uses, Deepgram auto-detects the audio/mp4 container), collects a final
-// transcript, and resolves once Deepgram reports speech_final (a detected pause) or a 15s
-// safety-net timeout fires — same role as BroBackgroundService's DispatchQueue timeout.
-function listen() {
+// Calls server.js's /judge-listening (deepseek-v4-flash) to decide whether what was just said
+// (transcriptSoFar) was actually directed at the assistant, or just background/talking to someone
+// else nearby — see project.md. Fails open (directed: true) on any error/timeout so a flaky call
+// can't strand the app listening forever.
+async function judgeListening(taskPrompt, transcriptSoFar) {
+  try {
+    const res = await fetch(`${apiBase}/judge-listening`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: sessionToken, taskPrompt, transcriptSoFar }),
+    });
+    if (!res.ok) throw new Error(`-> ${res.status}`);
+    return await res.json();
+  } catch (e) {
+    log(`[judge] call failed (${e}) — defaulting to directed`);
+    return { directed: true, reason: "judge call failed" };
+  }
+}
+
+// Continuous listen: opens /stt (browser MediaRecorder path — same one ui/src/app.js's
+// startListening() uses, Deepgram auto-detects the audio/mp4 container) and keeps it open across
+// MULTIPLE pauses, not just the first one. Every ~5s pause (server.js's endpointing) fires a
+// speech_final, which triggers one /judge-listening call on everything heard since the last time
+// it finalized: the instant that comes back "directed": true, this resolves immediately and acts
+// on it — no waiting for the person to sound "finished." A pause judged NOT directed (background
+// chatter, talking to someone else nearby) is simply discarded and listening continues.
+// `taskPrompt` is the request/context this listening session is under — same string for every
+// judge call across the whole session, not re-derived each time.
+//
+// Gives up only after 30s pass with nothing judged "directed" — a not-directed pause does NOT
+// reset that timer, so idle side-conversation can't keep this listening forever, but it also
+// doesn't end the session outright the way a raw pause used to.
+function listen(taskPrompt) {
   return new Promise(async (resolve) => {
-    setStatus("listening for your answer…");
+    setStatus("listening…");
     let listenStream;
     try {
       listenStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -272,22 +300,34 @@ function listen() {
 
     const wsBase = apiBase.replace(/^http/, "ws");
     const sttSocket = new WebSocket(`${wsBase}/stt?token=${encodeURIComponent(sessionToken)}`);
-    let finalTranscript = "";
+    let segmentTranscript = ""; // resets after each judged (and discarded) not-directed pause
     let mediaRecorder;
     let done = false;
+    let idleTimer = null;
+    let judging = false; // guards against overlapping judge calls if speech_final fires again mid-call
 
-    const finish = () => {
+    const finish = (result) => {
       if (done) return;
       done = true;
-      clearTimeout(safetyTimer);
+      clearTimeout(idleTimer);
       if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
       listenStream.getTracks().forEach((t) => t.stop());
       if (sttSocket.readyState === WebSocket.OPEN) sttSocket.close();
-      log(`[stt] final transcript: "${finalTranscript}"`);
-      resolve(finalTranscript.trim());
+      log(`[listen] resolved: "${result}"`);
+      resolve(result);
     };
 
-    const safetyTimer = setTimeout(finish, 15000);
+    // (Re)starts the 30s "nothing directed at me" countdown — called once up front, and again
+    // after every pause judged not-directed (so idle chatter keeps pushing the deadline out for
+    // itself, but never actually resets progress toward anything real).
+    const armIdleTimeout = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        log("[listen] 30s with nothing directed at me — giving up");
+        finish("");
+      }, 30000);
+    };
+    armIdleTimeout();
 
     sttSocket.addEventListener("open", () => {
       log("[stt] socket open");
@@ -298,25 +338,40 @@ function listen() {
       mediaRecorder.start(250);
     });
 
-    sttSocket.addEventListener("message", (event) => {
+    sttSocket.addEventListener("message", async (event) => {
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === "error") {
         log(`[stt] error: ${msg.error}`);
-        finish();
+        finish("");
         return;
       }
       const transcript = msg.channel?.alternatives?.[0]?.transcript;
       if (transcript === undefined) return;
       if (transcript) log(`[stt] ${msg.is_final ? "final" : "interim"}: "${transcript}"`);
       if (msg.is_final && transcript) {
-        finalTranscript = finalTranscript ? `${finalTranscript} ${transcript}` : transcript;
+        segmentTranscript = segmentTranscript ? `${segmentTranscript} ${transcript}` : transcript;
       }
-      if (msg.speech_final) finish();
+
+      if (msg.speech_final && !judging && !done && segmentTranscript) {
+        judging = true;
+        setStatus("checking if that was for me…");
+        const judgment = await judgeListening(taskPrompt, segmentTranscript);
+        judging = false;
+        if (done) return; // finished (e.g. idle timeout) while that call was in flight
+        log(`[judge] directed=${judgment.directed} — ${judgment.reason}`);
+        if (judgment.directed) {
+          finish(segmentTranscript.trim());
+        } else {
+          segmentTranscript = ""; // discard — not meant for the assistant
+          armIdleTimeout();
+          setStatus("still listening…");
+        }
+      }
     });
 
-    sttSocket.addEventListener("error", () => { log("[stt] socket error"); finish(); });
-    sttSocket.addEventListener("close", () => finish());
+    sttSocket.addEventListener("error", () => { log("[stt] socket error"); finish(""); });
+    sttSocket.addEventListener("close", () => finish(""));
   });
 }
 
@@ -347,14 +402,23 @@ function connectBridgeAndSendTask(prompt) {
   bridgeSocket.addEventListener("error", () => log("[bridge] socket error"));
 }
 
+function resultToSpeech(result) {
+  if (typeof result === "string") return result;
+  if (result && typeof result === "object") {
+    if (typeof result.message === "string") return result.message;
+    if (typeof result.summary === "string") return result.summary;
+  }
+  return "Done.";
+}
+
 async function handleBridgeMessage(msg) {
   if (!msg.id) {
     if (msg.type === "task_done") {
       log(`[bridge] task_done: ${JSON.stringify(msg.result)}`);
-      await onTaskFinished();
+      await onTaskFinished(resultToSpeech(msg.result));
     } else if (msg.type === "task_error") {
       log(`[bridge] task_error: ${msg.error}`);
-      await onTaskFinished();
+      await onTaskFinished(`Something went wrong: ${msg.error}`);
     }
     return;
   }
@@ -366,15 +430,16 @@ async function handleBridgeMessage(msg) {
     const questions = payload.questions || [];
     const spoken = questions.join(". ") || "I have a question for you.";
     await speak(spoken);
-    const transcript = await listen();
+    const transcript = await listen(spoken);
     const answers = questions.length ? questions.map(() => transcript) : [transcript];
     sendBridge({ id: msg.id, payload: { answers } });
     return;
   }
 
   if (msg.type === "confirm_action") {
-    await speak(`${payload.summary || ""}. Say yes or no.`);
-    const transcript = (await listen()).toLowerCase();
+    const summary = `${payload.summary || ""}. Say yes or no.`;
+    await speak(summary);
+    const transcript = (await listen(summary)).toLowerCase();
     const yes = /\b(yes|yeah|yep|sure|confirm|go ahead|do it|okay)\b/.test(transcript);
     const no = /\b(no|nope|cancel|don't|stop)\b/.test(transcript);
     sendBridge({ id: msg.id, payload: { value: yes && !no } });
@@ -387,8 +452,24 @@ async function handleBridgeMessage(msg) {
   log(`[bridge] no handler for "${msg.type}" in this harness — leaving it unanswered`);
 }
 
-async function onTaskFinished() {
+// Speaks the result, then — instead of immediately requiring "Hey Jarvis" again — opens ONE more
+// fresh 30s listen() window for a follow-up. Reuses the exact same directed-judgment listen() as
+// everything else, so a follow-up still has to be judged actually meant for the assistant, not
+// just any noise in the next 30s. Heard something directed -> straight into a new task, no wake
+// word needed. Nothing in 30s -> back to wake-word-only listening.
+async function onTaskFinished(spokenResult) {
   closeBridge();
+  await speak(spokenResult);
+  const followUp = await listen(
+    "The assistant just finished responding and is now giving the user up to 30 seconds to add a follow-up " +
+      "without needing to say the wake word again. If nothing directed at the assistant comes through in that " +
+      "time, it goes back to only listening for the wake word.",
+  );
+  if (followUp) {
+    log(`[listen] follow-up heard, continuing without the wake word: "${followUp}"`);
+    connectBridgeAndSendTask(followUp);
+    return;
+  }
   setStatus("re-arming wake-word detector…");
   firstChunkLogged = false;
   await startWakeWordCapture();
@@ -397,7 +478,7 @@ async function onTaskFinished() {
 async function onWakeTriggered() {
   stopWakeWordCapture(); // only one mic owner at a time, same as BroBackgroundService.start()
   await speak("Yeah?");
-  const prompt = await listen();
+  const prompt = await listen("The user just said the wake word and is about to give their request — they may relay several things in one go (e.g. \"listen to all of these guys' orders\"), not necessarily a single short sentence.");
   if (!prompt) {
     await speak("Didn't catch that.");
     await startWakeWordCapture();

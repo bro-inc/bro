@@ -104,7 +104,19 @@ final class WakeWordDetector {
       // not a crash, but there's no reason to cut it close.
       guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else { return }
       var error: NSError?
+      // AVAudioConverter pulls from this block as many times as it needs to fill `converted`'s
+      // capacity — NOT just once. Without this guard, every pull after the first re-hands the
+      // exact same `buffer` back, and the converter treats it as fresh audio each time: the same
+      // ~1600 frames get duplicated/repeated into the output, corrupting the resampled signal
+      // before it ever reaches the model (confirmed directly — the web port of this exact
+      // pipeline scores 0.99 on a real "Hey Jarvis," the on-device one never crossed 0.001).
+      var suppliedBuffer = false
       let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+        if suppliedBuffer {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        suppliedBuffer = true
         outStatus.pointee = .haveData
         return buffer
       }

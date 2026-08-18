@@ -343,7 +343,16 @@ final class BroBackgroundService: NSObject {
       let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
       guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
       var convError: NSError?
+      // Same fix as WakeWordDetector's tap converter: without this guard, AVAudioConverter can
+      // pull this block more than once per convert() call and get the identical buffer back
+      // each time, duplicating audio into the output instead of erroring or stopping cleanly.
+      var suppliedBuffer = false
       converter.convert(to: converted, error: &convError) { _, outStatus in
+        if suppliedBuffer {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        suppliedBuffer = true
         outStatus.pointee = .haveData
         return buffer
       }

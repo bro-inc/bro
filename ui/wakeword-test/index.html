@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>wakeword test harness</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+  #score { font-size: 48px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #bar { height: 24px; background: #eee; border-radius: 4px; overflow: hidden; margin: 8px 0 24px; }
+  #bar > div { height: 100%; background: #5b3fe5; width: 0%; transition: width 60ms linear; }
+  button { font-size: 16px; padding: 10px 20px; margin-right: 8px; }
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #f7f7f7;
+         padding: 12px; height: 320px; overflow-y: auto; border-radius: 6px; }
+  .stat { color: #666; }
+</style>
+</head>
+<body>
+  <h2>wakeword pipeline test (browser, mirrors WakeWordDetector.swift exactly)</h2>
+  <button id="startBtn">Start mic</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <div style="margin-top:16px">score (threshold 0.5)</div>
+  <div id="score">0.0000</div>
+  <div id="bar"><div id="barFill"></div></div>
+  <div id="log"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

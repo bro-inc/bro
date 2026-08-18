@@ -32,6 +32,13 @@ final class BroBackgroundService: NSObject {
   private var urlSession = URLSession(configuration: .default)
   private var bridgeTask: URLSessionWebSocketTask?
   private var shuttingDown = false
+  // Set while speaking the task's final result/error aloud, cleared once that utterance actually
+  // finishes. Guards stop() below against the JS-triggered call that arrives almost immediately
+  // after handleBridgeMessage forwards task_done/task_error to JS (see onTaskDone/onTaskError ->
+  // resumeDirectSocket() -> BroBackground.stop() in app.js) — without this, that call would race
+  // ahead of the native completion-triggered stop() and deactivate the audio session mid-utterance,
+  // cutting the result off before you hear it.
+  private var pendingFinalSpeech = false
 
   private let synthesizer = AVSpeechSynthesizer()
   private var pendingSpeechCompletion: (() -> Void)?
@@ -69,6 +76,24 @@ final class BroBackgroundService: NSObject {
   }
 
   func stop() {
+    // Idempotency guard — this fires from two independent places for the same task-done event:
+    // handleBridgeMessage() calls it directly the instant this service's own bridge socket sees
+    // task_done/task_error, AND separately forwards that same event to JS (taskFinished), whose
+    // onTaskDone/onTaskError -> resumeDirectSocket() calls BroBackground.stop() through the plugin
+    // bridge right after. Without this guard both calls ran the full teardown+restart sequence,
+    // spawning two parallel restartWakeWordDetector chains that fought each other for the same
+    // AVAudioEngine — confirmed directly: duplicated "stop()"/retry log lines, and the restart
+    // failing on every attempt regardless of delay, because it was never really a solo restart.
+    guard !shuttingDown else {
+      NSLog("[BroBackground] stop() — already stopping/stopped, ignoring duplicate call")
+      return
+    }
+    guard !pendingFinalSpeech else {
+      // The JS-triggered call above winning the race against our own completion-triggered one —
+      // swallow it. The legitimate stop() still comes, once speak(...) below's completion fires.
+      NSLog("[BroBackground] stop() — still speaking the final result, deferring")
+      return
+    }
     NSLog("[BroBackground] stop() — task ending, handing mic back to wake-word detector")
     shuttingDown = true
     bridgeTask?.cancel(with: .normalClosure, reason: nil)
@@ -76,11 +101,42 @@ final class BroBackgroundService: NSObject {
     stopListening()
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     // Hand the mic back for the next "Hey Bro" — whether this task started from the wake word or
-    // the mic button, listening for the next one resumes the moment this one's done.
-    do {
-      try WakeWordDetector.shared.start()
-    } catch {
-      NSLog("[BroBackground] failed to restart wake-word detector after stop(): \(error)")
+    // the mic button, listening for the next one resumes the moment this one's done. Not
+    // synchronously, though: setActive(false) above returns immediately in Swift, but Core Audio's
+    // hardware I/O teardown for the session we were just running (.playAndRecord/.voiceChat) isn't
+    // instant — starting WakeWordDetector's engine (its own setCategory/.record + setActive(true))
+    // too soon loses the race, failing with AUIOClient_StartIO error 'what' (2003329396). See
+    // restartWakeWordDetector's backoff schedule for how much margin this actually needs.
+    restartWakeWordDetector(attempt: 1)
+  }
+
+  // See stop() above for why this is delayed/retried rather than called inline. Guarded on
+  // shuttingDown still being true when the delay fires — if a new task started in the meantime
+  // (mic button, or another wake word), start() already reclaimed the mic for it, and firing here
+  // would yank it back out from under that task instead of the wake-word detector's own next-run.
+  //
+  // Backoff, not a flat retry: confirmed directly (real device logs) that a fixed 300ms x 3
+  // (under 1s total) fails on every single attempt after the task ends by speaking its result —
+  // AVSpeechSynthesizer's didFinish delegate firing doesn't mean the audio hardware it was using
+  // is actually free yet, and that handoff gap runs noticeably longer than the plain-mic-capture
+  // case this was first tuned against. Growing the delay (0.5/1/2/3.5s) gives real margin instead
+  // of just hammering the same too-short wait harder.
+  private static let restartDelays: [TimeInterval] = [0.5, 1.0, 2.0, 3.5]
+
+  private func restartWakeWordDetector(attempt: Int) {
+    let delay = Self.restartDelays[min(attempt - 1, Self.restartDelays.count - 1)]
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, self.shuttingDown else { return }
+      do {
+        try WakeWordDetector.shared.start()
+      } catch {
+        NSLog("[BroBackground] failed to restart wake-word detector after stop() (attempt \(attempt), delay \(delay)s): \(error)")
+        if attempt < Self.restartDelays.count {
+          self.restartWakeWordDetector(attempt: attempt + 1)
+        } else {
+          NSLog("[BroBackground] giving up on wake-word restart after \(attempt) attempts")
+        }
+      }
     }
   }
 
@@ -170,7 +226,16 @@ final class BroBackgroundService: NSObject {
       NSLog("[BroBackground] bridge message: type=\(type ?? "?") (no id)")
       if type == "task_done" || type == "task_error" {
         BroBackgroundPlugin.forwardRaw(event: "taskFinished", jsonText: text)
-        stop()
+        // result can occasionally be a non-string shape (agent.js's stop_task tool returns an
+        // object) — same as app.js's own display path, fall back to something generic rather
+        // than speaking nothing. Spoken before stop() (see pendingFinalSpeech above) so the
+        // audio session doesn't get torn down mid-utterance.
+        let spokenText = (msg["result"] as? String) ?? (msg["error"] as? String) ?? "Done."
+        pendingFinalSpeech = true
+        speak(spokenText) { [weak self] in
+          self?.pendingFinalSpeech = false
+          self?.stop()
+        }
       }
       return
     }
@@ -362,19 +427,35 @@ final class BroBackgroundService: NSObject {
       task.send(.data(data)) { _ in }
     }
 
-    do {
-      try engine.start()
-    } catch {
-      NSLog("[BroBackground] failed to start audio engine: \(error)")
-      stopAndReport()
-      return
+    // Starting right after speak() finishes routinely fails with AUIOClient_StartIO error 'what'
+    // (2003329396) — confirmed directly on-device, including on a first attempt with a totally
+    // fresh engine (so not just an orphaned-resource issue — see WakeWordDetector.start()'s own
+    // fix for that separate case). engine.reset() clears any stale internal node/format state
+    // left over from the session's last configuration before asking it to claim the hardware
+    // again; retrying with backoff on the SAME already-set-up engine/tap/websocket (rather than
+    // tearing down and redoing that setup) covers the rest. Only truly gives up — reporting an
+    // empty transcript via stopAndReport() — after exhausting every delay below.
+    func attemptStart(remainingDelays: [TimeInterval]) {
+      engine.reset()
+      do {
+        try engine.start()
+      } catch {
+        NSLog("[BroBackground] failed to start audio engine: \(error)")
+        guard let delay = remainingDelays.first else {
+          stopAndReport()
+          return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+          attemptStart(remainingDelays: Array(remainingDelays.dropFirst()))
+        }
+        return
+      }
+      // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
+      // clear server.js's 10s endpointing wait with real room left for actual speech before it,
+      // not just barely exceed the pause itself. Only armed once the engine is actually running.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 30) { stopAndReport() }
     }
-
-    // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
-    // clear server.js's 10s endpointing wait with real room left for actual speech before it, not
-    // just barely exceed the pause itself — 15s was fine against the old ~10ms default but would
-    // now cut someone off mid-thought right as a legitimate pause was about to finalize.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { stopAndReport() }
+    attemptStart(remainingDelays: [0.5, 1.0, 2.0])
   }
 
   private func stopListening() {

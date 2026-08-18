@@ -133,7 +133,29 @@ final class WakeWordDetector {
     }
 
     engine.prepare()
-    try engine.start()
+    // Clears any stale internal node/format state left over from the session's last
+    // configuration (e.g. BroBackgroundService's .playAndRecord/.voiceChat, just torn down)
+    // before this engine asks to claim the hardware under a different category/mode. On its own
+    // this wasn't sufficient to fix the AUIOClient_StartIO 'what' failures seen restarting after a
+    // task — see stop() catch block below and BroBackgroundService's own matching fix — but it's
+    // cheap, safe, and addresses the same class of staleness, so keeping it alongside those.
+    engine.reset()
+    do {
+      try engine.start()
+    } catch {
+      // Don't leave a half-configured engine (tap installed, never actually started) sitting
+      // around for the next retry to pile on top of — confirmed directly this is what was turning
+      // a plausibly-transient hardware-settling failure into a permanent one: BroBackgroundService
+      // retries this call on a growing backoff (up to ~7s total) after a task ends, and every
+      // attempt failed identically regardless of delay, which a real settling race wouldn't do.
+      // Each retry was creating a brand new engine + tap on top of the previous failed attempt's
+      // orphaned one, all competing for the same input hardware, instead of cleanly retrying from
+      // scratch. Tearing this one down before rethrowing is what makes the next attempt a real
+      // retry rather than one more claim stacked on the pile.
+      inputNode.removeTap(onBus: 0)
+      audioEngine = nil
+      throw error
+    }
     isRunning = true
     NSLog("[WakeWordDetector] started — listening for wake word")
   }

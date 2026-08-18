@@ -15,12 +15,18 @@
 </style>
 </head>
 <body>
-  <h2>wakeword pipeline test (browser, mirrors WakeWordDetector.swift exactly)</h2>
-  <button id="startBtn">Start mic</button>
-  <button id="stopBtn" disabled>Stop</button>
-  <div style="margin-top:16px">score (threshold 0.5)</div>
+  <h2>wake word + voice pipeline test (mirrors WakeWordDetector.swift / BroBackgroundService.swift)</h2>
+
+  <div>
+    <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div style="margin-top:16px">wake score (threshold 0.5)</div>
   <div id="score">0.0000</div>
   <div id="bar"><div id="barFill"></div></div>
+  <div id="status" style="font-size:14px;color:#5b3fe5;font-weight:600;margin-bottom:8px">idle</div>
   <div id="log"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>

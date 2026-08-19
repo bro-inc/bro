@@ -40,9 +40,21 @@ function log(msg) {
   const ts = new Date().toISOString().slice(11, 23);
   const line = `[${ts}] ${msg}`;
   console.log(line);
-  if (!logEl) return;
-  logEl.textContent += line + "\n";
-  logEl.scrollTop = logEl.scrollHeight;
+  if (logEl) {
+    logEl.textContent += line + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  // Also forwarded to server.js's /log (same mechanism ui/wakeword-test/main.js's log() uses) so
+  // every line lands in diag.log, readable directly without needing terminal or browser-devtools
+  // access to this tab. Fire-and-forget, never throws; silently skipped before apiBase is set
+  // (module load, or anything logged before "Start conversation"/"Arm wake word" is first clicked).
+  if (apiBase) {
+    fetch(`${apiBase}/log`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: line }),
+    }).catch(() => {});
+  }
 }
 
 function escapeHtml(s) {
@@ -170,6 +182,7 @@ function listenOneTurn() {
   let recorder = null;
   let checkpointGen = 0; // bumped on every speech_final within this one turn — see handleCheckpoint
   let chatAbortController = null; // aborts a still-in-flight /chat-test call superseded by more speech
+  let lastCheckpointedText = ""; // guards against a spurious duplicate speech_final — see handleCheckpoint
 
   // --- Live user bubble: renders directly in the turns list as you talk, instead of only
   // appearing once the turn commits. `checkpointBoundaries` records transcript.length at every
@@ -267,6 +280,14 @@ function listenOneTurn() {
     const words = msg.channel?.alternatives?.[0]?.words;
     if (words?.length) lastWordEndSec = words[words.length - 1].end;
 
+    // Diagnostics only, per request: the raw cadence of every message Deepgram actually sends, one
+    // log line each, wall-clock timestamped (log() prefixes ms-precision timestamps already) —
+    // silence-wait is currently a single DERIVED number (turnStartAt + lastWordEndSec vs. when
+    // speech_final arrived); this shows the real messages behind it, so we can see directly whether
+    // a long silence-wait is Deepgram genuinely taking a long time to decide you're done, or
+    // something arriving late/out of order that the derived number would otherwise hide.
+    log(`[stt][diag] type=${msg.type ?? "Results"} is_final=${msg.is_final ?? "-"} speech_final=${msg.speech_final ?? "-"} alt="${msg.channel?.alternatives?.[0]?.transcript ?? ""}"`);
+
     const alt = msg.channel?.alternatives?.[0]?.transcript;
     if (alt) {
       if (msg.is_final) {
@@ -336,6 +357,19 @@ function listenOneTurn() {
     if (turnEnding) return;
     const text = transcript.trim();
     if (!text) return; // nothing said yet — false alarm, stay in this same listening turn
+    // Deepgram can fire speech_final more than once for the same content — notably with an EMPTY
+    // transcript on that particular message (silence/room noise right after you actually stop
+    // talking), which renders nothing on screen since that's gated on `alt` being truthy, entirely
+    // separate from this speech_final check. Confirmed directly as a real bug, by request: without
+    // this guard, `text` here is just whatever `transcript` already accumulated, so a content-free
+    // repeat speech_final still passes the check above and goes on to abort whatever LEGITIMATE
+    // checkpoint is currently in flight (below) and restart an identical, redundant one — and if
+    // Deepgram does this more than once before a fetch can finish, each repeat re-aborts the last,
+    // live-locking the turn on "thinking…" forever with nothing ever spoken, invisibly, since none
+    // of it ever rendered. Only start a new checkpoint if the text has actually grown since the
+    // last attempt — a repeat with identical text is a no-op, let whatever's in flight finish.
+    if (text === lastCheckpointedText) return;
+    lastCheckpointedText = text;
 
     // Record this attempt's boundary for the live bubble's fold markers (see renderUserBubble) —
     // recorded unconditionally, before we even know whether this checkpoint will be superseded.
@@ -361,6 +395,7 @@ function listenOneTurn() {
 
     let reply, chatMs, serverMs;
     const t0 = performance.now();
+    log(`[chat][diag] dispatching /chat-test, historyEntries=${history.length}, messageLen=${text.length}`); // diagnostics only
     try {
       const res = await fetch(`${apiBase}/chat-test`, {
         method: "POST",
@@ -368,6 +403,7 @@ function listenOneTurn() {
         body: JSON.stringify({ token: sessionToken, message: text, history }),
         signal: myController.signal,
       });
+      log(`[chat][diag] /chat-test response headers received, ${Math.round(performance.now() - t0)}ms since dispatch`); // diagnostics only — before the body is even read
       if (!res.ok) throw new Error(`/chat-test -> ${res.status}`);
       const data = await res.json();
       reply = data.reply;
@@ -510,12 +546,14 @@ async function speak(text, signal, onReadyToPlay, onPlayStart) {
 }
 
 async function speakStreamed(text, t1, signal, onReadyToPlay, onPlayStart) {
+  log(`[tts][diag] dispatching /tts (streamed), textLen=${text.length}`); // diagnostics only
   const res = await fetch(`${apiBase}/tts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token: sessionToken, text }),
     signal,
   });
+  log(`[tts][diag] /tts response headers received, ${Math.round(performance.now() - t1)}ms since dispatch`); // diagnostics only — before any body bytes are read
   if (!res.ok) throw new Error(`/tts -> ${res.status}`);
 
   const mediaSource = new MediaSource();
@@ -581,12 +619,14 @@ async function speakStreamed(text, t1, signal, onReadyToPlay, onPlayStart) {
 
 // Old download-everything-then-play path, kept as the fallback.
 async function speakBuffered(text, t1, signal, onReadyToPlay, onPlayStart) {
+  log(`[tts][diag] dispatching /tts (buffered fallback), textLen=${text.length}`); // diagnostics only
   const res = await fetch(`${apiBase}/tts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token: sessionToken, text }),
     signal,
   });
+  log(`[tts][diag] /tts response headers received, ${Math.round(performance.now() - t1)}ms since dispatch`); // diagnostics only
   if (!res.ok) throw new Error(`/tts -> ${res.status}`);
   const blob = await res.blob();
   const totalMs = Math.round(performance.now() - t1);
@@ -607,3 +647,218 @@ async function speakBuffered(text, t1, signal, onReadyToPlay, onPlayStart) {
   URL.revokeObjectURL(url);
   return { firstByteMs: totalMs, totalMs, playStartedAt, streamed: false };
 }
+
+// --- Wake word: "hey jarvis", added as simply as possible on top of everything above, which is
+// otherwise completely untouched. Own separate mic stream (own getUserMedia call, own
+// echoCancellation/noiseSuppression/autoGainControl-off constraints tuned for the model) — does
+// NOT share anything with the conversation loop's own mic/constraints above, specifically so it
+// can't affect that already-working path. On trigger, it just clicks the existing "Start
+// conversation" button programmatically — the untouched startConversation()/listenOneTurn() flow
+// takes it from there exactly as if you'd pressed it yourself. No re-arming after a turn, no
+// answer-window, nothing — the smallest possible integration, to see if this alone breaks
+// anything before building anything more on top of it.
+//
+// Pipeline per 80ms (1280-sample) chunk @ 16kHz (openWakeWord's own models, via onnxruntime-web —
+// ported from ui/wakeword-test/main.js, which mirrors ui/ios/App/App/WakeWordDetector.swift):
+//   1. melspectrogram.onnx on the last 1760 raw samples (1280 new + 480 lookback) -> 8 new
+//      32-bin mel rows, transformed by x/10+2.
+//   2. embedding_model.onnx on the last 76 accumulated mel rows -> one 96-dim embedding.
+//   3. hey_jarvis_v0.1.onnx on the last 16 accumulated embeddings -> one score in [0,1].
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/";
+
+const WAKE_SAMPLE_RATE = 16000;
+const WAKE_CHUNK_SIZE = 1280; // 80ms @ 16kHz
+const WAKE_MEL_LOOKBACK = 480;
+const WAKE_MEL_WINDOW = 76;
+const WAKE_EMBED_WINDOW = 16;
+const WAKE_MEL_BINS = 32;
+const WAKE_THRESHOLD = 0.5;
+const WAKE_MEL_BUFFER_CAP = 970;
+const WAKE_FEATURE_BUFFER_CAP = 120;
+
+const wakeBtn = document.getElementById("wakeBtn");
+const wakeScoreEl = document.getElementById("wakeScore");
+const wakeBarFillEl = document.getElementById("wakeBarFill");
+
+let melspecSession, embeddingSession, wakewordSession;
+let wakeMicStream, wakeAudioCtx, wakeSourceNode, wakeProcessorNode;
+let wakeArmed = false;
+
+let wakeRawBuffer = [];     // Int16-scaled floats
+let wakeMelBuffer = [];     // rows of WAKE_MEL_BINS floats
+let wakeFeatureBuffer = []; // rows of 96 floats
+let wakePending = [];
+let wakeChunksProcessed = 0;
+let wakeHasTriggered = false;
+
+// --- Diagnostics only, per request: is the ONNX pipeline actually keeping up with real-time
+// audio, or is it falling behind and piling up work on the main thread? `wakeInFlight` counts how
+// many processWakeWordChunk() calls are concurrently mid-execution RIGHT NOW — since
+// onnxruntime-web's default WASM backend runs synchronously per session.run() (the Promise only
+// resolves once the computation finishes, no real off-thread parallelism unless you opt into
+// ort.env.wasm.proxy/threads, which isn't set here), a number above 1 here directly means multiple
+// inferences are contending for the one JS main thread rather than actually running in parallel.
+// `wakeMaxInFlight` is the high-water mark for the whole armed session. Logged periodically, not
+// every chunk, to stay readable.
+let wakeInFlight = 0;
+let wakeMaxInFlight = 0;
+let wakeSlowestChunkMs = 0;
+
+async function loadWakeWordModels() {
+  if (melspecSession) return; // only ever needs loading once per page load
+  log("[wake] loading ONNX models…");
+  [melspecSession, embeddingSession, wakewordSession] = await Promise.all([
+    ort.InferenceSession.create("models/melspectrogram.onnx"),
+    ort.InferenceSession.create("models/embedding_model.onnx"),
+    ort.InferenceSession.create("models/hey_jarvis_v0.1.onnx"),
+  ]);
+  log("[wake] models loaded");
+}
+
+async function runWakeMelspectrogram(samples /* Float32Array, len 1760 */) {
+  const input = new ort.Tensor("float32", samples, [1, samples.length]);
+  const outputs = await melspecSession.run({ [melspecSession.inputNames[0]]: input });
+  const flat = outputs[melspecSession.outputNames[0]].data;
+  const rows = flat.length / WAKE_MEL_BINS;
+  const result = [];
+  for (let r = 0; r < rows; r++) {
+    const row = new Array(WAKE_MEL_BINS);
+    for (let c = 0; c < WAKE_MEL_BINS; c++) row[c] = flat[r * WAKE_MEL_BINS + c] / 10.0 + 2.0;
+    result.push(row);
+  }
+  return result;
+}
+
+async function runWakeEmbedding(melRows /* WAKE_MEL_WINDOW x WAKE_MEL_BINS */) {
+  const flat = new Float32Array(WAKE_MEL_WINDOW * WAKE_MEL_BINS);
+  let i = 0;
+  for (const row of melRows) for (const v of row) flat[i++] = v;
+  const input = new ort.Tensor("float32", flat, [1, WAKE_MEL_WINDOW, WAKE_MEL_BINS, 1]);
+  const outputs = await embeddingSession.run({ [embeddingSession.inputNames[0]]: input });
+  return Array.from(outputs[embeddingSession.outputNames[0]].data); // 96-dim
+}
+
+async function runWakeWordScore(featureRows /* WAKE_EMBED_WINDOW x 96 */) {
+  const embedDim = featureRows[0].length;
+  const flat = new Float32Array(WAKE_EMBED_WINDOW * embedDim);
+  let i = 0;
+  for (const row of featureRows) for (const v of row) flat[i++] = v;
+  const input = new ort.Tensor("float32", flat, [1, WAKE_EMBED_WINDOW, embedDim]);
+  const outputs = await wakewordSession.run({ [wakewordSession.inputNames[0]]: input });
+  return outputs[wakewordSession.outputNames[0]].data[0];
+}
+
+async function processWakeWordChunk(chunk /* Float32Array len WAKE_CHUNK_SIZE, Int16-scaled */) {
+  const chunkStartAt = performance.now();
+  wakeInFlight++;
+  wakeMaxInFlight = Math.max(wakeMaxInFlight, wakeInFlight);
+  try {
+    wakeRawBuffer.push(...chunk);
+    const maxRaw = WAKE_CHUNK_SIZE + WAKE_MEL_LOOKBACK + WAKE_CHUNK_SIZE * 4;
+    if (wakeRawBuffer.length > maxRaw) wakeRawBuffer.splice(0, wakeRawBuffer.length - maxRaw);
+
+    const needed = WAKE_CHUNK_SIZE + WAKE_MEL_LOOKBACK;
+    let window = wakeRawBuffer;
+    if (window.length < needed) window = new Array(needed - window.length).fill(0).concat(window);
+    else if (window.length > needed) window = window.slice(window.length - needed);
+
+    const melRows = await runWakeMelspectrogram(Float32Array.from(window));
+    wakeMelBuffer.push(...melRows);
+    if (wakeMelBuffer.length > WAKE_MEL_BUFFER_CAP) wakeMelBuffer.splice(0, wakeMelBuffer.length - WAKE_MEL_BUFFER_CAP);
+    if (wakeMelBuffer.length < WAKE_MEL_WINDOW) return;
+
+    const embedding = await runWakeEmbedding(wakeMelBuffer.slice(wakeMelBuffer.length - WAKE_MEL_WINDOW));
+    wakeFeatureBuffer.push(embedding);
+    if (wakeFeatureBuffer.length > WAKE_FEATURE_BUFFER_CAP) wakeFeatureBuffer.splice(0, wakeFeatureBuffer.length - WAKE_FEATURE_BUFFER_CAP);
+
+    wakeChunksProcessed++;
+    if (wakeChunksProcessed <= 5 || wakeFeatureBuffer.length < WAKE_EMBED_WINDOW) return; // first few chunks are lookback-padded zeros — not real scores yet
+
+    const score = await runWakeWordScore(wakeFeatureBuffer.slice(wakeFeatureBuffer.length - WAKE_EMBED_WINDOW));
+    if (wakeScoreEl) wakeScoreEl.textContent = score.toFixed(4);
+    if (wakeBarFillEl) wakeBarFillEl.style.width = `${Math.min(100, score * 100)}%`;
+
+    if (score > WAKE_THRESHOLD && !wakeHasTriggered) {
+      wakeHasTriggered = true;
+      log(`[wake] *** "hey jarvis" triggered *** score=${score.toFixed(4)} · at trigger: backlog=${wakePending.length} samples (~${Math.round(wakePending.length / 16)}ms) inFlight=${wakeInFlight} maxInFlight=${wakeMaxInFlight} slowestChunk=${wakeSlowestChunkMs}ms`);
+      disarmWakeWord();
+      if (!live) toggleBtn.click(); // same as pressing "Start conversation" yourself — untouched flow from here
+    }
+  } finally {
+    // try/finally (not just measuring at the bottom) so every early `return` above — the lookback-
+    // padding and lookahead-buffer-not-full cases — still gets counted and timed, not just the full
+    // melspec+embedding+wakeword path.
+    const durationMs = Math.round(performance.now() - chunkStartAt);
+    wakeSlowestChunkMs = Math.max(wakeSlowestChunkMs, durationMs);
+    wakeInFlight--;
+    // Real-time budget for one chunk is 80ms (WAKE_CHUNK_SIZE/WAKE_SAMPLE_RATE) — flag any chunk
+    // that alone blew through that, and otherwise report a summary every ~2s (25 chunks) so this
+    // stays readable instead of spamming one line per 80ms.
+    if (durationMs > WAKE_CHUNK_SIZE / WAKE_SAMPLE_RATE * 1000) {
+      log(`[wake][diag] SLOW chunk: ${durationMs}ms to process 80ms of audio (inFlight was ${wakeInFlight + 1}) — falling behind real time`);
+    }
+    if (wakeChunksProcessed > 0 && wakeChunksProcessed % 25 === 0) {
+      log(`[wake][diag] chunks=${wakeChunksProcessed} backlog=${wakePending.length} samples (~${Math.round(wakePending.length / 16)}ms) inFlight=${wakeInFlight} maxInFlight=${wakeMaxInFlight} slowestChunk=${wakeSlowestChunkMs}ms`);
+    }
+  }
+}
+
+function feedWakeWord(samples /* Float32Array, Int16-scaled */) {
+  for (const s of samples) wakePending.push(s);
+  while (wakePending.length >= WAKE_CHUNK_SIZE) {
+    processWakeWordChunk(Float32Array.from(wakePending.splice(0, WAKE_CHUNK_SIZE)));
+  }
+}
+
+async function armWakeWord() {
+  if (wakeArmed) return;
+  await loadWakeWordModels();
+  wakeRawBuffer = [];
+  wakeMelBuffer = new Array(WAKE_MEL_WINDOW).fill(null).map(() => new Array(WAKE_MEL_BINS).fill(1.0)); // matches the Swift init
+  wakeFeatureBuffer = [];
+  wakePending = [];
+  wakeChunksProcessed = 0;
+  wakeHasTriggered = false;
+  wakeInFlight = 0;
+  wakeMaxInFlight = 0;
+  wakeSlowestChunkMs = 0;
+
+  // Own mic stream, own constraints — tuned for the wake-word model's accuracy (trained on raw
+  // audio, not browser-DSP-processed audio). Deliberately NOT the same stream/constraints the
+  // conversation loop above uses for STT, so this addition can't affect that already-working path.
+  wakeMicStream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+  });
+  wakeAudioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: WAKE_SAMPLE_RATE });
+  wakeSourceNode = wakeAudioCtx.createMediaStreamSource(wakeMicStream);
+  wakeProcessorNode = wakeAudioCtx.createScriptProcessor(4096, 1, 1);
+  wakeProcessorNode.onaudioprocess = (e) => {
+    const input = e.inputBuffer.getChannelData(0); // Float32, [-1, 1]
+    const scaled = new Float32Array(input.length);
+    for (let i = 0; i < input.length; i++) scaled[i] = Math.max(-32768, Math.min(32767, Math.round(input[i] * 32768)));
+    feedWakeWord(scaled);
+  };
+  wakeSourceNode.connect(wakeProcessorNode);
+  wakeProcessorNode.connect(wakeAudioCtx.destination); // required by some browsers to keep the node alive; silent (no gain change to output)
+
+  wakeArmed = true;
+  wakeBtn.textContent = 'Disarm wake word ("hey jarvis")';
+  wakeBtn.classList.add("armed");
+  log('[wake] armed — listening for "hey jarvis"');
+}
+
+function disarmWakeWord() {
+  wakeArmed = false;
+  wakeProcessorNode?.disconnect();
+  wakeSourceNode?.disconnect();
+  wakeAudioCtx?.close();
+  wakeMicStream?.getTracks().forEach((t) => t.stop());
+  wakeProcessorNode = wakeSourceNode = wakeAudioCtx = wakeMicStream = null;
+  wakeBtn.textContent = 'Arm wake word ("hey jarvis")';
+  wakeBtn.classList.remove("armed");
+}
+
+wakeBtn.addEventListener("click", () => {
+  if (wakeArmed) disarmWakeWord();
+  else armWakeWord().catch((e) => { console.error(e); log(`[wake] ERROR: ${e.stack || e}`); });
+});

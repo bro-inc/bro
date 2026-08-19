@@ -458,13 +458,21 @@ export async function quickSideReply(liveMessages, question) {
 // it really" latency test. No system prompt about browsing, no tools, no tasks/communicator
 // involved at all — the whole point is measuring this one model's raw conversational latency
 // with nothing else in the picture.
-export async function plainChat(history, message) {
+//
+// `signal`: optional AbortSignal, threaded through from server.js's /chat-test — tied there to the
+// client's own HTTP request closing, so a superseded checkpoint (ui/conversation/main.js aborts
+// its fetch the moment more speech comes in) actually cancels the real outbound API call instead
+// of running it to completion for nothing. Confirmed directly as a real problem, by request: with
+// no cancellation, several overlapping checkpoints from one bout of rapid-fire pauses were each a
+// full, uncancelled call contending for the same provider-side concurrency — captured live in
+// diag.log, two of five overlapping calls took 18.8s and 31.2s while an isolated one took 4.7s.
+export async function plainChat(history, message, signal) {
   const messages = [
     { role: "system", content: "You're a friendly, natural voice assistant. Keep replies short and conversational — plain spoken words, no markdown, no asterisks/bullets." },
     ...(Array.isArray(history) ? history : []),
     { role: "user", content: message },
   ];
-  const res = await llm.chat.completions.create({ model: provider.model, messages });
+  const res = await llm.chat.completions.create({ model: provider.model, messages }, { signal });
   return res.choices[0]?.message?.content ?? "";
 }
 

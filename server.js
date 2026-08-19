@@ -20,14 +20,30 @@
 //   POST /chat-test     — plain tool-free chat completion on the main model (agent.js's
 //                        plainChat), for ui/chat-test's isolated model-latency test — no
 //                        communicator, no tasks, no tools in the picture at all.
+//   POST /log          — lets the browser forward its console output here, appended to the same
+//                        diag.log file as this server's own [diag] lines (see diagLog below) — so
+//                        client-side and server-side diagnostics land in one place readable
+//                        without needing terminal/browser-devtools access at all. Unauthenticated
+//                        on purpose (debug-only, touches no per-user state).
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { runTask, quickSideReply, plainChat } from "./agent.js";
 import { runCommunicatorTurn, runAnnounceTurn } from "./communicator.js";
 import { taskEvents, getUnannounced } from "./tasks.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+
+// All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
+// read directly (Read/tail diag.log) without needing access to whatever terminal this process
+// happens to be running in, or a live browser-devtools connection. Fire-and-forget: a failed write
+// here should never be what breaks a request.
+function diagLog(line) {
+  const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
+  console.log(stamped);
+  appendFile("diag.log", stamped + "\n").catch(() => {});
+}
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
@@ -108,6 +124,14 @@ async function pushCommunicatorAnnounce(userId) {
 
 httpServer.on("request", (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
+  // Diagnostics only, per request: a timestamp the INSTANT Node's own HTTP layer dispatches this
+  // request, before any of our own body-parsing/routing work — catches event-loop congestion
+  // (something else keeping Node busy) that wouldn't show up in any downstream, code-measured
+  // duration, since those all start their own clocks only once this handler is already running.
+  const reqRecvAt = Date.now();
+  if (pathname === "/chat-test" || pathname === "/tts") {
+    diagLog(`[diag] ${req.method} ${pathname} received`); // diagLog's own prefix already timestamps this
+  }
 
   if (pathname === "/auth/google" && req.method === "OPTIONS") {
     // Preflight: a POST with a JSON body isn't a CORS "simple request," so the WebView sends this
@@ -271,6 +295,12 @@ httpServer.on("request", (req, res) => {
           res.end(JSON.stringify({ error: "FISH_AUDIO_API_KEY is not set" }));
           return;
         }
+        // Diagnostics only, per request: this is the piece we had ZERO visibility into before —
+        // ui/conversation/main.js only ever measured firstByteMs from ITS OWN fetch, which bundles
+        // together our own request-handling overhead, the network hop to Fish Audio, however long
+        // Fish Audio itself takes before sending ANY bytes back, and the hop back to the browser,
+        // all as one number. Splitting it here tells us which piece is actually slow.
+        const tFishCallStart = Date.now();
         const fishRes = await fetch("https://api.fish.audio/v1/tts", {
           method: "POST",
           headers: {
@@ -284,6 +314,8 @@ httpServer.on("request", (req, res) => {
             format: "mp3",
           }),
         });
+        const tFishHeaders = Date.now();
+        diagLog(`[diag] /tts: queued-before-fish-call=${tFishCallStart - reqRecvAt}ms · fish-call-to-headers=${tFishHeaders - tFishCallStart}ms (Fish Audio's own time-to-first-response) · status=${fishRes.status}`);
         if (!fishRes.ok) {
           const errText = await fishRes.text().catch(() => "");
           console.error(`[tts] Fish Audio error ${fishRes.status}: ${errText}`);
@@ -300,8 +332,17 @@ httpServer.on("request", (req, res) => {
         // progressively or sends it all at once server-side is out of our control either way — this
         // is strictly no worse, and removes one whole buffering hop on our own end regardless.
         res.writeHead(200, { "Content-Type": "audio/mpeg" });
-        for await (const chunk of fishRes.body) res.write(chunk);
+        let bytesStreamed = 0, firstChunkAt = null;
+        for await (const chunk of fishRes.body) {
+          if (firstChunkAt === null) {
+            firstChunkAt = Date.now();
+            diagLog(`[diag] /tts: first body chunk from Fish Audio at +${firstChunkAt - tFishCallStart}ms since the call started (headers arrived ${firstChunkAt - tFishHeaders}ms before this)`);
+          }
+          bytesStreamed += chunk.length;
+          res.write(chunk);
+        }
         res.end();
+        diagLog(`[diag] /tts: done, total server-side time=${Date.now() - reqRecvAt}ms, ${bytesStreamed} bytes streamed`);
       })
       .catch((e) => {
         console.error("[tts] error:", e);
@@ -320,6 +361,25 @@ httpServer.on("request", (req, res) => {
 
   if (pathname === "/chat-test" && req.method === "POST") {
     setCorsHeaders(res);
+    // Propagates a client-side abort into the real LLM call — ui/conversation/main.js aborts its
+    // /chat-test fetch the moment a checkpoint gets superseded by more speech (chatAbortController),
+    // which closes this connection; without this, that abort was purely cosmetic on the client and
+    // the actual outbound API call kept running to completion for nothing. Confirmed as a real
+    // problem, not hypothetical: diag.log captured five overlapping checkpoints from one burst of
+    // rapid pauses, all running as full uncancelled calls contending for the same provider-side
+    // concurrency — two of them took 18.8s and 31.2s while an isolated one took 4.7s. See
+    // plainChat's own comment (agent.js) for where `signal` actually gets used.
+    const clientAbort = new AbortController();
+    // res.on("close"), NOT req.on("close") — confirmed directly as a real bug: req's (the
+    // INCOMING request body stream) 'close' fires once the request body finishes being read, which
+    // happens almost instantly for a small JSON payload, completely unrelated to whether the
+    // client is still around. That fired the abort within 1-4ms of every single request in
+    // diag.log, cancelling every real LLM call before it could ever finish — the exact "stuck on
+    // thinking forever" symptom this was supposed to fix, just via a new mechanism. res's (the
+    // OUTGOING response) 'close' is the correct signal — it fires when the underlying connection
+    // closes, and also fires on totally normal completion (after we call res.end() ourselves), so
+    // it's only treated as a real client-abort if the response hasn't already been sent.
+    res.on("close", () => { if (!res.writableEnded) clientAbort.abort(); });
     readJsonBody(req)
       .then(async ({ token, message, history }) => {
         if (!verifySessionToken(token)) {
@@ -333,14 +393,47 @@ httpServer.on("request", (req, res) => {
           return;
         }
         const t0 = Date.now();
-        const reply = await plainChat(history, message);
+        // Diagnostics only, per request: queued-before-call is body-parsing + auth-check overhead
+        // between when Node dispatched the request and when we actually started the LLM call —
+        // should be near-zero; if it isn't, that's Node's own event loop being busy with something
+        // else, not the model or the network. history.length shows exactly how much context this
+        // particular call is carrying, since a longer conversation sends a bigger prompt every turn.
+        diagLog(`[diag] /chat-test: queued-before-call=${t0 - reqRecvAt}ms · historyEntries=${Array.isArray(history) ? history.length : 0} · messageLen=${String(message).length}`);
+        const reply = await plainChat(history, message, clientAbort.signal);
+        const t1 = Date.now();
+        diagLog(`[diag] /chat-test: llm-call=${t1 - t0}ms · replyLen=${reply.length}`);
+        if (res.writableEnded || res.destroyed) return; // client already gone — nothing to send back
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ reply, ms: Date.now() - t0 }));
       })
       .catch((e) => {
+        if (clientAbort.signal.aborted) {
+          diagLog(`[diag] /chat-test: cancelled — superseded by more speech before the LLM call finished`);
+          return; // expected, not a real error — client is already gone, nothing to respond to
+        }
         console.error("[chat-test] error:", e);
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
+    return;
+  }
+
+  if (pathname === "/log" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/log" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ message }) => diagLog(`[client] ${message}`))
+      .catch(() => {})
+      .finally(() => {
+        res.writeHead(204);
+        res.end();
       });
     return;
   }

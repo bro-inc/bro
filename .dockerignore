@@ -1,0 +1,10 @@
+node_modules/
+.venv-nemo/
+data/
+snapshots/
+.git/
+.env
+.env.swp
+ui/
+android/
+*.log

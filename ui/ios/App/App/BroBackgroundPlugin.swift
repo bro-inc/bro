@@ -21,6 +21,9 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
     CAPPluginMethod(name: "reply", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "consumePendingRequest", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "log", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "startEnrollment", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "finishEnrollment", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "cancelEnrollment", returnType: CAPPluginReturnPromise),
   ]
 
   private static weak var current: BroBackgroundPlugin?
@@ -94,6 +97,33 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
   /// lands here, readable straight from Xcode's console during a debug run.
   @objc func log(_ call: CAPPluginCall) {
     print("[Bro says] \(call.getString("message") ?? "")")
+    call.resolve()
+  }
+
+  // MARK: - Voice enrollment (voiceprints.js / server.js's /voiceprint) — resolves as soon as
+  // recording actually starts, same pattern as start()/stop() above: real progress/completion
+  // arrives asynchronously as enrollment-progress / enrollment-done / enrollment-error events
+  // (BroBackgroundService.forwardRaw), not by delaying this promise.
+  @objc func startEnrollment(_ call: CAPPluginCall) {
+    guard let token = call.getString("token"), let apiBase = call.getString("apiBase") else {
+      call.reject("token and apiBase are both required")
+      return
+    }
+    do {
+      try BroBackgroundService.shared.startEnrollment(token: token, apiBase: apiBase)
+      call.resolve()
+    } catch {
+      call.reject("Failed to start enrollment: \(error.localizedDescription)")
+    }
+  }
+
+  @objc func finishEnrollment(_ call: CAPPluginCall) {
+    BroBackgroundService.shared.finishEnrollment()
+    call.resolve()
+  }
+
+  @objc func cancelEnrollment(_ call: CAPPluginCall) {
+    BroBackgroundService.shared.cancelEnrollment()
     call.resolve()
   }
 }

@@ -6,3 +6,7 @@ chrome-profile-copy/
 data/wallet/
 data/browserbase/
 data/phone-keystore/
+data/voiceprints/
+.venv-nemo/
+__pycache__/
+*.pyc

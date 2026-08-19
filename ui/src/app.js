@@ -1120,6 +1120,36 @@ BroBackground.addListener('taskFinished', (msg) => {
   else if (msg.type === 'task_error') onTaskError(msg.error);
 });
 
+// --- Voice enrollment (voiceprints.js / server.js's /voiceprint) -----------------------------
+// No dedicated settings-screen UI yet (see project notes) — these three are the plugin-call
+// surface, ready to wire to a real button whenever one exists. Progress/completion arrive as
+// events (enrollment-progress/-done/-error below), same async-event pattern as taskFinished
+// above, not as something these promises wait on — startVoiceEnrollment() resolves the instant
+// recording actually starts, not once enrollment is done.
+async function startVoiceEnrollment() {
+  await BroBackground.startEnrollment({ token: currentSessionToken, apiBase: API_BASE });
+}
+
+async function finishVoiceEnrollment() {
+  await BroBackground.finishEnrollment();
+}
+
+async function cancelVoiceEnrollment() {
+  await BroBackground.cancelEnrollment();
+}
+
+BroBackground.addListener('enrollment-progress', ({ seconds }) => {
+  typeBubble(`Recording… ${seconds.toFixed(1)}s`);
+});
+
+BroBackground.addListener('enrollment-done', ({ seconds }) => {
+  showTransient(`Voice enrolled (${seconds.toFixed(1)}s recorded). Bro will now check it's really you before answering "hey bro."`);
+});
+
+BroBackground.addListener('enrollment-error', ({ error }) => {
+  showTransient(`Enrollment failed: ${error}`);
+});
+
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to
 // disk by BroBackgroundService — see consumePendingRequest there). Checked once after sign-in;
 // good enough for a personal prototype without a full app-resume listener.

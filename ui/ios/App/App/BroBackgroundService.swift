@@ -317,6 +317,149 @@ final class BroBackgroundService: NSObject {
     sttTask = nil
   }
 
+  // MARK: - Voice enrollment (voiceprints.js / server.js's /voiceprint)
+  //
+  // Deliberately separate from the /bridge-based task flow above (own engine/websocket
+  // properties, own connect function) rather than reusing audioEngine/bridgeTask — enrollment
+  // isn't a task and isn't tied to one being active, so sharing state with start()/stop() would
+  // mean an enrollment session and a real task could stomp on each other if they ever overlapped.
+  // Mirrors mans-best-friend's start-enrollment/finish-enrollment control-message protocol (that
+  // repo's original voice design) but over its own dedicated socket instead of a shared
+  // always-open audio stream — this app only ever opens a connection when it actually needs one.
+
+  private var enrollmentEngine: AVAudioEngine?
+  private var enrollmentTask: URLSessionWebSocketTask?
+
+  func startEnrollment(token: String, apiBase: String) throws {
+    self.token = token
+    self.apiBase = apiBase
+
+    let session = AVAudioSession.sharedInstance()
+    try session.setCategory(.record, mode: .measurement, options: [.mixWithOthers])
+    try session.setActive(true)
+
+    let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
+    guard let url = URL(string: "\(wsBase)/voiceprint?token=\(token)") else {
+      throw NSError(domain: "BroBackground", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid apiBase — could not build /voiceprint URL"])
+    }
+    let wsTask = urlSession.webSocketTask(with: url)
+    enrollmentTask = wsTask
+    wsTask.resume()
+    receiveEnrollmentMessage()
+    sendEnrollmentControl(["type": "start-enrollment"])
+
+    let engine = AVAudioEngine()
+    enrollmentEngine = engine
+    let inputNode = engine.inputNode
+    let inputFormat = inputNode.inputFormat(forBus: 0)
+    guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+          let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+      teardownEnrollmentCapture()
+      throw NSError(domain: "BroBackground", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono audio converter"])
+    }
+
+    // Same tap/converter shape as startListening() above (and WakeWordDetector's, once that's
+    // merged in) — one buffer per convert() call, guarded so AVAudioConverter can't re-pull and
+    // duplicate it (see startListening()'s own comment on this exact bug for the full story).
+    inputNode.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
+      guard let self else { return }
+      let ratio = targetFormat.sampleRate / inputFormat.sampleRate
+      let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+      guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+      var convError: NSError?
+      var suppliedBuffer = false
+      converter.convert(to: converted, error: &convError) { _, outStatus in
+        if suppliedBuffer {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        suppliedBuffer = true
+        outStatus.pointee = .haveData
+        return buffer
+      }
+      guard convError == nil, let channelData = converted.int16ChannelData else { return }
+      let frameLength = Int(converted.frameLength)
+      let data = Data(bytes: channelData[0], count: frameLength * MemoryLayout<Int16>.size)
+      self.enrollmentTask?.send(.data(data)) { _ in }
+    }
+
+    engine.prepare()
+    // engine.reset() before starting: same reasoning as WakeWordDetector's own fix (once merged
+    // in) — clears stale internal node/format state left over from whatever this session was
+    // last configured for, rather than assuming a freshly-constructed AVAudioEngine has none.
+    engine.reset()
+    do {
+      try engine.start()
+    } catch {
+      teardownEnrollmentCapture()
+      throw error
+    }
+  }
+
+  /// Tells the server recording is done and to average+save — actual teardown (engine/tap/
+  /// session/socket) happens once enrollment-done/enrollment-error comes back over the socket
+  /// (see handleEnrollmentMessage below), not here, so whatever's still in flight has a chance to
+  /// actually reach the server before the connection closes under it.
+  func finishEnrollment() {
+    sendEnrollmentControl(["type": "finish-enrollment"])
+  }
+
+  /// Involuntary stop (app backgrounded mid-enrollment, user backs out) — unlike finishEnrollment,
+  /// discards rather than asking the server to save whatever was captured so far.
+  func cancelEnrollment() {
+    teardownEnrollmentCapture()
+    enrollmentTask?.cancel(with: .normalClosure, reason: nil)
+    enrollmentTask = nil
+  }
+
+  private func teardownEnrollmentCapture() {
+    enrollmentEngine?.stop()
+    enrollmentEngine?.inputNode.removeTap(onBus: 0)
+    enrollmentEngine = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
+
+  private func sendEnrollmentControl(_ obj: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj), let text = String(data: data, encoding: .utf8) else { return }
+    enrollmentTask?.send(.string(text)) { _ in }
+  }
+
+  private func receiveEnrollmentMessage() {
+    guard let task = enrollmentTask else { return }
+    task.receive { [weak self] result in
+      guard let self else { return }
+      switch result {
+      case .success(let message):
+        if case .string(let text) = message { self.handleEnrollmentMessage(text) }
+        self.receiveEnrollmentMessage()
+      case .failure:
+        break // socket closed/errored — nothing more to receive; capture was already torn down
+              // by whichever of finishEnrollment/cancelEnrollment/an error response triggered this
+      }
+    }
+  }
+
+  // enrollment-progress forwards straight through as it arrives (app.js renders "N seconds
+  // recorded so far" live); enrollment-done/enrollment-error both end the session, so both tear
+  // down capture and close the socket the same way, just with a different event name.
+  private func handleEnrollmentMessage(_ text: String) {
+    guard let data = text.data(using: .utf8),
+          let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let type = msg["type"] as? String else { return }
+
+    switch type {
+    case "enrollment-progress":
+      BroBackgroundPlugin.forwardRaw(event: "enrollment-progress", jsonText: text)
+    case "enrollment-done", "enrollment-error":
+      teardownEnrollmentCapture()
+      BroBackgroundPlugin.forwardRaw(event: type, jsonText: text)
+      enrollmentTask?.cancel(with: .normalClosure, reason: nil)
+      enrollmentTask = nil
+    default:
+      break
+    }
+  }
+
   // MARK: - Notifications
 
   private func showNeedsAttentionNotification(_ text: String) {

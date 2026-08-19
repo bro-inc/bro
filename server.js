@@ -13,20 +13,66 @@
 //                        never has to ship inside the app bundle. Also token-gated, even though
 //                        it never touches per-user data itself — an unauthenticated client
 //                        shouldn't get free use of the Deepgram key either.
+//   /voiceprint?token=...       — enrollment: client streams raw PCM16 (binary frames, no header
+//                                 byte — this socket is single-purpose, unlike mans-best-friend's
+//                                 shared audio socket), server responds with enrollment-progress
+//                                 / enrollment-done / enrollment-error (see voiceprints.js).
+//   POST /voiceprint/classify   — one-shot: raw PCM16 body, { matched, score } back. What the
+//                                 wake-word trigger calls to gate itself against the enrolled
+//                                 voice — see voiceprints.js's classifySpeaker.
 import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import path from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { runTask } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+import { initVoiceprints, classifySpeaker, startEnrollment, feedEnrollment, finishEnrollment, cancelEnrollment } from "./voiceprints.js";
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
 // UI_BRIDGE_PORT (the local-dev override name) when both are present.
 const PORT = Number(process.env.PORT || process.env.UI_BRIDGE_PORT || 8787);
 
+// Voice fingerprinting (voiceprints.js) runs as a local Python sidecar — TitaNet via NeMo, no
+// pure-JS equivalent. Spawned and health-checked below, before this server starts accepting
+// connections — same shape as mans-best-friend's server.js (that repo's original voice-gate
+// design), adjusted for this app's actual venv/entry-point layout (see Dockerfile).
+const SIDECAR_PORT = 8008;
+const SIDECAR_URL = `http://127.0.0.1:${SIDECAR_PORT}`;
+const SIDECAR_PYTHON = path.join(process.cwd(), ".venv-nemo", "bin", "python3");
+
+function startSidecar() {
+  const child = spawn(SIDECAR_PYTHON, ["-m", "uvicorn", "sidecar.embed_server:app", "--host", "127.0.0.1", "--port", String(SIDECAR_PORT)], {
+    cwd: process.cwd(),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.on("data", (d) => process.stdout.write(`[sidecar] ${d}`));
+  child.stderr.on("data", (d) => process.stderr.write(`[sidecar] ${d}`));
+  child.on("exit", (code) => {
+    if (code !== null && code !== 0) console.error(`[sidecar] exited with code ${code}`);
+  });
+  return child;
+}
+
+async function waitForSidecar(url, timeoutMs = 60000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${url}/health`);
+      if (res.ok) return;
+    } catch {
+      // not up yet
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error("voiceprint sidecar did not become healthy in time");
+}
+
 const httpServer = createServer();
 const bridgeWss = new WebSocketServer({ noServer: true });
 const sttWss = new WebSocketServer({ noServer: true });
+const voiceprintWss = new WebSocketServer({ noServer: true });
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -42,6 +88,22 @@ function readJsonBody(req) {
         reject(e);
       }
     });
+    req.on("error", reject);
+  });
+}
+
+// For /voiceprint/classify's raw PCM16 body — a few seconds of 16kHz mono audio, a few hundred
+// KB at most, well under the cap below.
+function readRawBody(req, maxBytes = 4_000_000) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) req.destroy(new Error("body too large"));
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
 }
@@ -142,6 +204,38 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
+  // What the wake-word trigger calls natively to gate itself against the enrolled voice — see
+  // WakeWordPlugin's trigger handler (once merged in). Token-gated like every other per-user
+  // route here; body is raw PCM16, not JSON, since this is audio, not a control message.
+  if (pathname === "/voiceprint/classify" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/voiceprint/classify" && req.method === "POST") {
+    setCorsHeaders(res);
+    const userId = verifySessionToken(new URL(req.url, "http://localhost").searchParams.get("token"));
+    if (!userId) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Missing or invalid session token." }));
+      return;
+    }
+    readRawBody(req)
+      .then(async (body) => {
+        const pcm = new Int16Array(body.buffer, body.byteOffset, body.length / 2);
+        const result = await classifySpeaker(userId, pcm);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result));
+      })
+      .catch((e) => {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
+    return;
+  }
+
   res.writeHead(404);
   res.end();
 });
@@ -162,6 +256,9 @@ httpServer.on("upgrade", (req, socket, head) => {
     const encoding = searchParams.get("encoding");
     const sampleRate = searchParams.get("sample_rate");
     sttWss.handleUpgrade(req, socket, head, (ws) => sttWss.emit("connection", ws, userId, { encoding, sampleRate }));
+  } else if (pathname === "/voiceprint") {
+    if (!userId) return socket.destroy();
+    voiceprintWss.handleUpgrade(req, socket, head, (ws) => voiceprintWss.emit("connection", ws, userId));
   } else {
     socket.destroy();
   }
@@ -247,4 +344,67 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   clientWs.on("close", () => dgWs.close());
 });
 
-httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${PORT}/auth/google, bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt`));
+// Enrollment: client sends { type: "start-enrollment" } (JSON, no name field — one profile per
+// userId, unlike mans-best-friend's single-device multi-named-profile design), then a run of
+// binary PCM16 frames (raw, no header byte — unlike /stt this socket is single-purpose, so
+// there's nothing to disambiguate), then { type: "finish-enrollment" } to end and trigger the
+// average+save. cancelEnrollment() on close covers a dropped connection mid-recording so a
+// half-finished session doesn't linger in voiceprints.js's activeChunks map forever.
+voiceprintWss.on("connection", (ws, userId) => {
+  console.log(`[voiceprint] connection opened (${userId})`);
+  let enrolling = false;
+
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+      if (!enrolling || data.length === 0) return;
+      // Copy into a fresh buffer — data's byteOffset isn't guaranteed 2-byte aligned, which
+      // Int16Array requires of its backing buffer (same reasoning as mans-best-friend's server.js).
+      const pcm = new Int16Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.length));
+      try {
+        const seconds = feedEnrollment(userId, pcm);
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "enrollment-progress", seconds }));
+      } catch (e) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "enrollment-error", error: String(e.message ?? e) }));
+      }
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === "start-enrollment") {
+      startEnrollment(userId);
+      enrolling = true;
+      console.log(`[voiceprint] enrollment recording started (${userId})`);
+    } else if (msg.type === "finish-enrollment") {
+      if (!enrolling) return;
+      enrolling = false;
+      finishEnrollment(userId)
+        .then((result) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "enrollment-done", seconds: result.seconds }));
+        })
+        .catch((e) => {
+          console.error(`[voiceprint] enrollment error (${userId})`, e);
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "enrollment-error", error: String(e.message ?? e) }));
+        });
+    }
+  });
+
+  ws.on("close", () => {
+    console.log(`[voiceprint] connection closed (${userId})`);
+    if (enrolling) cancelEnrollment(userId); // dropped mid-recording — don't leave a stale session
+  });
+});
+
+// Sidecar has to be healthy before this server starts accepting connections — a classify/enroll
+// call landing before it's up would just fail confusingly instead of the app seeing a clean
+// "still starting" state. See voiceprints.js/Dockerfile for why this exists at all.
+startSidecar();
+await waitForSidecar(SIDECAR_URL);
+initVoiceprints(SIDECAR_URL);
+
+httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${PORT}/auth/google, bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt, voiceprint on ws://localhost:${PORT}/voiceprint`));

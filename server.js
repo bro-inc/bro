@@ -438,10 +438,11 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // opposite, simpler approach on purpose: react to speech_final directly, no UtteranceEnd at all,
   // trading some risk of a noise-triggered false pause for lower latency. endpointing must stay ON
   // (confirmed directly: fully disabling it made is_final finalize in ~4s instead of ~1s, not a
-  // speech_final-only knob as first assumed) — 500 is a first attempt at a lower floor than the
-  // previously-used 1000ms; utterance_end_ms is left in place (harmless, just unused right now)
-  // so UtteranceEnd-based clients like wakeword-test keep working unchanged if that's picked back
-  // up later.
+  // speech_final-only knob as first assumed). Tried 500ms, then 1000ms (felt more than 2x longer
+  // than 500, not just 2x, per direct feedback testing this live), then 700ms as a middle point —
+  // settled back on 500ms. utterance_end_ms is left in place (harmless, just unused right now) so
+  // UtteranceEnd-based clients like wakeword-test keep working unchanged if that's picked back up
+  // later.
   let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=500&utterance_end_ms=1000";
   if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;

@@ -393,16 +393,50 @@ deliberately not started yet:
   this plus a full agent/subagent/communicator/tasks architecture on top of it, but that whole
   stack currently has real bugs — not merged.)
 
-## `ui/conversation` — bare conversational turn-taking (branch `conversation-turntaking`, off `wakeword`)
-The minimal piece pulled out on its own, deliberately without wake word, tools/tasks, or the
-communicator/judge-listening machinery: talk, stop talking, get a spoken reply back, repeat —
-continuously, no push-to-talk. Press "Start conversation" once; after that the only turn-boundary
-signal is Deepgram's `UtteranceEnd` (server.js's `/stt` already runs `endpointing=1000` +
-`utterance_end_ms=1000`, unchanged from the wakeword branch) — no button per turn, and an
-`UtteranceEnd` with nothing actually transcribed is ignored (stays in the same listening turn)
-rather than round-tripping an empty message. One mic stream is opened once per conversation and
-reused across turns; each turn gets its own `/stt` socket + `MediaRecorder`, closed and drained
-(same stop-then-800ms-flush sequence `ui/chat-test` already proved out) before the accumulated
-transcript is sent. Reuses `/chat-test` (plain `plainChat` completion, no tools) and `/tts`
-(Fish Audio) from server.js as-is. The mic is not being captured again until the reply has
-finished playing, so the assistant can't hear its own voice.
+## `ui/conversation` — conversational turn-taking + wake word (branch `conversation-turntaking`, off `wakeword`)
+Talk, stop talking, get a spoken reply back, repeat — continuously, no push-to-talk. Turn boundary
+is Deepgram's `speech_final` (noisier but lower-latency than `UtteranceEnd`) reacted to directly via
+a speculative-commit scheme: firing `/chat-test` immediately on speech_final without stopping the
+mic, so a false "they're done" just gets discarded and folded into the growing sentence on the next
+pause instead of cutting anyone off. Only a checkpoint still current when its reply arrives actually
+commits (stops the mic, speaks, opens the next turn). A guard (`lastCheckpointedText`) skips
+re-starting a checkpoint if the transcript hasn't actually grown since the last attempt — needed
+because Deepgram can fire `speech_final` more than once for the same content, sometimes with an
+empty transcript that renders nothing on screen, which used to silently abort the real in-flight
+checkpoint and leave nothing to replace it (a real, confirmed bug — the turn stuck on
+"thinking..." forever). One mic stream is opened once per conversation and reused across turns;
+each turn gets its own `/stt` socket + `MediaRecorder`. Reuses `/chat-test` (plain `plainChat`
+completion, no tools) and `/tts` (Fish Audio) from server.js as-is. The mic is not being captured
+again until the reply has finished playing, so the assistant can't hear its own voice.
+
+Wake word: openWakeWord's "hey_jarvis" ONNX models via `onnxruntime-web`, fully on-device (no audio
+leaves the browser for this part) — ported from the `wakeword` branch's own proven pipeline
+(`ui/wakeword-test/main.js`/`WakeWordDetector.swift`: melspectrogram -> embedding -> wakeword score
+per 80ms chunk). Added as minimally/additively as possible: its own separate `getUserMedia`
+stream and constraints (`echoCancellation`/`noiseSuppression`/`autoGainControl` off, tuned for the
+model), completely isolated from the conversation loop's own mic — on trigger it just clicks the
+existing "Start conversation" button programmatically. No re-arming after a turn yet, no
+answer-window/pendingQuestion gating — that fuller turn-taking design (wake word OR landing inside
+a short window after the assistant asks a question, gated via the model judging "is this actually
+an answer") was built once already but reverted along with everything else below when chasing a
+separate latency bug turned out to need a clean baseline; worth re-adding once the current version
+is solid.
+
+Two real, confirmed-not-guessed latency bugs found via `diag.log` (see below), not assumption:
+server.js never propagated a client's aborted `/chat-test` fetch to the actual outbound LLM call,
+so a superseded checkpoint kept running server-side for nothing — confirmed directly: one burst of
+rapid pauses produced five overlapping, fully uncancelled LLM calls contending for the same
+provider concurrency, two of them taking 18.8s/31.2s while an isolated call took 4.7s. Fixed by
+threading an `AbortSignal` from the client fetch through `server.js` into `agent.js`'s `plainChat`
+(`llm.chat.completions.create(params, { signal })`) — wired to `res`'s (not `req`'s — confirmed
+directly as a second real bug: `req`'s `"close"` fires once the small JSON body finishes being
+read, essentially instantly, cancelling every call regardless of whether it was really superseded)
+`"close"` event, guarded by `!res.writableEnded` so normal completions aren't affected.
+
+`diag.log` (repo root, gitignored): server-side `[diag]` lines (per-request timing breakdowns for
+`/chat-test` and `/tts`, including Fish Audio's own time-to-first-response, previously invisible)
+and client-side lines forwarded through a new `/log` endpoint (same pattern as the `wakeword`
+branch's own, unauthenticated by design) — both land in one file, readable directly without
+terminal or browser-devtools access. This is what made diagnosing the above possible instead of
+guessing blind; earlier guesses in this session (MediaRecorder/WebM container lag, wake-word ONNX
+inference contending for the main thread) were each disproven by evidence gathered the same way.

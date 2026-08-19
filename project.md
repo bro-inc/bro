@@ -389,4 +389,20 @@ deliberately not started yet:
   `finishListening()`) — this is specifically about the question-answering turn.
 - Wake-word activation — say "Hey Bro" to start listening, the same interaction shape as
   "Hey Siri"/"Hey Google" — instead of requiring a tap to arm the mic. The obvious
-  precondition for anything actually hands-free/screen-free.
+  precondition for anything actually hands-free/screen-free. (A separate `wakeword` branch has
+  this plus a full agent/subagent/communicator/tasks architecture on top of it, but that whole
+  stack currently has real bugs — not merged.)
+
+## `ui/conversation` — bare conversational turn-taking (branch `conversation-turntaking`, off `wakeword`)
+The minimal piece pulled out on its own, deliberately without wake word, tools/tasks, or the
+communicator/judge-listening machinery: talk, stop talking, get a spoken reply back, repeat —
+continuously, no push-to-talk. Press "Start conversation" once; after that the only turn-boundary
+signal is Deepgram's `UtteranceEnd` (server.js's `/stt` already runs `endpointing=1000` +
+`utterance_end_ms=1000`, unchanged from the wakeword branch) — no button per turn, and an
+`UtteranceEnd` with nothing actually transcribed is ignored (stays in the same listening turn)
+rather than round-tripping an empty message. One mic stream is opened once per conversation and
+reused across turns; each turn gets its own `/stt` socket + `MediaRecorder`, closed and drained
+(same stop-then-800ms-flush sequence `ui/chat-test` already proved out) before the accumulated
+transcript is sent. Reuses `/chat-test` (plain `plainChat` completion, no tools) and `/tts`
+(Fish Audio) from server.js as-is. The mic is not being captured again until the reply has
+finished playing, so the assistant can't hear its own voice.

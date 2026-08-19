@@ -291,9 +291,17 @@ httpServer.on("request", (req, res) => {
           res.end(JSON.stringify({ error: errText || `Fish Audio returned ${fishRes.status}` }));
           return;
         }
-        const audioBuffer = Buffer.from(await fishRes.arrayBuffer());
-        res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": audioBuffer.length });
-        res.end(audioBuffer);
+        // Stream bytes straight through as Fish Audio sends them, instead of buffering the whole
+        // reply into one Buffer first (the old `await fishRes.arrayBuffer()`). No Content-Length —
+        // that's what tells Node to use chunked transfer-encoding, which is what lets the client
+        // start playing (see ui/conversation/main.js's MSE-based playback) before generation has
+        // even finished, rather than waiting on the slowest leg (full server-side buffer, THEN full
+        // client-side download) before any audio can start. Whether Fish Audio itself generates
+        // progressively or sends it all at once server-side is out of our control either way — this
+        // is strictly no worse, and removes one whole buffering hop on our own end regardless.
+        res.writeHead(200, { "Content-Type": "audio/mpeg" });
+        for await (const chunk of fishRes.body) res.write(chunk);
+        res.end();
       })
       .catch((e) => {
         console.error("[tts] error:", e);
@@ -424,19 +432,17 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // ScriptProcessorNode streaming raw PCM, same technique its wake-word capture already used) —
   // omitted only for whatever other container-format client might still exist.
   //
-  // endpointing=1000: tried disabling this ENTIRELY (endpointing=false) after `speech_final` kept
-  // firing on background noise alone — confirmed directly that was worse, not better: with it off,
-  // is_final/UtteranceEnd both stopped finalizing quickly at all, taking ~4s even when the person
-  // had gone silent after well under 1s of real speech (last_word_end sub-1s, but nothing finalized
-  // until ~4s of wall-clock time passed) — even over a raw-PCM stream confirmed arriving in real
-  // time, ruling out a transport-lag explanation. endpointing appears to be what lets Deepgram
-  // finalize `is_final` promptly at all, not purely a speech_final-only knob as first assumed;
-  // 1000ms restores that without the earlier 300ms's twitchiness. speech_final itself is still not
-  // acted on client-side (see checkPause) — only utterance_end_ms's UtteranceEnd message drives a
-  // pause check — the dedup + 2s force-complete-after-silence logic there already absorbs a
-  // spurious extra fire either way, so there's no real downside to leaving endpointing on now.
-  // utterance_end_ms=1000 is Deepgram's documented FLOOR for that param, cannot go lower.
-  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=1000&utterance_end_ms=1000";
+  // endpointing=500: ui/wakeword-test's checkPause (see its own comments) deliberately does NOT
+  // act on speech_final directly — it was observed firing on background noise alone, and only acts
+  // on the separate UtteranceEnd message instead. ui/conversation (see its main.js) is trying the
+  // opposite, simpler approach on purpose: react to speech_final directly, no UtteranceEnd at all,
+  // trading some risk of a noise-triggered false pause for lower latency. endpointing must stay ON
+  // (confirmed directly: fully disabling it made is_final finalize in ~4s instead of ~1s, not a
+  // speech_final-only knob as first assumed) — 500 is a first attempt at a lower floor than the
+  // previously-used 1000ms; utterance_end_ms is left in place (harmless, just unused right now)
+  // so UtteranceEnd-based clients like wakeword-test keep working unchanged if that's picked back
+  // up later.
+  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=500&utterance_end_ms=1000";
   if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });

@@ -13,11 +13,13 @@
   .turn.user { background: #f0eefe; }
   .turn.assistant { background: #f7f7f7; }
   .turn .label { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 2px; }
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #f7f7f7;
+         padding: 12px; height: 140px; overflow-y: auto; border-radius: 6px; margin-top: 16px; }
 </style>
 </head>
 <body>
   <h2>conversation — auto turn-taking, no button per turn</h2>
-  <p style="color:#666">Say something, then stop. It notices the pause (Deepgram's UtteranceEnd) and replies — no push-to-talk.</p>
+  <p style="color:#666">Say something, then stop. It notices the pause (Deepgram's speech_final, endpointing=500ms) and replies — no push-to-talk. Note: this can occasionally cut you off mid-thought if you pause, since it can't tell a genuine end-of-thought from a quick pause to think.</p>
 
   <div>
     <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
@@ -30,6 +32,7 @@
   <div id="partial"></div>
 
   <div id="turns"></div>
+  <div id="log"></div>
 
   <script src="main.js"></script>
 </body>

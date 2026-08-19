@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>conversation</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { font-size: 16px; padding: 12px 24px; margin-right: 8px; }
+  #toggleBtn.live { background: #e53e3e; color: #fff; }
+  #status { font-size: 14px; color: #5b3fe5; font-weight: 600; margin: 12px 0; }
+  #partial { font-size: 13px; color: #999; font-style: italic; min-height: 18px; }
+  .turn { margin: 10px 0; padding: 10px 12px; border-radius: 8px; }
+  .turn.user { background: #f0eefe; }
+  .turn.assistant { background: #f7f7f7; }
+  .turn .label { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 2px; }
+</style>
+</head>
+<body>
+  <h2>conversation — auto turn-taking, no button per turn</h2>
+  <p style="color:#666">Say something, then stop. It notices the pause (Deepgram's UtteranceEnd) and replies — no push-to-talk.</p>
+
+  <div>
+    <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
+  </div>
+  <div style="margin-top:12px">
+    <button id="toggleBtn">Start conversation</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+  <div id="status">idle</div>
+  <div id="partial"></div>
+
+  <div id="turns"></div>
+
+  <script src="main.js"></script>
+</body>
+</html>

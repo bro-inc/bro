@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>chat latency test</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { font-size: 16px; padding: 12px 24px; margin-right: 8px; }
+  #micBtn.recording { background: #e53e3e; color: #fff; }
+  #status { font-size: 14px; color: #5b3fe5; font-weight: 600; margin: 12px 0; }
+  .turn { margin: 10px 0; padding: 10px 12px; border-radius: 8px; }
+  .turn.user { background: #f0eefe; }
+  .turn.assistant { background: #f7f7f7; }
+  .turn .label { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 2px; }
+  .timing { font-family: ui-monospace, monospace; font-size: 12px; color: #666; margin-top: 4px; }
+  #log { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; background: #f7f7f7;
+         padding: 12px; height: 160px; overflow-y: auto; border-radius: 6px; margin-top: 16px; }
+</style>
+</head>
+<body>
+  <h2>chat latency test — plain deepseek-v4-flash, no tools/tasks/communicator</h2>
+
+  <div>
+    <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
+  </div>
+  <div style="margin-top:12px">
+    <button id="micBtn">🎤 Hold to talk</button>
+    <button id="resetBtn">Reset conversation</button>
+  </div>
+  <div id="status">idle</div>
+
+  <div id="turns"></div>
+  <div id="log"></div>
+
+  <script src="main.js"></script>
+</body>
+</html>

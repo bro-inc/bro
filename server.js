@@ -2,13 +2,15 @@
 //   POST /auth/google — verifies a Google ID token (auth.js) and returns a session token. The
 //                        one plain HTTP route on this server; everything else is WebSocket.
 //   /bridge?token=...  — the JSON round trip bridge.js uses for every human-in-the-loop gate
-//                        (wallet sheet, question dropdown, phone unlock), plus the one plain
-//                        message the app sends the other direction: { type: "start_task",
-//                        prompt } to kick off runTask. The session token in the query string is
-//                        what makes this multi-user: it's verified before the upgrade completes,
-//                        and everything from here on is scoped to that one userId — a different
-//                        user's socket, wallet, phone keystore, and Browserbase context are never
-//                        reachable from this connection.
+//                        (wallet sheet, question dropdown, phone unlock) and for pushed
+//                        communicator_announce messages (see pushCommunicatorAnnounce below), plus
+//                        the plain client-initiated { type: "start_task", prompt } the main app
+//                        (ui/src/app.js) still sends to kick off a task directly — it hasn't been
+//                        migrated onto the communicator flow the way ui/wakeword-test/main.js has.
+//                        The session token in the query string is what makes this multi-user: it's
+//                        verified before the upgrade completes, and everything from here on is
+//                        scoped to that one userId — a different user's socket, wallet, phone
+//                        keystore, and Browserbase context are never reachable from this connection.
 //   /stt?token=...     — a thin audio proxy to Deepgram nova-3. Exists only so DEEPGRAM_API_KEY
 //                        never has to ship inside the app bundle. Also token-gated, even though
 //                        it never touches per-user data itself — an unauthenticated client
@@ -22,14 +24,40 @@
 //                                 voice — see voiceprints.js's classifySpeaker.
 //   GET  /voiceprint/status     — { enrolled: bool }. What the app checks right after sign-in to
 //                                 decide whether to show the first-run voice-enrollment screen.
+//   POST /tts          — text-to-speech proxy to Fish Audio (s2.1-pro-free, fixed voice), same
+//                        never-ship-the-key reasoning as /stt. Returns raw audio/mpeg bytes.
+//   POST /chat-test     — plain tool-free chat completion on the main model (agent.js's
+//                        plainChat), for ui/chat-test's isolated model-latency test and
+//                        ui/conversation's turn-taking — no communicator, no tasks, no tools in
+//                        the picture at all. Optional `pendingQuestion` folds in "is this even
+//                        addressed to me" alongside the real reply — see plainChat's own comment.
+//   POST /log          — lets the browser forward its console output here, appended to the same
+//                        diag.log file as this server's own [diag] lines (see diagLog below) — so
+//                        client-side and server-side diagnostics land in one place readable
+//                        without needing terminal/browser-devtools access at all. Unauthenticated
+//                        on purpose (debug-only, touches no per-user state).
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { runTask } from "./agent.js";
+import { runTask, quickSideReply, plainChat, NOT_FOR_ME } from "./agent.js";
+import { runCommunicatorTurn, runAnnounceTurn } from "./communicator.js";
+import { taskEvents, getUnannounced } from "./tasks.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { initVoiceprints, classifySpeaker, startEnrollment, feedEnrollment, finishEnrollment, cancelEnrollment, hasProfile } from "./voiceprints.js";
+
+// All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
+// read directly (Read/tail diag.log) without needing access to whatever terminal this process
+// happens to be running in, or a live browser-devtools connection. Fire-and-forget: a failed write
+// here should never be what breaks a request.
+function diagLog(line) {
+  const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
+  console.log(stamped);
+  appendFile("diag.log", stamped + "\n").catch(() => {});
+}
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
@@ -124,9 +152,52 @@ function setCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 }
+// Fires whenever a minion pauses/finishes/errors (tasks.js) — pushes a communicator turn right
+// then instead of waiting for the user to talk again, so a completed task gets announced (and its
+// browser tab killed, if the communicator decides nothing more is coming) promptly instead of
+// sitting silently until the next time the user happens to say something. `announceInFlight`
+// guards against two of these overlapping for the same user (two minions finishing seconds apart);
+// the while-loop inside re-checks getUnannounced() after each turn so an update that arrives WHILE
+// a turn is running still gets its own turn right after, rather than waiting for a third event.
+const announceInFlight = new Set();
+
+taskEvents.on("update", (userId) => {
+  pushCommunicatorAnnounce(userId).catch((e) => console.error("[communicator] announce failed:", e));
+});
+
+async function pushCommunicatorAnnounce(userId) {
+  if (announceInFlight.has(userId)) {
+    console.log(`[server] pushCommunicatorAnnounce: already in flight for ${userId}, skipping (getUnannounced will still be picked up by that run's own while-loop)`);
+    return;
+  }
+  announceInFlight.add(userId);
+  try {
+    while (getUnannounced(userId).length) {
+      const ws = getSocket(userId);
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        console.log(`[server] pushCommunicatorAnnounce: nobody connected for ${userId} — leaving unannounced for later`);
+        break;
+      }
+      const judgment = await runAnnounceTurn(userId, { quickSideReply });
+      console.log(`[server] pushCommunicatorAnnounce: judgment for ${userId} = ${JSON.stringify(judgment)}`);
+      if (judgment?.reply) ws.send(JSON.stringify({ type: "communicator_announce", text: judgment.reply }));
+    }
+  } finally {
+    announceInFlight.delete(userId);
+  }
+}
+
 
 httpServer.on("request", (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
+  // Diagnostics only, per request: a timestamp the INSTANT Node's own HTTP layer dispatches this
+  // request, before any of our own body-parsing/routing work — catches event-loop congestion
+  // (something else keeping Node busy) that wouldn't show up in any downstream, code-measured
+  // duration, since those all start their own clocks only once this handler is already running.
+  const reqRecvAt = Date.now();
+  if (pathname === "/chat-test" || pathname === "/tts") {
+    diagLog(`[diag] ${req.method} ${pathname} received`); // diagLog's own prefix already timestamps this
+  }
 
   if (pathname === "/auth/google" && req.method === "OPTIONS") {
     // Preflight: a POST with a JSON body isn't a CORS "simple request," so the WebView sends this
@@ -186,7 +257,14 @@ httpServer.on("request", (req, res) => {
   // TEMP DEBUG: lets the app forward its console output here since WKWebView console.log never
   // reaches the OS unified log (Capacitor doesn't bridge it) — makes client-side logs visible in
   // this process's stdout instead of requiring Safari Web Inspector. Remove once simulator
-  // testing is done; unauthenticated on purpose, it's not touching any per-user state.
+  // testing is done; unauthenticated on purpose, it's not touching any per-user state. Also now
+  // what ui/conversation/main.js's log() forwards to — routed through diagLog (not plain
+  // console.log) so it lands in diag.log too, not just this process's stdout. Confirmed directly
+  // as a real bug, by request: a SECOND, near-identical /log handler had been added further down
+  // this file, using diagLog — but since this one (already here, pre-dating that addition) matches
+  // first in the if-chain, that second one was completely unreachable dead code, and zero
+  // client-side lines ever actually made it into diag.log despite looking like they should have.
+  // Removed the duplicate; this is now the only /log handler.
   if (pathname === "/log" && req.method === "OPTIONS") {
     setCorsHeaders(res);
     res.writeHead(204);
@@ -197,7 +275,7 @@ httpServer.on("request", (req, res) => {
   if (pathname === "/log" && req.method === "POST") {
     setCorsHeaders(res);
     readJsonBody(req)
-      .then(({ message }) => console.log(`[client] ${message}`))
+      .then(({ message }) => diagLog(`[client] ${message}`))
       .catch(() => {})
       .finally(() => {
         res.writeHead(204);
@@ -210,6 +288,24 @@ httpServer.on("request", (req, res) => {
   // WakeWordPlugin's trigger handler (once merged in). Token-gated like every other per-user
   // route here; body is raw PCM16, not JSON, since this is audio, not a control message.
   if (pathname === "/voiceprint/classify" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // Mid-listening communicator call — see project.md. Called after every ~1s pause Deepgram's
+  // endpointing/UtteranceEnd detects, not on a fixed schedule. Decides directed/complete as
+  // before, but is now a small TOOL-CALLING loop (runCommunicatorTurn, communicator.js) instead of
+  // a single JSON-only call: it can look up existing tasks (search_tasks) and, for a status
+  // question, forward it straight into that task's own conversation (ask_subagent) to get a real
+  // answer instead of guessing — then finalizes with the respond tool. mode "new_task" spawns a
+  // genuinely concurrent runTask() (own taskId, own Browserbase session, tracked in tasks.js) that
+  // this endpoint does NOT wait on; the caller gets back just a short spoken acknowledgment and
+  // goes straight back to listening. Multiple such tasks can be running at once for the same user.
+  // This is one of two ways the communicator ever runs now — see pushCommunicatorAnnounce above
+  // for the other (minion-driven, no user utterance involved).
+  if (pathname === "/judge-listening" && req.method === "OPTIONS") {
     setCorsHeaders(res);
     res.writeHead(204);
     res.end();
@@ -238,7 +334,137 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
+  if (pathname === "/judge-listening" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(async ({ token, conversation, segment, forceDirected, forceComplete }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        // forceDirected: true only right after the wake word (see ui/wakeword-test/main.js's
+        // onWakeTriggered) — a hard guarantee enforced in runCommunicatorTurn itself, not just a
+        // prompt hint the model could still get wrong. forceComplete: true only on the one retry
+        // fired 2s after an incomplete verdict with nothing new said since — same deal, enforced
+        // in code, not just asked for.
+        const judgment = await runCommunicatorTurn(userId, conversation, segment, { runTask, quickSideReply }, { forceDirected: !!forceDirected, forceComplete: !!forceComplete });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(judgment));
+      })
+      .catch((e) => {
+        console.error("[judge-listening] error:", e);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          directed: true,
+          complete: true,
+          mode: "reply",
+          reply: "Sorry, I'm having trouble right now.",
+          reason: `error: ${e.message ?? e}`,
+        }));
+      });
+    return;
+  }
+
+  // Text-to-speech proxy — Fish Audio's s2.1-pro-free (free through end of August), a fixed
+  // reference_id (voice) picked once here rather than left client-configurable. Exists only so
+  // FISH_AUDIO_API_KEY never has to ship to the browser, same reasoning as /stt and
+  // DEEPGRAM_API_KEY. Token-gated for the same reason too — an unauthenticated client shouldn't
+  // get free use of the key either. Returns raw audio/mpeg bytes directly (not JSON-wrapped) so
+  // the client can hand the response straight to an <audio> element/Audio() via a Blob URL.
+  if (pathname === "/tts" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/tts" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(async ({ token, text }) => {
+        if (!verifySessionToken(token)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (!text || !String(text).trim()) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "text is required" }));
+          return;
+        }
+        const key = process.env.FISH_AUDIO_API_KEY;
+        if (!key) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "FISH_AUDIO_API_KEY is not set" }));
+          return;
+        }
+        // Diagnostics only, per request: this is the piece we had ZERO visibility into before —
+        // ui/conversation/main.js only ever measured firstByteMs from ITS OWN fetch, which bundles
+        // together our own request-handling overhead, the network hop to Fish Audio, however long
+        // Fish Audio itself takes before sending ANY bytes back, and the hop back to the browser,
+        // all as one number. Splitting it here tells us which piece is actually slow.
+        const tFishCallStart = Date.now();
+        const fishRes = await fetch("https://api.fish.audio/v1/tts", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+            model: "s2.1-pro-free",
+          },
+          body: JSON.stringify({
+            text,
+            reference_id: "75db9ff7e9064e3389e6490025b97974",
+            format: "mp3",
+          }),
+        });
+        const tFishHeaders = Date.now();
+        diagLog(`[diag] /tts: queued-before-fish-call=${tFishCallStart - reqRecvAt}ms · fish-call-to-headers=${tFishHeaders - tFishCallStart}ms (Fish Audio's own time-to-first-response) · status=${fishRes.status}`);
+        if (!fishRes.ok) {
+          const errText = await fishRes.text().catch(() => "");
+          console.error(`[tts] Fish Audio error ${fishRes.status}: ${errText}`);
+          res.writeHead(fishRes.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: errText || `Fish Audio returned ${fishRes.status}` }));
+          return;
+        }
+        // Stream bytes straight through as Fish Audio sends them, instead of buffering the whole
+        // reply into one Buffer first (the old `await fishRes.arrayBuffer()`). No Content-Length —
+        // that's what tells Node to use chunked transfer-encoding, which is what lets the client
+        // start playing (see ui/conversation/main.js's MSE-based playback) before generation has
+        // even finished, rather than waiting on the slowest leg (full server-side buffer, THEN full
+        // client-side download) before any audio can start. Whether Fish Audio itself generates
+        // progressively or sends it all at once server-side is out of our control either way — this
+        // is strictly no worse, and removes one whole buffering hop on our own end regardless.
+        res.writeHead(200, { "Content-Type": "audio/mpeg" });
+        let bytesStreamed = 0, firstChunkAt = null;
+        for await (const chunk of fishRes.body) {
+          if (firstChunkAt === null) {
+            firstChunkAt = Date.now();
+            diagLog(`[diag] /tts: first body chunk from Fish Audio at +${firstChunkAt - tFishCallStart}ms since the call started (headers arrived ${firstChunkAt - tFishHeaders}ms before this)`);
+          }
+          bytesStreamed += chunk.length;
+          res.write(chunk);
+        }
+        res.end();
+        diagLog(`[diag] /tts: done, total server-side time=${Date.now() - reqRecvAt}ms, ${bytesStreamed} bytes streamed`);
+      })
+      .catch((e) => {
+        console.error("[tts] error:", e);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
+    return;
+  }
+
   if (pathname === "/voiceprint/status" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/chat-test" && req.method === "OPTIONS") {
     setCorsHeaders(res);
     res.writeHead(204);
     res.end();
@@ -255,6 +481,66 @@ httpServer.on("request", (req, res) => {
     }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ enrolled: hasProfile(userId) }));
+    return;
+  }
+
+  if (pathname === "/chat-test" && req.method === "POST") {
+    setCorsHeaders(res);
+    // Propagates a client-side abort into the real LLM call — ui/conversation/main.js aborts its
+    // /chat-test fetch the moment a checkpoint gets superseded by more speech (chatAbortController),
+    // which closes this connection; without this, that abort was purely cosmetic on the client and
+    // the actual outbound API call kept running to completion for nothing. Confirmed as a real
+    // problem, not hypothetical: diag.log captured five overlapping checkpoints from one burst of
+    // rapid pauses, all running as full uncancelled calls contending for the same provider-side
+    // concurrency — two of them took 18.8s and 31.2s while an isolated one took 4.7s. See
+    // plainChat's own comment (agent.js) for where `signal` actually gets used.
+    const clientAbort = new AbortController();
+    // res.on("close"), NOT req.on("close") — confirmed directly as a real bug: req's (the
+    // INCOMING request body stream) 'close' fires once the request body finishes being read, which
+    // happens almost instantly for a small JSON payload, completely unrelated to whether the
+    // client is still around. That fired the abort within 1-4ms of every single request in
+    // diag.log, cancelling every real LLM call before it could ever finish — the exact "stuck on
+    // thinking forever" symptom this was supposed to fix, just via a new mechanism. res's (the
+    // OUTGOING response) 'close' is the correct signal — it fires when the underlying connection
+    // closes, and also fires on totally normal completion (after we call res.end() ourselves), so
+    // it's only treated as a real client-abort if the response hasn't already been sent.
+    res.on("close", () => { if (!res.writableEnded) clientAbort.abort(); });
+    readJsonBody(req)
+      .then(async ({ token, message, history, pendingQuestion }) => {
+        if (!verifySessionToken(token)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (!message || !String(message).trim()) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "message is required" }));
+          return;
+        }
+        const t0 = Date.now();
+        // Diagnostics only, per request: queued-before-call is body-parsing + auth-check overhead
+        // between when Node dispatched the request and when we actually started the LLM call —
+        // should be near-zero; if it isn't, that's Node's own event loop being busy with something
+        // else, not the model or the network. history.length shows exactly how much context this
+        // particular call is carrying, since a longer conversation sends a bigger prompt every turn.
+        diagLog(`[diag] /chat-test: queued-before-call=${t0 - reqRecvAt}ms · historyEntries=${Array.isArray(history) ? history.length : 0} · messageLen=${String(message).length}${pendingQuestion ? " · answer-window turn" : ""}`);
+        const reply = await plainChat(history, message, clientAbort.signal, pendingQuestion);
+        const t1 = Date.now();
+        diagLog(`[diag] /chat-test: llm-call=${t1 - t0}ms · replyLen=${reply.length}${reply.trim() === NOT_FOR_ME ? " · NOT_FOR_ME" : ""}`);
+        if (res.writableEnded || res.destroyed) return; // client already gone — nothing to send back
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ reply, ms: Date.now() - t0 }));
+      })
+      .catch((e) => {
+        if (clientAbort.signal.aborted) {
+          diagLog(`[diag] /chat-test: cancelled — superseded by more speech before the LLM call finished`);
+          return; // expected, not a real error — client is already gone, nothing to respond to
+        }
+        console.error("[chat-test] error:", e);
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
     return;
   }
 
@@ -286,6 +572,15 @@ httpServer.on("upgrade", (req, socket, head) => {
   }
 });
 
+// Two task-kickoff protocols share this socket right now: the main app (ui/src/app.js + its
+// iOS/Android copies) still sends the plain client-initiated "start_task" handled below — it
+// hasn't been migrated onto the communicator flow yet, so this stays in place for it. The newer
+// path (ui/wakeword-test/main.js) never sends start_task at all — every task it starts comes out
+// of a communicator decision instead (communicator.js's runCommunicatorTurn, mode "new_task"),
+// tracked in tasks.js's registry from the moment it's created, with the full pause/announce/kill
+// machinery attached. A start_task-spawned task gets none of that (no taskId, no registry entry —
+// setRunning/setPaused/etc. silently no-op against one, see agent.js's runTask) and just reports
+// back the old way, directly on this socket, once.
 bridgeWss.on("connection", (ws, userId) => {
   console.log(`[server] app connected (${userId})`);
   setSocket(userId, ws); // installs bridge.js's own message listener, filtered to its pending request ids
@@ -307,7 +602,7 @@ bridgeWss.on("connection", (ws, userId) => {
     // working…" with no error surfaced. getSocket(userId) re-resolves to whichever connection is
     // actually current when the result is ready — same mechanism setSocket()/request() already
     // use for wallet/question prompts mid-task.
-    runTask(userId, msg.prompt)
+    runTask(userId, msg.prompt, msg.history)
       .then((result) => {
         const current = getSocket(userId);
         if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "task_done", result }));
@@ -334,9 +629,23 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
 
   // interim_results streams partial transcripts as they firm up — that's what drives the
   // word-by-word live render; smart_format/punctuate clean up the final line. encoding/sample_rate
-  // are only present for raw-PCM clients (BroBackgroundService.kt) — omitted entirely for
-  // container-format clients (the web mic), same URL as before for them.
-  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true";
+  // are present for raw-PCM clients — BroBackgroundService.kt's own native path, and now also
+  // ui/wakeword-test/main.js's listen() (switched off chunked MediaRecorder/WebM onto a
+  // ScriptProcessorNode streaming raw PCM, same technique its wake-word capture already used) —
+  // omitted only for whatever other container-format client might still exist.
+  //
+  // endpointing=500: ui/wakeword-test's checkPause (see its own comments) deliberately does NOT
+  // act on speech_final directly — it was observed firing on background noise alone, and only acts
+  // on the separate UtteranceEnd message instead. ui/conversation (see its main.js) is trying the
+  // opposite, simpler approach on purpose: react to speech_final directly, no UtteranceEnd at all,
+  // trading some risk of a noise-triggered false pause for lower latency. endpointing must stay ON
+  // (confirmed directly: fully disabling it made is_final finalize in ~4s instead of ~1s, not a
+  // speech_final-only knob as first assumed). Tried 500ms, then 1000ms (felt more than 2x longer
+  // than 500, not just 2x, per direct feedback testing this live), then 700ms as a middle point —
+  // settled back on 500ms. utterance_end_ms is left in place (harmless, just unused right now) so
+  // UtteranceEnd-based clients like wakeword-test keep working unchanged if that's picked back up
+  // later.
+  let dgUrl = "wss://api.deepgram.com/v1/listen?model=nova-3&interim_results=true&smart_format=true&punctuate=true&endpointing=500&utterance_end_ms=1000";
   if (encoding) dgUrl += `&encoding=${encodeURIComponent(encoding)}`;
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });

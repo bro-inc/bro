@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>conversation</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { font-size: 16px; padding: 12px 24px; margin-right: 8px; }
+  #toggleBtn.live { background: #e53e3e; color: #fff; }
+  #status { font-size: 14px; color: #5b3fe5; font-weight: 600; margin: 12px 0; }
+  .turn { margin: 10px 0; padding: 10px 12px; border-radius: 8px; transition: opacity 400ms ease; }
+  .turn.user { background: #f0eefe; }
+  .turn.user.live { outline: 2px dashed #c9bdfa; outline-offset: 2px; } /* still being spoken — not yet checkpointed */
+  .turn.user.discarded { opacity: 0.32; } /* this checkpoint attempt was thrown away — see .discard-reason for why specifically */
+  .discard-reason { font-size: 10px; color: #a33; font-style: italic; margin-top: 3px; } /* e.g. "not directed at the assistant" vs "superseded — you kept talking" — different situations, see discardBubble() */
+  .turn.assistant { background: #f7f7f7; }
+  .turn .label { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 2px; }
+  .interim { color: #999; font-style: italic; } /* not yet finalized by Deepgram */
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #f7f7f7;
+         padding: 12px; height: 140px; overflow-y: auto; border-radius: 6px; margin-top: 16px; }
+  #wakeBtn.armed { background: #5b3fe5; color: #fff; }
+  #wakeDebug { font-size: 12px; color: #888; margin: 6px 0 0; }
+  #wakeBar { display: inline-block; width: 120px; height: 8px; background: #eee; border-radius: 4px;
+             overflow: hidden; vertical-align: middle; margin-left: 6px; }
+  #wakeBar > div { height: 100%; background: #5b3fe5; width: 0%; }
+</style>
+</head>
+<body>
+  <h2>conversation — auto turn-taking, no button per turn</h2>
+  <p style="color:#666">Say something, then stop. It notices the pause (Deepgram's speech_final, endpointing=500ms) and replies — no push-to-talk. Note: this can occasionally cut you off mid-thought if you pause, since it can't tell a genuine end-of-thought from a quick pause to think.</p>
+
+  <div>
+    <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
+  </div>
+  <div style="margin-top:12px">
+    <button id="toggleBtn">Start conversation</button>
+    <button id="resetBtn">Reset</button>
+    <button id="wakeBtn">Arm wake word ("hey jarvis")</button>
+  </div>
+  <div id="status">idle</div>
+  <div id="wakeDebug">wake score: <span id="wakeScore">0.0000</span><span id="wakeBar"><div id="wakeBarFill"></div></span></div>
+
+  <div id="turns"></div>
+  <div id="log"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

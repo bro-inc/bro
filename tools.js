@@ -15,6 +15,12 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
+// Gitignored (snapshots are local-disk scratch, not persisted beyond the running container),
+// so it never exists after a fresh deploy — Railway's filesystem is ephemeral per-deploy and
+// only ships what's in the repo. Created here at import time so it self-heals on every
+// startup instead of relying on someone creating it by hand inside the container again.
+fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+
 const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.

@@ -11,6 +11,16 @@ import { registerPlugin } from "@capacitor/core";
 // foreground.
 const BroBackground = registerPlugin("BroBackground");
 
+// Native on-device wake-word detection (iOS only for now — see ui/ios/App/App/WakeWordDetector.swift).
+// Currently listens for "hey jarvis" as a stand-in for "hey bro" (that needs a real trained
+// model — see project.md). On trigger, WakeWordPlugin.swift hands off entirely natively to
+// BroBackgroundService.startFromWake() — speaks, listens, and starts the task over the bridge
+// socket itself, with no JS involved, so it works with the screen off/app backgrounded, not just
+// foregrounded. The 'wake' event below (see the addListener call further down) is only a
+// best-effort UI hook for whenever the app happens to be open when it fires. No Android
+// implementation yet, so WakeWord.start() below just silently does nothing there.
+const WakeWord = registerPlugin("WakeWord");
+
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
 // plugin's own docs, even for the native iOS/Android flows (it's used as the "server client
 // ID" so the resulting idToken is verifiable). Nothing here works until this is real. This MUST
@@ -126,17 +136,32 @@ async function enterApp(sessionToken) {
   }
 
   if (enrolled) {
-    mainScreen.classList.remove("hidden");
+    enterMainScreen(sessionToken);
   } else {
     enrollScreen.classList.remove("hidden");
   }
+}
+
+// Wake-word arming lives here rather than inline in enterApp — it needs to fire exactly once, at
+// the moment main-screen actually becomes visible, whether that's immediately (already enrolled)
+// or after finishOnboarding() below (freshly enrolled/skipped) — not while the enrollment screen
+// might still be up, which would make a "hey bro" trigger land somewhere the user can't see it.
+function enterMainScreen(sessionToken) {
+  mainScreen.classList.remove("hidden");
+  // Arms hands-free activation for the whole session — no native impl on Android yet, so this
+  // just silently no-ops there (see the WakeWord registerPlugin comment above). token/apiBase are
+  // captured natively for reuse on every future trigger, not just this call — see
+  // WakeWordPlugin.swift.
+  WakeWord.start({ token: sessionToken, apiBase: API_BASE })
+    .then(() => remoteLog('[wakeword] detector armed'))
+    .catch((e) => remoteLog(`[wakeword] unavailable: ${e}`));
 }
 
 // Called once enrollment finishes (or is skipped) — the one path from enroll-screen into the
 // real app, same destination either way.
 function finishOnboarding() {
   enrollScreen.classList.add("hidden");
-  mainScreen.classList.remove("hidden");
+  enterMainScreen(currentSessionToken);
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -535,13 +560,15 @@ function startTask(prompt) {
   // stops this socket's own close handler from racing the handoff and reconnecting on top of it.
   suspendReconnect = true;
   socket.close();
-  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE }).catch((e) => {
-    // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
-    // the app still works, just without the hands-free background loop.
-    console.warn('[bro-background] unavailable, staying on direct socket', e);
-    suspendReconnect = false;
-    connectBridge(currentSessionToken);
-  });
+  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
+    .then(() => remoteLog('[bro-background] running — bridge handed off for hands-free task'))
+    .catch((e) => {
+      // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
+      // the app still works, just without the hands-free background loop.
+      remoteLog(`[bro-background] unavailable, staying on direct socket: ${e}`);
+      suspendReconnect = false;
+      connectBridge(currentSessionToken);
+    });
 }
 
 async function showTransient(text) {
@@ -1099,7 +1126,7 @@ const HANDLERS = {
 function connectBridge(sessionToken) {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   socket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
-  socket.addEventListener('open', () => console.log('[bridge] connected'));
+  socket.addEventListener('open', () => remoteLog('[bridge] connected'));
   socket.addEventListener('close', () => { if (!suspendReconnect) setTimeout(() => connectBridge(sessionToken), 2000); });
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
@@ -1150,9 +1177,14 @@ BroBackground.addListener('taskFinished', (msg) => {
 // Tap the mic once to start; it auto-stops itself at ENROLL_DURATION_MS rather than requiring a
 // second tap — removes any guesswork about "have I talked enough" from the user (voiceprints.js
 // averages embeddings across multiple 5s windows, so more audio genuinely means a better
-// profile; ~20s covers 4 full windows). Progress/completion arrive as events, same async-event
-// pattern as taskFinished elsewhere — BroBackground.startEnrollment() resolves the instant
-// recording actually starts, not once enrollment is done.
+// profile; ~20s covers 4 full windows).
+//
+// Two backends, one UI: BroBackground.startEnrollment() (native iOS/Android — records via
+// AVAudioEngine/AudioRecord) is tried first; when that rejects (no native impl — every plain web
+// build, same UNIMPLEMENTED fallback shape used elsewhere in this file) this falls back to
+// capturing the mic directly in the browser via Web Audio API and streaming raw PCM16 straight to
+// server.js's /voiceprint socket itself — same wire format voiceprints.js expects either way,
+// just produced in JS instead of natively.
 const ENROLL_DURATION_MS = 20000;
 const enrollMicBtn = document.getElementById('enrollMicBtn');
 const enrollStatus = document.querySelector('.enroll-status');
@@ -1161,6 +1193,7 @@ const enrollSkipBtn = document.getElementById('enrollSkipBtn');
 
 let enrolling = false;
 let enrollAutoStopTimer = null;
+let webEnroll = null; // non-null only while the web-capture fallback owns the mic
 
 function setEnrollUiRecording(on) {
   enrolling = on;
@@ -1169,49 +1202,173 @@ function setEnrollUiRecording(on) {
   enrollStatus.classList.toggle('recording', on);
 }
 
+// Shared by both backends — native events arrive via BroBackground.addListener below, the web
+// path's own websocket messages get routed through the same function so there's one place that
+// actually updates this screen's UI regardless of which backend produced the event.
+function handleEnrollmentEvent(type, payload) {
+  if (type === 'enrollment-progress') {
+    if (!enrolling) return;
+    enrollStatusText.textContent = `Listening… ${payload.seconds.toFixed(0)}s`;
+  } else if (type === 'enrollment-done') {
+    clearTimeout(enrollAutoStopTimer);
+    teardownWebEnrollmentCapture(); // no-op if the native backend was the one running
+    setEnrollUiRecording(false);
+    enrollStatusText.textContent = "All set! Bro will know it's you.";
+    setTimeout(finishOnboarding, 1200); // brief pause so the success message is actually seen
+  } else if (type === 'enrollment-error') {
+    clearTimeout(enrollAutoStopTimer);
+    teardownWebEnrollmentCapture();
+    setEnrollUiRecording(false);
+    enrollStatusText.textContent = `Something went wrong: ${payload.error}`;
+  }
+}
+
+BroBackground.addListener('enrollment-progress', (p) => handleEnrollmentEvent('enrollment-progress', p));
+BroBackground.addListener('enrollment-done', (p) => handleEnrollmentEvent('enrollment-done', p));
+BroBackground.addListener('enrollment-error', (p) => handleEnrollmentEvent('enrollment-error', p));
+
+// --- Web-capture fallback --------------------------------------------------------------------
+
+function floatTo16BitPCM(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+// Simple averaging downsample to voiceprints.js's required 16kHz — good enough for speaker-
+// embedding input (TitaNet doesn't need broadcast-quality audio), and avoids pulling in a real
+// resampling library for one feature. No-op if the browser's own AudioContext already gave us
+// 16kHz directly (some do, when asked).
+function downsampleTo16k(float32, sourceRate) {
+  const targetRate = 16000;
+  if (sourceRate === targetRate) return float32;
+  const ratio = sourceRate / targetRate;
+  const outLength = Math.round(float32.length / ratio);
+  const out = new Float32Array(outLength);
+  let outIdx = 0;
+  let bufIdx = 0;
+  while (outIdx < outLength) {
+    const nextBufIdx = Math.round((outIdx + 1) * ratio);
+    let sum = 0;
+    let count = 0;
+    for (let i = bufIdx; i < nextBufIdx && i < float32.length; i++) {
+      sum += float32[i];
+      count++;
+    }
+    out[outIdx] = count > 0 ? sum / count : 0;
+    outIdx++;
+    bufIdx = nextBufIdx;
+  }
+  return out;
+}
+
+async function startWebEnrollmentCapture() {
+  const mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioContextCtor();
+  const source = audioCtx.createMediaStreamSource(mediaStream);
+  // ScriptProcessorNode is deprecated but universally supported and simple — fine for a short,
+  // one-off ~20s capture; no need for a separate AudioWorklet module just for this. Routed
+  // through a silent gain node rather than straight to destination — onaudioprocess needs *some*
+  // path to destination to actually fire in every browser, but this must never be audible (would
+  // just be mic feedback/echo).
+  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const silentGain = audioCtx.createGain();
+  silentGain.gain.value = 0;
+
+  const wsBase = API_BASE.replace(/^http/, 'ws');
+  const ws = new WebSocket(`${wsBase}/voiceprint?token=${encodeURIComponent(currentSessionToken)}`);
+  ws.binaryType = 'arraybuffer';
+
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', () => resolve(), { once: true });
+    ws.addEventListener('error', () => reject(new Error('Could not connect to Bro')), { once: true });
+  });
+
+  ws.addEventListener('message', (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    handleEnrollmentEvent(msg.type, msg);
+  });
+  ws.addEventListener('close', () => teardownWebEnrollmentCapture()); // covers an unexpected drop too, not just our own close()
+
+  ws.send(JSON.stringify({ type: 'start-enrollment' }));
+
+  processor.onaudioprocess = (e) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const resampled = downsampleTo16k(e.inputBuffer.getChannelData(0), audioCtx.sampleRate);
+    ws.send(floatTo16BitPCM(resampled).buffer);
+  };
+  source.connect(processor);
+  processor.connect(silentGain);
+  silentGain.connect(audioCtx.destination);
+
+  webEnroll = { mediaStream, audioCtx, processor, ws };
+}
+
+function finishWebEnrollmentCapture() {
+  webEnroll?.ws.send(JSON.stringify({ type: 'finish-enrollment' }));
+  // Teardown itself happens once enrollment-done/enrollment-error actually comes back (see
+  // handleEnrollmentEvent) — not here, so any audio still in flight has a chance to arrive first.
+}
+
+// Idempotent/safe to call even when the native backend was the one running (webEnroll is null) —
+// callers don't need to know which backend is active to safely "make sure this is cleaned up".
+function teardownWebEnrollmentCapture() {
+  if (!webEnroll) return;
+  const { mediaStream, audioCtx, processor, ws } = webEnroll;
+  webEnroll = null; // clear first — ws's own close handler above also calls this function
+  processor.disconnect();
+  mediaStream.getTracks().forEach((t) => t.stop());
+  audioCtx.close().catch(() => {});
+  if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+}
+
 enrollMicBtn.addEventListener('click', async () => {
   if (enrolling) return;
   setEnrollUiRecording(true);
   enrollStatusText.textContent = 'Listening…';
   try {
     await BroBackground.startEnrollment({ token: currentSessionToken, apiBase: API_BASE });
-  } catch (e) {
-    setEnrollUiRecording(false);
-    enrollStatusText.textContent = `Couldn't start recording: ${e.message ?? e}`;
-    return;
+  } catch {
+    // No native impl (web, or iOS before the wakeword branch's plugin is merged in) — fall back
+    // to capturing the mic directly rather than failing outright.
+    try {
+      await startWebEnrollmentCapture();
+    } catch (e2) {
+      setEnrollUiRecording(false);
+      enrollStatusText.textContent = `Couldn't start recording: ${e2.message ?? e2}`;
+      return;
+    }
   }
   enrollAutoStopTimer = setTimeout(() => {
-    BroBackground.finishEnrollment().catch(() => {});
+    if (webEnroll) finishWebEnrollmentCapture();
+    else BroBackground.finishEnrollment().catch(() => {});
   }, ENROLL_DURATION_MS);
 });
 
 enrollSkipBtn.addEventListener('click', () => {
   if (enrolling) {
     clearTimeout(enrollAutoStopTimer);
-    BroBackground.cancelEnrollment().catch(() => {});
+    if (webEnroll) teardownWebEnrollmentCapture();
+    else BroBackground.cancelEnrollment().catch(() => {});
     setEnrollUiRecording(false);
   }
   finishOnboarding();
 });
 
-BroBackground.addListener('enrollment-progress', ({ seconds }) => {
-  if (!enrolling) return;
-  enrollStatusText.textContent = `Listening… ${seconds.toFixed(0)}s`;
+// --- Wake-word activation (iOS) ---------------------------------------------------------------
+// Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see
+// project.md) — but by the time this listener runs, BroBackgroundService.startFromWake() has
+// already spoken, listened, and started the task natively (see WakeWordPlugin.swift); this fires
+// purely as a best-effort UI hook for whenever the app happens to be foregrounded when it
+// happens, and nothing about the actual task depends on it running.
+WakeWord.addListener('wake', ({ score }) => {
+  remoteLog(`[wakeword] triggered (score=${score})`);
 });
-
-BroBackground.addListener('enrollment-done', () => {
-  clearTimeout(enrollAutoStopTimer);
-  setEnrollUiRecording(false);
-  enrollStatusText.textContent = "All set! Bro will know it's you.";
-  setTimeout(finishOnboarding, 1200); // brief pause so the success message is actually seen
-});
-
-BroBackground.addListener('enrollment-error', ({ error }) => {
-  clearTimeout(enrollAutoStopTimer);
-  setEnrollUiRecording(false);
-  enrollStatusText.textContent = `Something went wrong: ${error}`;
-});
-
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to
 // disk by BroBackgroundService — see consumePendingRequest there). Checked once after sign-in;
 // good enough for a personal prototype without a full app-resume listener.

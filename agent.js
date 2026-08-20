@@ -15,6 +15,8 @@ import {
   saveCard,
 } from "./wallet.js";
 import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
+import { setRunning, setWaitingForUser, setPaused, waitForContinuation, setFinished, getTask } from "./tasks.js";
+import { rewordForSpeech } from "./communicator.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -158,7 +160,7 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
   // failure reason from a card the user has already moved past.
   while (true) {
     const cards = listCards(userId);
-    const pick = await pickCard(userId, { cards });
+    const pick = await pickCard(userId, { cards }, taskId);
 
     if (pick.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
@@ -169,7 +171,7 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
       // setPendingCard, not setActiveCard — this card was never decrypted via the phone (nothing
       // to unlock, it was just typed into the add-card form), so CARD_TTL_MS's short clock
       // doesn't apply; it lives for the task's duration until verified.
-      const collected = await collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {});
+      const collected = await collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {}, taskId);
       prefill = null; // used once — a subsequent loop back to "add new" starts blank
       if (collected.cancelled) continue; // back to the card list, not stuck on this form
       setPendingCard(taskId, { label: collected.label, card: collected.card, pendingAdd: true });
@@ -250,7 +252,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 
   if (siteLogin?.default) {
     const entry = getIdentity(userId, siteLogin.default);
-    if (entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }))) {
+    if (entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }, taskId))) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
       return { result: loginResultMessage(entry, labelFor(entry.type)) };
     }
@@ -273,7 +275,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
       label: `Add ${LOGIN_PROVIDERS[p.type].label} account`,
       buttonLabel: p.label,
     })),
-  });
+  }, taskId);
 
   if (pick.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
 
@@ -291,7 +293,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
     label: provider.label,
     identityFields: provider.identityFields,
     secretFields: provider.secretFields,
-  });
+  }, taskId);
   // Deliberately NOT saved yet — see report_credential_result below. A freshly-added identity
   // only earns a spot in the wallet (and a site link) once it's actually signed in successfully;
   // until then `key` is null and pendingAdd carries everything needed to retry or persist later.
@@ -312,20 +314,27 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 // same surface as everything else: the mic/text bar, above the robot), so there's nothing here
 // to branch on besides the question text itself. Batched one at a time, sequential bubbles —
 // see askQuestions (bridge.js) / askQuestion (app.js).
-async function resolveAskUser(userId, { questions = [] } = {}) {
-  const answers = await askQuestions(userId, questions.map((q) => (typeof q === "string" ? q : q.text)));
-  return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
+async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
+  const raw = questions.map((q) => (typeof q === "string" ? q : q.text));
+  // Reworded by the communicator (same voice as everything else the person hears) before it ever
+  // reaches them — see communicator.js's rewordForSpeech. askQuestions still gets `raw` too:
+  // bridge.js/the app fall back to it verbatim if the reword call ever fails or a client hasn't
+  // adopted spokenText yet.
+  const spoken = await rewordForSpeech(userId, taskId, raw.join(" Also, "));
+  const answers = await askQuestions(userId, raw, taskId, spoken);
+  return { result: raw.map((q, i) => ({ question: q, answer: answers[i] })) };
 }
 
-// Declining does NOT end the task — see stop_task below. A "no" here means "not that specific
-// action," not "abort everything": the browser tab, the conversation, and everything already
-// figured out (which theatre, which flight) all stay alive. The system prompt tells the model
-// to treat a decline as a cue to ask what to do differently (try another option, a different
-// site) and keep going in the same task — only stop_task, a distinct explicit signal, actually
-// ends the run early.
-async function resolveRequestConfirmation(userId, { summary }) {
+// Declining does NOT end the task. A "no" here means "not that specific action," not "abort
+// everything": the browser tab, the conversation, and everything already figured out (which
+// theatre, which flight) all stay alive. The system prompt tells the model to treat a decline as
+// a cue to ask what to do differently (try another option, a different site) and keep going in
+// the same task — ending a task early is the communicator's call now (see kill_task in
+// server.js), not something this loop decides on its own.
+async function resolveRequestConfirmation(taskId, userId, { summary }) {
   log("confirmation_requested", summary);
-  const approved = await confirmAction(userId, summary);
+  const spoken = await rewordForSpeech(userId, taskId, `${summary} Ask them to confirm yes or no.`);
+  const approved = await confirmAction(userId, summary, taskId, spoken);
   return { result: approved ? "approved" : "declined — do not proceed with that action, but stay in this task; ask the user what they'd like to do instead" };
 }
 
@@ -364,7 +373,7 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
       secretFields: pending.secretFields,
       previousValues: active.identity,
       error: reason,
-    });
+    }, taskId);
     const entry = { type: pending.type, ...values };
     activeIdentity.set(taskId, { key: null, identity: entry, pendingAdd: pending });
     return { result: `Got corrected login details. ${loginResultMessage(entry, pending.label)} Report the outcome again once you know whether it worked.` };
@@ -402,6 +411,15 @@ const PROVIDERS = {
     baseURL: "https://api.deepseek.com/v1",
     model: "deepseek-v4-flash",
   },
+  // Same model, routed through DeepInfra instead of DeepSeek's own API — a workaround for when
+  // the DeepSeek account itself is out of balance (confirmed directly: DeepInfra's own /models
+  // list carries "deepseek-ai/DeepSeek-V4-Flash", a real, separately-billed hosting of the same
+  // model). Everything about how the model behaves is unaffected; only the bill changes.
+  "deepinfra-deepseek": {
+    apiKey: process.env.DEEPINFRA_API_KEY,
+    baseURL: "https://api.deepinfra.com/v1/openai",
+    model: "deepseek-ai/DeepSeek-V4-Flash-0731",
+  },
 };
 
 const providerName = process.env.MODEL_PROVIDER || "deepseek";
@@ -417,6 +435,80 @@ const llm = new OpenAI({
   apiKey: provider.apiKey,
   baseURL: provider.baseURL,
 });
+
+// Used by communicator.js's ask_subagent tool (injected in by server.js, not imported directly —
+// see communicator.js's top-of-file note on why): forwards a side question into a running/waiting
+// task's own conversation and gets back a natural reply based on what that task actually
+// knows/has done, instead of the communicator having to keep its own separate summary in sync.
+// Reuses the SAME model as real task execution (quality matters for "did the agent actually
+// understand what it found"), but as a one-off call with no tools attached — this is a
+// read/summarize step, not another turn of real browser work — and against a COPY of the live
+// messages array (`[...liveMessages, ...]`), never mutating the original, so it can't race with or
+// disrupt whatever that task's own loop is doing concurrently.
+export async function quickSideReply(liveMessages, question) {
+  const res = await llm.chat.completions.create({
+    model: provider.model,
+    messages: [...liveMessages, { role: "user", content: question }],
+  });
+  return res.choices[0]?.message?.content ?? "";
+}
+
+// Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
+// message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
+// checks against the same literal instead of a hardcoded copy drifting out of sync.
+export const NOT_FOR_ME = "NOT_FOR_ME";
+
+// Plain, tool-free chat completion on the SAME main model/provider as runTask (whatever
+// MODEL_PROVIDER is set to) — for ui/chat-test's isolated "just talk to the model, how fast is
+// it really" latency test, and ui/conversation's turn-taking. No system prompt about browsing, no
+// tools, no tasks/communicator involved at all — the whole point is measuring/using this one
+// model's raw conversational latency with nothing else in the picture.
+//
+// `signal`: optional AbortSignal, threaded through from server.js's /chat-test — tied there to the
+// client's own HTTP request closing, so a superseded checkpoint (ui/conversation/main.js aborts
+// its fetch the moment more speech comes in) actually cancels the real outbound API call instead
+// of running it to completion for nothing. Confirmed directly as a real problem, by request: with
+// no cancellation, several overlapping checkpoints from one bout of rapid-fire pauses were each a
+// full, uncancelled call contending for the same provider-side concurrency — captured live in
+// diag.log, two of five overlapping calls took 18.8s and 31.2s while an isolated one took 4.7s.
+//
+// `pendingQuestion`: set only for ui/conversation's "answer window" — the assistant just asked
+// something (its own last reply) and this `message` is the very next thing the mic heard, without
+// the wake word confirming it's actually addressed to the assistant. It might be answering, or it
+// might be the user talking to someone else nearby. Folded into this same call rather than a
+// separate classification round-trip, since "is this for me" and "what's my reply" need the same
+// context anyway and a second network hop would just add latency. If the model decides the message
+// isn't a genuine response to what was asked, it returns NOT_FOR_ME verbatim and nothing else — the
+// caller treats that as "stay silent," never spoken, never added to history. Deliberately biased
+// toward declining rather than answering (this was backwards once — confirmed directly as a real
+// bug, by request: a live capture had the model answer "is the dog travel ready?" as if it were a
+// response to "what's on your mind?", which it plainly isn't — just a new, separate question,
+// topically adjacent at best). The cost is asymmetric: a wrongly-skipped reply costs nothing (say
+// it again, or use the wake word), a reply spoken into someone else's unrelated conversation is the
+// expensive, embarrassing failure — so uncertainty should resolve toward NOT_FOR_ME, not away from
+// it. A new question is not an answer, even on a related topic; neither is a remark that merely
+// continues the same subject without actually responding to what was asked.
+export async function plainChat(history, message, signal, pendingQuestion) {
+  const systemLines = [
+    "You're a friendly, natural voice assistant. Keep replies short and conversational — plain spoken words, no markdown, no asterisks/bullets.",
+  ];
+  if (pendingQuestion) {
+    systemLines.push(
+      `You just asked: "${pendingQuestion}". The user is always-listening but not always talking to you — the next message might be their direct answer to that question, or it might be something else entirely: a new question, a remark to someone else nearby, or an unrelated thought, even one on a similar topic. Only treat it as addressed to you if it's a genuine response to what you specifically asked — an answer, acknowledgment, or clarification of it. If it's a new question, a new topic, or you're genuinely unsure, reply with exactly ${NOT_FOR_ME} and nothing else — when in doubt, decline rather than answer. Only answer naturally (continuing the conversation as if it is the answer) when it clearly is one.`
+    );
+  }
+  const messages = [
+    { role: "system", content: systemLines.join("\n\n") },
+    ...(Array.isArray(history) ? history : []),
+    { role: "user", content: message },
+  ];
+  const res = await llm.chat.completions.create({ model: provider.model, messages }, { signal });
+  return res.choices[0]?.message?.content ?? "";
+}
+
+// The judge/communicator model (used for /judge-listening's directed/complete call, task
+// announcements, and rewordForSpeech above) lives entirely in communicator.js now — it's a
+// separate concern from real task execution and has its own provider table there.
 
 const tools = [
   {
@@ -654,8 +746,7 @@ const tools = [
         "Confirm/Send) — including but not limited to payments. `summary` must be a concrete, page-grounded " +
         "sentence you write yourself (real price/time/destination, not boilerplate). If declined, do NOT proceed " +
         "with that action — but do not end the task either. Stay right here and call ask_user to find out what " +
-        "they want instead (a different option, a different site, or to actually stop). Only stop_task actually " +
-        "ends the task early; a decline by itself never does.",
+        "they want instead (a different option, a different site, or something else entirely).",
       parameters: {
         type: "object",
         properties: { summary: { type: "string" } },
@@ -666,16 +757,17 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "stop_task",
+      name: "end_task",
       description:
-        "Ends the task right now, cleanly — call this only when the user has explicitly said to stop/cancel/never " +
-        "mind (including after declining a request_confirmation and then saying they don't want to keep going), " +
-        "never as a guess or because you're stuck. `reason` is a short, real, page-grounded sentence explaining " +
-        "why you're stopping, shown to the user as the task's final message.",
+        "Call this once you've finished what you were JUST asked to do — not necessarily the whole task, just " +
+        "this instruction (e.g. \"added it to the cart\" is a real end_task even if checkout might come next). " +
+        "The browser tab stays open exactly as it is; the communicator decides whether to give you a next step " +
+        "or wrap things up from here — that's not your call to make. `summary` is what actually gets " +
+        "communicated to the person, same voice/style as any other reply: short, natural, no markdown.",
       parameters: {
         type: "object",
-        properties: { reason: { type: "string" } },
-        required: ["reason"],
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
       },
     },
   },
@@ -687,6 +779,28 @@ function log(event, data) {
   console.log(`[${ts}] ${event}: ${line.slice(0, 500)}`);
 }
 
+// Marks this task "waiting_for_user" in the registry (see tasks.js) for the duration of `fn` —
+// so a concurrent communicator turn asking "what's the update on X" can tell this task is
+// actually blocked on the user rather than still working, and forward the right kind of question
+// (an answer that unblocks it, vs. a side status check) accordingly. Flips back to "running" once
+// `fn` resolves, unless the task already finished out from under it (setFinished cleared
+// `messages`) — re-marking a dead entry "running" would resurrect it incorrectly.
+async function withWaitingForUser(userId, taskId, questionText, fn) {
+  setWaitingForUser(userId, taskId, questionText);
+  try {
+    return await fn();
+  } finally {
+    const task = getTask(userId, taskId);
+    if (task && task.status === "waiting_for_user") setRunning(userId, taskId, task.messages);
+  }
+}
+
+function describeAskUserQuestion(args) {
+  const first = args?.questions?.[0];
+  if (!first) return "a question";
+  return typeof first === "string" ? first : first.text ?? "a question";
+}
+
 async function dispatch(taskId, userId, name, args) {
   if (name === "navigate") return navigateTo(taskId, userId, args);
   if (name === "snapshot") return takeSnapshot(taskId, userId, args);
@@ -696,11 +810,29 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
-  if (name === "ask_user") return resolveAskUser(userId, args);
-  if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
+  if (name === "ask_user") {
+    return withWaitingForUser(userId, taskId, describeAskUserQuestion(args), () => resolveAskUser(taskId, userId, args));
+  }
+  if (name === "request_confirmation") {
+    return withWaitingForUser(userId, taskId, args.summary ?? "a confirmation", () => resolveRequestConfirmation(taskId, userId, args));
+  }
+  if (name === "end_task") return { __paused: true, summary: args.summary ?? "" };
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
-  if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
   return { error: `unknown tool: ${name}` };
+}
+
+// Pauses a task and awaits either a real follow-up (server.js's continue_task tool) or a decision
+// that nothing more is coming (kill_task) — see tasks.js. Nothing spins/polls while parked here;
+// this is a single await on a Promise some OTHER call resolves. Returns true if a follow-up
+// arrived (already folded onto `messages` and the task marked running again — the caller should
+// just loop back and keep going), false if it was killed instead (the caller should stop).
+async function pauseAndWait(userId, taskId, summary, messages) {
+  setPaused(userId, taskId, summary);
+  const outcome = await waitForContinuation(userId, taskId);
+  if (outcome.type === "kill") return false;
+  messages.push({ role: "user", content: outcome.message });
+  setRunning(userId, taskId, messages); // back to live — same messages array, same tab
+  return true;
 }
 
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
@@ -708,32 +840,60 @@ async function dispatch(taskId, userId, name, args) {
 // (activeCard/activeIdentity, tools.js's pages/sensitiveRefs/etc.) — the two ids answer
 // different questions ("which person" vs. "which single run of the agent loop") and both are
 // threaded through everywhere they're needed rather than trying to derive one from the other.
-export async function runTask(userId, userPrompt) {
-  const taskId = randomUUID();
+// `history`: prior turns of this same "Hey Jarvis" conversation ([{role: "user"|"assistant",
+// text}, ...], oldest first — the wakeword-test harness's conversationHistory is exactly this
+// shape), already ENDING with the current userPrompt as its last entry when given. Without this,
+// every follow-up task started a completely blank messages array with zero memory of what was
+// already said — confirmed directly: asked a follow-up assuming prior context ("no worries, we
+// were talking about..."), the model had no idea what "we" had been discussing because nothing
+// about it had ever reached this function. `userPrompt` is kept as a required param and used
+// standalone whenever history is empty (BroBackgroundService.swift's start_task message doesn't
+// send history yet — same fallback covers that unmodified).
+// `taskId`: for multi-task sessions, the caller (server.js) generates this and registers it via
+// tasks.js's createTask() BEFORE calling runTask, so setRunning() below has a real registry entry
+// to attach `messages` to. Defaults to a fresh id for the CLI direct-run path at the bottom of
+// this file and any other caller that hasn't adopted the task registry — setRunning/setFinished
+// silently no-op against a taskId with no registry entry, so this stays fully backward compatible.
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID()) {
   const messages = [
     {
       role: "system",
       content:
-        "You control a live browser via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), and exec_js (run JS against a ref or the page). " +
+        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), and exec_js (run JS against a ref or the page). Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
         "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting and grepping blind — it directly shows what changed instead of making you search for it. " +
         "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. Reading a value back out the same way (el.value, outerHTML, or any exec_js on/near a field type_saved just filled) is redacted too and won't tell you anything — if you need to know whether a type_saved field is accepted, check for a validation state (an \"invalid\"/error class or message near it), not its contents. " +
-        "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
-        "A freshly-added login or card (load_login/load_saved_card's \"add new\" branch) is NOT saved to the wallet yet — it only becomes trusted after you actually attempt to use it (sign in, or pay) and call report_credential_result with the real outcome. Never skip this step, and never assume it worked just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page) before deciding success or failure. " +
-        "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. A decline means don't do THAT action, not that the task is over — stay in the task and ask_user what they'd like instead. " +
-        "Only call stop_task when the user has explicitly said to stop/cancel/never mind — never on your own judgment, and never just because request_confirmation was declined.",
+        "type_saved fills username/password/card fields for you — you never see or type the real value yourself. Reading a field back the same way (el.value, outerHTML, or exec_js on/near it) is redacted too and won't tell you anything — check for a validation state instead (an \"invalid\"/error class or message near it) to know whether it was accepted. " +
+        "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Never assume success just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page). " +
+        "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task — you don't know or decide whether checkout is coming next, that's the communicator's call, not yours). Your tab/session stays open either way; you'll get a new message here if there's a next step. " +
+        "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets forwarded to the communicator, which is what actually talks to the user (persona: \"Bro\"), not read as text by anyone directly. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers — so it's easy for the communicator to relay as-is.",
     },
-    { role: "user", content: userPrompt },
+    ...(history.length
+      ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
+      : [{ role: "user", content: userPrompt }]),
   ];
+
+  setRunning(userId, taskId, messages); // registers the live messages reference (see tasks.js)
 
   const MAX_TURNS = 200;
   let turn = 0;
-  let stopped = null; // set by stop_task — breaks the outer loop after this turn's results are recorded
+  // Set when the communicator ends this task early (kill_task, server.js) — never by this loop's
+  // own judgment anymore. This sub-agent has no ears of its own once it's mid-task; the
+  // communicator is the only thing actually listening to the user in real time, so it's the only
+  // thing that can hear "stop" and act on it. killTask() (tasks.js) flips the flag checked below;
+  // if this loop is currently blocked inside an ask_user/request_confirmation await instead,
+  // bridge.js's cancelTask() (called alongside killTask() by the same kill_task tool) rejects
+  // that pending request directly, which surfaces here as a tool-dispatch error — checked for in
+  // the catch block below rather than needing its own distinct error type.
+  let stopped = null;
 
   try {
     while (turn++ < MAX_TURNS) {
+      if (getTask(userId, taskId)?.killed) {
+        stopped = "Ended by the user.";
+        break;
+      }
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
@@ -743,8 +903,25 @@ export async function runTask(userId, userPrompt) {
       messages.push(msg);
 
       if (msg.content) log("assistant", msg.content);
-      if (!msg.tool_calls) break;
 
+      // Both branches below mean the same thing: done with what was JUST asked, not necessarily
+      // the whole task — e.g. "add fried chicken to the cart" finishing doesn't mean checkout
+      // won't come next. Either way, pauseAndWait() holds the exact same tab/session/message
+      // history open rather than closing anything, until the communicator either gives a real
+      // follow-up (continue_task) or decides nothing more is coming (kill_task) — see tasks.js.
+      if (!msg.tool_calls) {
+        // Defensive fallback — end_task (below) is the model's actual explicit way to signal
+        // this; a bare reply with no tool call at all still means the same thing in practice
+        // (there's nothing else for this turn to do), so it's treated the same way rather than
+        // risking a stuck loop if the model just forgets to call end_task.
+        if (!(await pauseAndWait(userId, taskId, msg.content ?? "", messages))) {
+          stopped = "Ended by the user.";
+          break;
+        }
+        continue;
+      }
+
+      let pausedSummary = null;
       for (const call of msg.tool_calls) {
         log("tool_call", { name: call.function.name, args: call.function.arguments });
 
@@ -754,25 +931,39 @@ export async function runTask(userId, userPrompt) {
           result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
+          if (getTask(userId, taskId)?.killed) stopped = "Ended by the user.";
         }
 
         log("tool_result", result);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
-        if (result?.__stop) stopped = result.reason || "Stopped.";
+        if (result?.__paused) pausedSummary = result.summary;
       }
 
       if (stopped) break;
+
+      if (pausedSummary !== null) {
+        if (!(await pauseAndWait(userId, taskId, pausedSummary, messages))) {
+          stopped = "Ended by the user.";
+          break;
+        }
+        continue;
+      }
     }
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
-  } finally {
+  } catch (e) {
+    setFinished(userId, taskId, "error", String(e.message ?? e));
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     await closePage(taskId);
+    throw e;
   }
+  clearActiveCard(taskId);
+  activeIdentity.delete(taskId);
+  await closePage(taskId);
 
-  // stop_task's result lives in a tool-role message (raw JSON), not a readable assistant
-  // message — return the human-readable reason directly in that case instead of the JSON blob.
-  return stopped ?? messages.at(-1)?.content;
+  const finalResult = stopped ?? messages.at(-1)?.content;
+  setFinished(userId, taskId, "done", finalResult);
+  return finalResult;
 }
 
 // Run directly: node agent.js "your task here" — uses a fixed local dev userId since there's no

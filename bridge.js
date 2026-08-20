@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto";
 
 const sockets = new Map(); // userId -> ws
-const pending = new Map(); // id -> { resolve, reject, type, userId }
+const pending = new Map(); // id -> { resolve, reject, type, userId, taskId }
 
 export function setSocket(userId, ws) {
   sockets.set(userId, ws);
@@ -57,13 +57,17 @@ export function getSocket(userId) {
 // Every UI round trip funnels through here: push { id, type, payload } down this user's socket,
 // park a resolver keyed by id, return the promise. No timeout — these all gate a real user action
 // (tap, dictate, type), which has no natural deadline; a task that's actually waiting on one of
-// these just... waits, same as the CLI did sitting at a readline prompt.
-function request(userId, type, payload) {
+// these just... waits, same as the CLI did sitting at a readline prompt. Browserbase's own session
+// timeout (see tools.js) is the worst-case backstop against a task's browser session sitting open
+// forever with nobody ever coming back to it. `taskId` (optional — wallet/phone gates don't pass
+// one) is stored purely so cancelTask() below can reject exactly ONE task's pending request
+// without touching any other concurrently-running task's — see server.js's kill_task tool.
+function request(userId, type, payload, taskId) {
   const ws = sockets.get(userId);
   if (!ws) return Promise.reject(new Error("No app connected for this user — nothing can answer this prompt right now."));
   const id = randomUUID();
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject, type, userId });
+    pending.set(id, { resolve, reject, type, userId, taskId });
     try {
       ws.send(JSON.stringify({ id, type, payload }));
     } catch (e) {
@@ -78,8 +82,8 @@ function request(userId, type, payload) {
 // Step 1, only when a site has a saved default: two rows, "Use this" / "No, choose another" —
 // rendered inside the wallet sheet, not the question dropdown (this is a wallet decision, not a
 // generic agent question).
-export async function confirmDefaultLogin(userId, { site, identityLabel, providerType }) {
-  const { value } = await request(userId, "wallet_confirm_default_login", { site, identityLabel, providerType });
+export async function confirmDefaultLogin(userId, { site, identityLabel, providerType }, taskId) {
+  const { value } = await request(userId, "wallet_confirm_default_login", { site, identityLabel, providerType }, taskId);
   return value === true;
 }
 
@@ -87,8 +91,8 @@ export async function confirmDefaultLogin(userId, { site, identityLabel, provide
 // (most-recent-used first, sheet renders the ordering), plus one "Add {Provider} account" row
 // per provider the current page actually supports. `candidates`/`addRows` are pre-shaped so the
 // UI never has to know about wallet.js's PROVIDERS table itself.
-export async function pickLogin(userId, { site, candidates, addRows }) {
-  return request(userId, "wallet_pick_login", { site, candidates, addRows });
+export async function pickLogin(userId, { site, candidates, addRows }, taskId) {
+  return request(userId, "wallet_pick_login", { site, candidates, addRows }, taskId);
   // -> { cancelled: true } | { pick: <identity key> } | { addNew: <provider type> }
 }
 
@@ -97,15 +101,15 @@ export async function pickLogin(userId, { site, candidates, addRows }) {
 // `previousValues`/`error` are set on a retry after report_credential_result(success: false,
 // reason) — see agent.js: the sheet pre-fills the form with what was just typed and shows the
 // failure reason instead of starting the whole add-account flow over from a blank form.
-export async function collectIdentity(userId, { type, label, identityFields, secretFields, previousValues, error }) {
-  const { values } = await request(userId, "wallet_collect_identity", { type, label, identityFields, secretFields, previousValues, error });
+export async function collectIdentity(userId, { type, label, identityFields, secretFields, previousValues, error }, taskId) {
+  const { values } = await request(userId, "wallet_collect_identity", { type, label, identityFields, secretFields, previousValues, error }, taskId);
   return values;
 }
 
 // --- wallet sheet: load_saved_card's two steps (see agent.js's resolveLoadSavedCard) ---
 
-export async function pickCard(userId, { cards }) {
-  return request(userId, "wallet_pick_card", { cards });
+export async function pickCard(userId, { cards }, taskId) {
+  return request(userId, "wallet_pick_card", { cards }, taskId);
   // -> { cancelled: true } | { pick: <label> } | { addNew: true }
 }
 
@@ -117,8 +121,8 @@ export async function pickCard(userId, { cards }) {
 // `{ cancelled: true }` now — a "back" out of the form to the card list, for when the card that
 // was just entered (or just failed) isn't the one to keep fighting with; agent.js's
 // pickOrAddCard loops back to pickCard on that outcome rather than being stuck on this form.
-export async function collectCard(userId, { previousCard, error } = {}) {
-  const result = await request(userId, "wallet_collect_card", { previousCard, error });
+export async function collectCard(userId, { previousCard, error } = {}, taskId) {
+  const result = await request(userId, "wallet_collect_card", { previousCard, error }, taskId);
   return result.cancelled ? { cancelled: true } : { label: result.label, card: result.card };
 }
 
@@ -129,14 +133,20 @@ export async function collectCard(userId, { previousCard, error } = {}) {
 
 // `questions`: string[]. Always free text — no tappable-options rendering. Batched into one
 // round trip (the app walks through them sequentially), same as the old ask_user did with
-// askPlain in a loop, just resolved together instead of one at a time.
-export async function askQuestions(userId, questions) {
-  const { answers } = await request(userId, "ask_questions", { questions });
+// askPlain in a loop, just resolved together instead of one at a time. `spokenText` is the
+// communicator-reworded phrasing (agent.js's resolveAskUser, via communicator.js's
+// rewordForSpeech) — what actually gets spoken; a client speaks this instead of building its own
+// phrasing from `questions` directly, so the minion's raw wording never reaches the person. Falls
+// back to `questions` client-side if a reword ever failed or a client hasn't adopted this yet.
+export async function askQuestions(userId, questions, taskId, spokenText) {
+  const { answers } = await request(userId, "ask_questions", { questions, spokenText }, taskId);
   return answers; // string[], one per question, same order
 }
 
-export async function confirmAction(userId, summary) {
-  const { value } = await request(userId, "confirm_action", { summary });
+// `spokenText` — same reword-before-it-reaches-the-person deal as askQuestions above, built from
+// `summary` by resolveRequestConfirmation (agent.js).
+export async function confirmAction(userId, summary, taskId, spokenText) {
+  const { value } = await request(userId, "confirm_action", { summary, spokenText }, taskId);
   return value === true;
 }
 
@@ -154,5 +164,20 @@ export function closeBridge(userId) {
     if (userId && waiting.userId !== userId) continue;
     waiting.reject(new Error("Bridge closed"));
     pending.delete(id);
+  }
+}
+
+// Called by server.js's kill_task tool (the communicator's, not the sub-agent's — see agent.js's
+// system prompt) — rejects only the ONE pending request belonging to this exact taskId, so ending
+// one task can never accidentally cancel a different concurrently-running task's own pending
+// ask_user/confirm_action. A no-op if that task isn't actually blocked on anything right now
+// (already running its next turn, or already finished) — agent.js's tool-dispatch catch only
+// treats this as a real cancellation when the task's own `killed` flag (tasks.js) is set, so a
+// harmless no-op here never gets mistaken for one.
+export function cancelTask(userId, taskId, reason) {
+  for (const [id, waiting] of pending) {
+    if (waiting.userId !== userId || waiting.taskId !== taskId) continue;
+    pending.delete(id);
+    waiting.reject(new Error(reason || "Task ended."));
   }
 }

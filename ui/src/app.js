@@ -46,6 +46,7 @@ function remoteLog(message) {
 
 const loginScreen = document.getElementById("login-screen");
 const mainScreen = document.getElementById("main-screen");
+const enrollScreen = document.getElementById("enroll-screen");
 const button = document.getElementById("google-btn");
 const devLoginButton = document.getElementById("dev-login-btn");
 const finePrint = document.querySelector(".fine-print");
@@ -105,12 +106,37 @@ async function authenticateWithBackend(idToken) {
   enterApp(body.sessionToken);
 }
 
-function enterApp(sessionToken) {
+async function enterApp(sessionToken) {
   currentSessionToken = sessionToken;
   loginScreen.classList.add("hidden");
-  mainScreen.classList.remove("hidden");
   connectBridge(sessionToken);
   checkPendingBackgroundRequest();
+
+  // First-run voice enrollment: shown once per account, whenever there's no saved voiceprint
+  // yet (not just on a literal first login — covers a reinstall too, since it's re-checked
+  // every time rather than gated on a local "have I ever signed in before" flag). Fails open
+  // (straight to main-screen) on any error — a broken status check shouldn't be able to trap a
+  // returning user behind onboarding.
+  let enrolled = true;
+  try {
+    const res = await fetch(`${API_BASE}/voiceprint/status?token=${encodeURIComponent(sessionToken)}`);
+    if (res.ok) enrolled = (await res.json()).enrolled;
+  } catch {
+    // network hiccup — fail open, see above
+  }
+
+  if (enrolled) {
+    mainScreen.classList.remove("hidden");
+  } else {
+    enrollScreen.classList.remove("hidden");
+  }
+}
+
+// Called once enrollment finishes (or is skipped) — the one path from enroll-screen into the
+// real app, same destination either way.
+function finishOnboarding() {
+  enrollScreen.classList.add("hidden");
+  mainScreen.classList.remove("hidden");
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -1120,34 +1146,70 @@ BroBackground.addListener('taskFinished', (msg) => {
   else if (msg.type === 'task_error') onTaskError(msg.error);
 });
 
-// --- Voice enrollment (voiceprints.js / server.js's /voiceprint) -----------------------------
-// No dedicated settings-screen UI yet (see project notes) — these three are the plugin-call
-// surface, ready to wire to a real button whenever one exists. Progress/completion arrive as
-// events (enrollment-progress/-done/-error below), same async-event pattern as taskFinished
-// above, not as something these promises wait on — startVoiceEnrollment() resolves the instant
+// --- Voice enrollment (#enroll-screen, voiceprints.js / server.js's /voiceprint) --------------
+// Tap the mic once to start; it auto-stops itself at ENROLL_DURATION_MS rather than requiring a
+// second tap — removes any guesswork about "have I talked enough" from the user (voiceprints.js
+// averages embeddings across multiple 5s windows, so more audio genuinely means a better
+// profile; ~20s covers 4 full windows). Progress/completion arrive as events, same async-event
+// pattern as taskFinished elsewhere — BroBackground.startEnrollment() resolves the instant
 // recording actually starts, not once enrollment is done.
-async function startVoiceEnrollment() {
-  await BroBackground.startEnrollment({ token: currentSessionToken, apiBase: API_BASE });
+const ENROLL_DURATION_MS = 20000;
+const enrollMicBtn = document.getElementById('enrollMicBtn');
+const enrollStatus = document.querySelector('.enroll-status');
+const enrollStatusText = document.getElementById('enrollStatusText');
+const enrollSkipBtn = document.getElementById('enrollSkipBtn');
+
+let enrolling = false;
+let enrollAutoStopTimer = null;
+
+function setEnrollUiRecording(on) {
+  enrolling = on;
+  enrollMicBtn.classList.toggle('recording', on);
+  enrollMicBtn.disabled = on;
+  enrollStatus.classList.toggle('recording', on);
 }
 
-async function finishVoiceEnrollment() {
-  await BroBackground.finishEnrollment();
-}
-
-async function cancelVoiceEnrollment() {
-  await BroBackground.cancelEnrollment();
-}
-
-BroBackground.addListener('enrollment-progress', ({ seconds }) => {
-  typeBubble(`Recording… ${seconds.toFixed(1)}s`);
+enrollMicBtn.addEventListener('click', async () => {
+  if (enrolling) return;
+  setEnrollUiRecording(true);
+  enrollStatusText.textContent = 'Listening…';
+  try {
+    await BroBackground.startEnrollment({ token: currentSessionToken, apiBase: API_BASE });
+  } catch (e) {
+    setEnrollUiRecording(false);
+    enrollStatusText.textContent = `Couldn't start recording: ${e.message ?? e}`;
+    return;
+  }
+  enrollAutoStopTimer = setTimeout(() => {
+    BroBackground.finishEnrollment().catch(() => {});
+  }, ENROLL_DURATION_MS);
 });
 
-BroBackground.addListener('enrollment-done', ({ seconds }) => {
-  showTransient(`Voice enrolled (${seconds.toFixed(1)}s recorded). Bro will now check it's really you before answering "hey bro."`);
+enrollSkipBtn.addEventListener('click', () => {
+  if (enrolling) {
+    clearTimeout(enrollAutoStopTimer);
+    BroBackground.cancelEnrollment().catch(() => {});
+    setEnrollUiRecording(false);
+  }
+  finishOnboarding();
+});
+
+BroBackground.addListener('enrollment-progress', ({ seconds }) => {
+  if (!enrolling) return;
+  enrollStatusText.textContent = `Listening… ${seconds.toFixed(0)}s`;
+});
+
+BroBackground.addListener('enrollment-done', () => {
+  clearTimeout(enrollAutoStopTimer);
+  setEnrollUiRecording(false);
+  enrollStatusText.textContent = "All set! Bro will know it's you.";
+  setTimeout(finishOnboarding, 1200); // brief pause so the success message is actually seen
 });
 
 BroBackground.addListener('enrollment-error', ({ error }) => {
-  showTransient(`Enrollment failed: ${error}`);
+  clearTimeout(enrollAutoStopTimer);
+  setEnrollUiRecording(false);
+  enrollStatusText.textContent = `Something went wrong: ${error}`;
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

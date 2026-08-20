@@ -79,6 +79,38 @@
       </div>
     </div>
 
+    <!-- First-run voice enrollment — shown once, right after sign-in, only when this account has
+         no saved voiceprint yet (checked via GET /voiceprint/status; see enterApp() in app.js).
+         Tap the mic to record for ~20s, or skip and enroll later. Feeds voiceprints.js's
+         enrollment pipeline through BroBackground.startEnrollment/finishEnrollment. -->
+    <div class="screen hidden" id="enroll-screen">
+      <div class="wordmark">bro</div>
+
+      <div class="hero enroll-hero">
+        <button id="enrollMicBtn" class="enroll-mic-btn" type="button" aria-label="Record voice sample">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M19 11a7 7 0 0 1-14 0M12 18v3" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <div class="enroll-examples">
+          <p class="enroll-examples-title">Say something like…</p>
+          <p class="enroll-example-line">"Find my Amex card and show me this month's spend"</p>
+          <p class="enroll-example-line">"Check my recent transactions"</p>
+          <p class="enroll-example-line">"Where is my nearest coffee shop?"</p>
+        </div>
+      </div>
+
+      <div class="bottom">
+        <div class="enroll-status">
+          <span id="enrollStatusDot" class="enroll-status-dot"></span>
+          <span id="enrollStatusText">Tap the mic to set up voice recognition</span>
+        </div>
+        <button id="enrollSkipBtn" class="dev-login-btn" type="button">Skip for now</button>
+      </div>
+    </div>
+
     <div id="overlay" class="overlay hidden">
       <div id="sheet" class="sheet">
         <div class="grabber"></div>

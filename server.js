@@ -20,6 +20,8 @@
 //   POST /voiceprint/classify   — one-shot: raw PCM16 body, { matched, score } back. What the
 //                                 wake-word trigger calls to gate itself against the enrolled
 //                                 voice — see voiceprints.js's classifySpeaker.
+//   GET  /voiceprint/status     — { enrolled: bool }. What the app checks right after sign-in to
+//                                 decide whether to show the first-run voice-enrollment screen.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -27,7 +29,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { runTask } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
-import { initVoiceprints, classifySpeaker, startEnrollment, feedEnrollment, finishEnrollment, cancelEnrollment } from "./voiceprints.js";
+import { initVoiceprints, classifySpeaker, startEnrollment, feedEnrollment, finishEnrollment, cancelEnrollment, hasProfile } from "./voiceprints.js";
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
@@ -233,6 +235,26 @@ httpServer.on("request", (req, res) => {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(e.message ?? e) }));
       });
+    return;
+  }
+
+  if (pathname === "/voiceprint/status" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/voiceprint/status" && req.method === "GET") {
+    setCorsHeaders(res);
+    const userId = verifySessionToken(new URL(req.url, "http://localhost").searchParams.get("token"));
+    if (!userId) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Missing or invalid session token." }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ enrolled: hasProfile(userId) }));
     return;
   }
 

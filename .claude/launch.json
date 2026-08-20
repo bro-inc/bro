@@ -6,6 +6,12 @@
       "runtimeExecutable": "npx",
       "runtimeArgs": ["http-server", "app/public", "-p", "4100", "-c-1"],
       "port": 4100
+    },
+    {
+      "name": "bro-ui-www",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["http-server", "ui/www", "-p", "4101", "-c-1"],
+      "port": 4101
     }
   ]
 }

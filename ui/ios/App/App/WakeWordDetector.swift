@@ -128,6 +128,18 @@ final class WakeWordDetector {
     verificationBuffer
   }
 
+  /// Re-arms hasTriggered after a trigger the voice gate rejected (WakeWordPlugin calls this on
+  /// its "ignoring trigger" path). Without this, hasTriggered stays stuck true forever after the
+  /// FIRST trigger of any session, matched or not — it's only ever cleared inside start() — so a
+  /// single false reject (or a stranger triggering it) would silently deafen the detector to every
+  /// later attempt, including the legitimate enrolled user's, until the app relaunches. Confirmed
+  /// directly: this is what "said hey jarvis myself right after and it just never activated" was.
+  /// Just the one flag — no need to touch rawBuffer/melBuffer/featureBuffer, which keep feeding
+  /// continuously regardless of hasTriggered (see processChunk below).
+  func resetTrigger() {
+    hasTriggered = false
+  }
+
   // MARK: - Chunking
 
   private func feed(_ samples: [Int16]) {

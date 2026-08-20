@@ -31,6 +31,7 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
       Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
         guard matched || !enrolled else {
           NSLog("[WakeWord] voice didn't match the enrolled profile — ignoring trigger")
+          WakeWordDetector.shared.resetTrigger()
           return
         }
         NSLog("[WakeWord] voice gate passed (enrolled=\(enrolled), matched=\(matched)) — starting from wake")

@@ -13,12 +13,17 @@ import path from "node:path";
 
 const DATA_DIR = path.join(process.cwd(), "data", "voiceprints");
 const SAMPLE_RATE = 16000; // TitaNet's required input rate
-// Cosine similarity [-1,1] threshold for a match. Carried over from mans-best-friend's own
-// live-tuned value (see that repo's voiceprints.js for the tuning history — real same-speaker
-// scores over a phone mic ran as low as ~0.07-0.19, well below a single manual test's ~0.26) —
-// worth re-validating here since capture path/hardware differs (this app's mic input isn't
-// identical to that one's), not just carried over blindly. Flagged as a discuss-before-prod item.
-const MATCH_THRESHOLD = 0.1;
+// Cosine similarity [-1,1] threshold for a match. Was 0.1, carried over blindly from
+// mans-best-friend's own live-tuned value — real-world test on this app's actual capture path
+// (2026-08-20, one enrolled user + one impostor, 10 classify calls logged via the console.log in
+// classifySpeaker below) confirmed 0.1 was way too permissive: the impostor scored as high as
+// 0.2415 and got a false accept at the wake-word trigger. Genuine scores in that same test ranged
+// 0.1009-0.6232 — note the genuine floor (0.1009) and impostor ceiling (0.2415) actually overlap,
+// so no single threshold is airtight on this sample; 0.35 clears every genuine score but that one
+// outlier and rejects every impostor score seen so far. Still a small, informal sample (one
+// person, one session) — re-validate with more data before trusting this in anything sensitive
+// (wallet/payment gating), and this is still a discuss-with-Akshat-before-prod item.
+const MATCH_THRESHOLD = 0.35;
 const ENROLL_WINDOW_SECONDS = 5; // enrollment audio is embedded in windows this long, then averaged
 
 let sidecarUrl = null;
@@ -102,7 +107,15 @@ export async function classifySpeaker(userId, pcm) {
   if (!vec) return { matched: false, score: 0 };
 
   const score = cosineSim(vec, profile);
-  return { matched: score >= MATCH_THRESHOLD, score };
+  const matched = score >= MATCH_THRESHOLD;
+  // Logged unconditionally (not just on mismatch) so we get a real distribution of both
+  // genuine- and impostor-speaker scores against THIS app's actual mic/capture path, instead of
+  // tuning MATCH_THRESHOLD blind again the way it got carried over from mans-best-friend in the
+  // first place (see that const's comment above) — needed after a real false-accept (a friend's
+  // voice matched) showed 0.1 is too permissive here. Safe to leave in past this round of tuning;
+  // it's one line per classify call, not per-frame.
+  console.log(`[voiceprint] classify userId=${userId} score=${score.toFixed(4)} matched=${matched} threshold=${MATCH_THRESHOLD}`);
+  return { matched, score };
 }
 
 // --- Enrollment: one active session per user (Map, not mans-best-friend's single global — this

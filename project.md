@@ -412,31 +412,61 @@ again until the reply has finished playing, so the assistant can't hear its own 
 Wake word: openWakeWord's "hey_jarvis" ONNX models via `onnxruntime-web`, fully on-device (no audio
 leaves the browser for this part) — ported from the `wakeword` branch's own proven pipeline
 (`ui/wakeword-test/main.js`/`WakeWordDetector.swift`: melspectrogram -> embedding -> wakeword score
-per 80ms chunk). Added as minimally/additively as possible: its own separate `getUserMedia`
-stream and constraints (`echoCancellation`/`noiseSuppression`/`autoGainControl` off, tuned for the
-model), completely isolated from the conversation loop's own mic — on trigger it just clicks the
-existing "Start conversation" button programmatically. No re-arming after a turn yet, no
-answer-window/pendingQuestion gating — that fuller turn-taking design (wake word OR landing inside
-a short window after the assistant asks a question, gated via the model judging "is this actually
-an answer") was built once already but reverted along with everything else below when chasing a
-separate latency bug turned out to need a clean baseline; worth re-adding once the current version
-is solid.
+per 80ms chunk). Its own separate `getUserMedia` stream and constraints
+(`echoCancellation`/`noiseSuppression`/`autoGainControl` off, tuned for the model), completely
+isolated from the conversation loop's own mic. On trigger it clicks the existing "Start
+conversation" button (or, on any trigger after the first, calls `listenOneTurn()` directly, since
+the conversation is already `live` by then and clicking again would do nothing).
 
-Two real, confirmed-not-guessed latency bugs found via `diag.log` (see below), not assumption:
-server.js never propagated a client's aborted `/chat-test` fetch to the actual outbound LLM call,
-so a superseded checkpoint kept running server-side for nothing — confirmed directly: one burst of
-rapid pauses produced five overlapping, fully uncancelled LLM calls contending for the same
-provider concurrency, two of them taking 18.8s/31.2s while an isolated call took 4.7s. Fixed by
-threading an `AbortSignal` from the client fetch through `server.js` into `agent.js`'s `plainChat`
-(`llm.chat.completions.create(params, { signal })`) — wired to `res`'s (not `req`'s — confirmed
-directly as a second real bug: `req`'s `"close"` fires once the small JSON body finishes being
-read, essentially instantly, cancelling every call regardless of whether it was really superseded)
-`"close"` event, guarded by `!res.writableEnded` so normal completions aren't affected.
+Turn-taking gate — a command turn (opened by the wake word) always gets a real reply, no gating.
+If that reply reads as a question, the next ~20s of speech is heard without needing the wake word
+again ("answer window"): gated by the model judging whether it's actually a response to what was
+asked, folded into the same `/chat-test` call via `pendingQuestion` (`agent.js`'s `plainChat`) —
+a `NOT_FOR_ME` sentinel means silently discard, no reply, no history entry. Biased toward
+declining when uncertain (a wrongly-skipped reply costs nothing; answering into someone else's
+unrelated conversation is the expensive, embarrassing failure) — confirmed live this bias had
+actually been implemented backwards at one point ("answer rather than decline" when the comment
+right next to it argued the opposite), which is exactly what let "is the dog travel ready?" get
+answered as if it were a response to "what's on your mind?". A rearmable giveup timer
+(`armGiveupTimer`, keyed off `checkpointGen` so a real new checkpoint cancels it cleanly) returns
+to on-device wake-word listening if nothing new is said — re-armed for whatever's left of the
+window on every `NOT_FOR_ME` discard too, not just at turn start, since a discard clears whatever
+timer got the turn that far without anything left to recover it otherwise.
+
+A `NOT_FOR_ME`-rejected utterance doesn't stay part of the growing transcript for later
+checkpoints in the same turn — `consideredStart` (an offset into `transcript`, separate from
+`segmentStart` which is purely a bubble-display concern) advances past it, specifically so a later,
+genuinely new thing you say doesn't get sent to the model still concatenated with an old, already-
+rejected tangent. Ordinary supersede-by-more-speech (still mid-thought, no judgment involved)
+correctly leaves `consideredStart` alone and keeps accumulating — that's the core fold-in scheme.
+
+Live user bubbles, one per checkpoint attempt (not one per full turn) — the growing text shows as a
+delta bubble while still being spoken, and expands to the full text actually sent once a checkpoint
+dispatches. A checkpoint that gets thrown away fades its bubble to ~32% opacity with a specific
+reason label (`discardBubble()`): "not directed at the assistant" (`NOT_FOR_ME`), "superseded —
+you kept talking" (a newer checkpoint took over), "gave up — nothing more was said" (giveup timer),
+or a technical failure — instead of every discard looking identical or just vanishing.
 
 `diag.log` (repo root, gitignored): server-side `[diag]` lines (per-request timing breakdowns for
-`/chat-test` and `/tts`, including Fish Audio's own time-to-first-response, previously invisible)
-and client-side lines forwarded through a new `/log` endpoint (same pattern as the `wakeword`
-branch's own, unauthenticated by design) — both land in one file, readable directly without
-terminal or browser-devtools access. This is what made diagnosing the above possible instead of
-guessing blind; earlier guesses in this session (MediaRecorder/WebM container lag, wake-word ONNX
-inference contending for the main thread) were each disproven by evidence gathered the same way.
+`/chat-test` and `/tts`, including Fish Audio's own time-to-first-response, previously invisible,
+and an explicit `NOT_FOR_ME` marker rather than requiring a `replyLen=10` inference) and
+client-side lines forwarded through `/log`, both landing in one file readable directly without
+terminal or browser-devtools access. This is what made diagnosing every real bug on this branch
+possible instead of guessing blind — including a case of the tooling itself being broken: a
+duplicate `/log` route (an older one already existed in `server.js`, pre-dating this work, for
+Capacitor console forwarding) meant a second one added later was completely unreachable dead code,
+so zero client-side lines ever actually reached the file despite looking like they should have,
+until that got noticed and the two were merged into one handler.
+
+Also fixed via the same log-driven diagnosis, not assumption: `server.js` never propagated a
+client's aborted `/chat-test` fetch to the actual outbound LLM call, so a superseded checkpoint
+kept running server-side for nothing — confirmed directly: one burst of rapid pauses produced five
+overlapping, fully uncancelled LLM calls contending for the same provider concurrency, two of them
+taking 18.8s/31.2s while an isolated call took 4.7s. Fixed by threading an `AbortSignal` from the
+client fetch through `server.js` into `agent.js`'s `plainChat` (`llm.chat.completions.create(params,
+{ signal })`) — wired to `res`'s (not `req`'s — confirmed directly as a second real bug: `req`'s
+`"close"` fires once the small JSON body finishes being read, essentially instantly, cancelling
+every call regardless of whether it was really superseded) `"close"` event, guarded by
+`!res.writableEnded` so normal completions aren't affected. Earlier guesses in this session that
+diag.log itself disproved: MediaRecorder/WebM container lag, and wake-word ONNX inference
+contending for the main thread.

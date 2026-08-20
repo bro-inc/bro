@@ -35,15 +35,21 @@ final class BroBackgroundService: NSObject {
   // Set while speaking the task's final result/error aloud, cleared once that utterance actually
   // finishes. Guards stop() below against the JS-triggered call that arrives almost immediately
   // after handleBridgeMessage forwards task_done/task_error to JS (see onTaskDone/onTaskError ->
-  // resumeDirectSocket() -> BroBackground.stop() in app.js) — without this, that call would race
-  // ahead of the native completion-triggered stop() and deactivate the audio session mid-utterance,
-  // cutting the result off before you hear it.
+  // resumeDirectSocket() -> BroBackground.stop() in app.js). Originally this was to stop that call
+  // from deactivating the audio session mid-utterance and cutting the result off — that specific
+  // risk is gone now that stop() no longer deactivates the session at all (see stop() below), but
+  // the guard still earns its keep for a different reason: without it, stop() would re-arm
+  // wake-word listening WHILE the final result is still being spoken, and the mic would pick up
+  // the assistant's own TTS output as live audio for the wake-word model to process — noisy at
+  // best, a spurious self-trigger at worst.
   private var pendingFinalSpeech = false
 
   private let synthesizer = AVSpeechSynthesizer()
   private var pendingSpeechCompletion: (() -> Void)?
 
-  private var audioEngine: AVAudioEngine?
+  // No longer owns an AVAudioEngine — SharedMicInput.shared owns the one engine for the app's
+  // whole lifetime now (see that file's header for why). sttTask is still this class's own, since
+  // it's a websocket, not audio hardware.
   private var sttTask: URLSessionWebSocketTask?
 
   override init() {
@@ -53,25 +59,35 @@ final class BroBackgroundService: NSObject {
 
   // MARK: - Lifecycle (called by BroBackgroundPlugin)
 
-  func start(token: String, apiBase: String) {
+  // sessionReady fires once SharedMicInput's engine is confirmed running (or once the one-time
+  // start attempt has failed and given up) — startFromWake() below needs this so it doesn't
+  // speak/listen before the mic is real, but connectBridge() doesn't (a websocket doesn't need
+  // the mic), so that still happens immediately rather than waiting on this too.
+  func start(token: String, apiBase: String, sessionReady: (() -> Void)? = nil) {
     NSLog("[BroBackground] start() — apiBase=\(apiBase)")
     self.token = token
     self.apiBase = apiBase
     shuttingDown = false
 
-    // Only one AVAudioEngine can own the mic at a time — release WakeWordDetector's tap before
-    // grabbing the session ourselves. Harmless no-op if it wasn't running (e.g. a task started
-    // from the mic button, not a wake word).
+    // Stop being wake-word's active consumer for the duration of this task — including while
+    // TTS is about to speak, so the mic doesn't feed the assistant's own "Yeah?" back into the
+    // wake-word model. No audio hardware operation happens here anymore (see WakeWordDetector.stop()
+    // and SharedMicInput's header) — this is just a mode flag, so it can't fail or race the way
+    // the old per-cycle engine restart could.
     WakeWordDetector.shared.stop()
+    SharedMicInput.shared.setMode(.idle)
 
     do {
-      let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
-      try session.setActive(true)
+      // No-op past the very first call in the app's lifetime — see SharedMicInput's header for
+      // why this replaced the old activateSession()/retry-with-backoff dance entirely: there's
+      // no repeated "reactivate the session" operation left to retry, so there's nothing left
+      // that can fail the way it used to.
+      try SharedMicInput.shared.startIfNeeded()
+      sessionReady?()
     } catch {
-      NSLog("[BroBackground] failed to activate audio session: \(error)")
+      NSLog("[BroBackground] failed to start shared mic input: \(error)")
+      sessionReady?() // still let the caller proceed rather than getting stuck silent forever
     }
-
     connectBridge()
   }
 
@@ -80,10 +96,9 @@ final class BroBackgroundService: NSObject {
     // handleBridgeMessage() calls it directly the instant this service's own bridge socket sees
     // task_done/task_error, AND separately forwards that same event to JS (taskFinished), whose
     // onTaskDone/onTaskError -> resumeDirectSocket() calls BroBackground.stop() through the plugin
-    // bridge right after. Without this guard both calls ran the full teardown+restart sequence,
-    // spawning two parallel restartWakeWordDetector chains that fought each other for the same
-    // AVAudioEngine — confirmed directly: duplicated "stop()"/retry log lines, and the restart
-    // failing on every attempt regardless of delay, because it was never really a solo restart.
+    // bridge right after. Without this guard both calls would run the teardown+re-arm sequence
+    // twice — harmless in the new design (re-arming wake-word is idempotent, see
+    // WakeWordDetector.start()'s own guard), but there's no reason to do the work twice either.
     guard !shuttingDown else {
       NSLog("[BroBackground] stop() — already stopping/stopped, ignoring duplicate call")
       return
@@ -91,6 +106,8 @@ final class BroBackgroundService: NSObject {
     guard !pendingFinalSpeech else {
       // The JS-triggered call above winning the race against our own completion-triggered one —
       // swallow it. The legitimate stop() still comes, once speak(...) below's completion fires.
+      // See pendingFinalSpeech's own property comment for why this still matters even though the
+      // original "cuts off mid-utterance" risk is gone.
       NSLog("[BroBackground] stop() — still speaking the final result, deferring")
       return
     }
@@ -99,52 +116,14 @@ final class BroBackgroundService: NSObject {
     bridgeTask?.cancel(with: .normalClosure, reason: nil)
     bridgeTask = nil
     stopListening()
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    // Hand the mic back for the next "Hey Bro" — whether this task started from the wake word or
-    // the mic button, listening for the next one resumes the moment this one's done. Not
-    // synchronously, though: setActive(false) above returns immediately in Swift, but Core Audio's
-    // hardware I/O teardown for the session we were just running (.playAndRecord/.voiceChat) isn't
-    // instant — starting WakeWordDetector's engine (its own setCategory/.record + setActive(true))
-    // too soon loses the race, failing with AUIOClient_StartIO error 'what' (2003329396). See
-    // restartWakeWordDetector's backoff schedule for how much margin this actually needs.
-    restartWakeWordDetector(attempt: 1) { [weak self] in self?.shuttingDown ?? false }
-  }
-
-  // See stop() above for why this is delayed/retried rather than called inline. Guarded on
-  // shuttingDown still being true when the delay fires — if a new task started in the meantime
-  // (mic button, or another wake word), start() already reclaimed the mic for it, and firing here
-  // would yank it back out from under that task instead of the wake-word detector's own next-run.
-  //
-  // Backoff, not a flat retry: confirmed directly (real device logs) that a fixed 300ms x 3
-  // (under 1s total) fails on every single attempt after the task ends by speaking its result —
-  // AVSpeechSynthesizer's didFinish delegate firing doesn't mean the audio hardware it was using
-  // is actually free yet, and that handoff gap runs noticeably longer than the plain-mic-capture
-  // case this was first tuned against. Growing the delay (0.5/1/2/3.5s) gives real margin instead
-  // of just hammering the same too-short wait harder.
-  private static let restartDelays: [TimeInterval] = [0.5, 1.0, 2.0, 3.5]
-
-  // shouldStillRestart is checked when the delay actually fires, not when scheduled — same
-  // reasoning as the original task-only version: if a new task or a new enrollment started
-  // during the delay window, whichever of those reclaimed the mic already owns it, and firing
-  // here would yank it back out from under that new activity instead of the wake-word detector's
-  // own next-run. Shared by two callers with different notions of "still valid to restart" —
-  // stop() below (task lifecycle: still valid iff shuttingDown) and teardownEnrollmentCapture
-  // (enrollment lifecycle: still valid iff no new enrollment has started) — rather than hardcoding
-  // either one's specific flag here.
-  private func restartWakeWordDetector(attempt: Int, shouldStillRestart: @escaping () -> Bool) {
-    let delay = Self.restartDelays[min(attempt - 1, Self.restartDelays.count - 1)]
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, shouldStillRestart() else { return }
-      do {
-        try WakeWordDetector.shared.start()
-      } catch {
-        NSLog("[BroBackground] failed to restart wake-word detector (attempt \(attempt), delay \(delay)s): \(error)")
-        if attempt < Self.restartDelays.count {
-          self.restartWakeWordDetector(attempt: attempt + 1, shouldStillRestart: shouldStillRestart)
-        } else {
-          NSLog("[BroBackground] giving up on wake-word restart after \(attempt) attempts")
-        }
-      }
+    // Re-arm wake-word listening — instant now, not a retried hardware operation: the shared
+    // engine never stopped, this just switches SharedMicInput's mode back to .wakeWord. Confirmed
+    // directly this is the actual fix for the "sometimes just doesn't come back" bug the old
+    // backoff/last-resort-retry machinery here was working around without ever fully solving.
+    do {
+      try WakeWordDetector.shared.start()
+    } catch {
+      NSLog("[BroBackground] failed to re-arm wake-word after task: \(error)")
     }
   }
 
@@ -158,15 +137,17 @@ final class BroBackgroundService: NSObject {
   /// ask_questions/confirm_action/task_done handler above already applies unchanged.
   func startFromWake(token: String, apiBase: String) {
     NSLog("[BroBackground] startFromWake() — wake word fired, handing off from WakeWordDetector")
-    start(token: token, apiBase: apiBase)
-    speakThenListen("Yeah?") { [weak self] transcript in
+    start(token: token, apiBase: apiBase) { [weak self] in
       guard let self else { return }
-      let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else {
-        self.speak("Didn't catch that.") { self.stop() }
-        return
+      self.speakThenListen("Yeah?") { [weak self] transcript in
+        guard let self else { return }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+          self.speak("Didn't catch that.") { self.stop() }
+          return
+        }
+        self.sendStartTask(trimmed)
       }
-      self.sendStartTask(trimmed)
     }
   }
 
@@ -174,6 +155,39 @@ final class BroBackgroundService: NSObject {
     guard let data = try? JSONSerialization.data(withJSONObject: ["type": "start_task", "prompt": prompt]),
           let text = String(data: data, encoding: .utf8) else { return }
     bridgeTask?.send(.string(text)) { _ in }
+  }
+
+  // How long the user has to reply directly to the final result — WITHOUT saying the wake word
+  // again — before the mic falls back to normal wake-word listening. By request: the final
+  // result often itself asks a follow-up ("...was that a test, or is there something else you're
+  // after?"), and previously there was no window at all to just answer it — stop() ran right
+  // after speaking, straight back to needing "hey jarvis" again for even an immediate reply.
+  // Kept shorter than the ~30s a DIRECT ask_questions/confirm_action gets (see startListening's
+  // timeout param below) — those are explicit questions the user knows they need to answer; this
+  // is a much lower-key, easy-to-miss window, so erring short keeps a genuine "no follow-up" case
+  // from leaving the mic tied up in capture mode for no reason.
+  private static let followUpWindowSeconds: TimeInterval = 8.0
+
+  private func listenForFollowUp() {
+    startListening(timeout: Self.followUpWindowSeconds) { [weak self] transcript in
+      guard let self else { return }
+      self.pendingFinalSpeech = false
+      let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else {
+        self.stop() // nothing said in the window — back to needing the wake word
+        return
+      }
+      // Treat it as a new message in the same ongoing conversation, same bridge socket, no new
+      // wake-word trigger needed — the same handoff shape as the initial "Yeah?" -> first request.
+      // Caveat: like that initial handoff, this doesn't carry conversation history into the new
+      // start_task (server.js's legacy start_task path doesn't accept any yet — see its own
+      // comment) — the follow-up genuinely gets heard and acted on without repeating the wake
+      // word, but the sub-agent won't itself already know what "that" or "it" referred to in the
+      // prior turn. A real fix for that is a separate, bigger change (giving this path a message
+      // history the way the newer communicator-driven flow already has); flagging honestly rather
+      // than pretending this closes that gap too.
+      self.sendStartTask(trimmed)
+    }
   }
 
   // MARK: - Bridge websocket
@@ -236,13 +250,12 @@ final class BroBackgroundService: NSObject {
         BroBackgroundPlugin.forwardRaw(event: "taskFinished", jsonText: text)
         // result can occasionally be a non-string shape (agent.js's stop_task tool returns an
         // object) — same as app.js's own display path, fall back to something generic rather
-        // than speaking nothing. Spoken before stop() (see pendingFinalSpeech above) so the
-        // audio session doesn't get torn down mid-utterance.
+        // than speaking nothing. Spoken before stop()/listenForFollowUp() (see pendingFinalSpeech
+        // above) so the audio session doesn't get torn down mid-utterance.
         let spokenText = (msg["result"] as? String) ?? (msg["error"] as? String) ?? "Done."
         pendingFinalSpeech = true
         speak(spokenText) { [weak self] in
-          self?.pendingFinalSpeech = false
-          self?.stop()
+          self?.listenForFollowUp()
         }
       }
       return
@@ -349,17 +362,38 @@ final class BroBackgroundService: NSObject {
     speak(text) { [weak self] in self?.startListening(onResult: onResult) }
   }
 
-  private func startListening(onResult: @escaping (String) -> Void) {
-    let engine = AVAudioEngine()
-    audioEngine = engine
-    let inputNode = engine.inputNode
-    let inputFormat = inputNode.inputFormat(forBus: 0)
-    guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-          let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      onResult("")
+  /// Same voice-gate check as WakeWordPlugin's own verifySpeaker (server.js's
+  /// /voiceprint/classify), deliberately not shared with it directly: that one takes explicit
+  /// token/apiBase params because it fires at the wake-word trigger itself, before a
+  /// BroBackgroundService session necessarily exists; this one uses self.token/self.apiBase,
+  /// which are only guaranteed fresh within an active session — exactly the context every caller
+  /// here already has. Fails OPEN the same two ways: no enrolled profile (nothing to gate
+  /// against) or the classify call itself failing (network blip) — a broken gate check should
+  /// never be what silently breaks the hands-free loop for its legitimate owner.
+  private func verifySpeaker(_ samples: [Int16], completion: @escaping (_ matched: Bool, _ enrolled: Bool) -> Void) {
+    guard !samples.isEmpty, let url = URL(string: "\(apiBase)/voiceprint/classify?token=\(token)") else {
+      completion(true, false)
       return
     }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+    request.httpBody = samples.withUnsafeBufferPointer { Data(buffer: $0) }
 
+    urlSession.dataTask(with: request) { data, _, error in
+      guard error == nil, let data,
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        NSLog("[BroBackground] voice-gate check failed, letting the response through: \(error?.localizedDescription ?? "bad response")")
+        completion(true, false)
+        return
+      }
+      let matched = json["matched"] as? Bool ?? true
+      let enrolled = json["enrolled"] as? Bool ?? false
+      completion(matched, enrolled)
+    }.resume()
+  }
+
+  private func startListening(timeout: TimeInterval = 30, onResult: @escaping (String) -> Void) {
     let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
     guard let sttUrl = URL(string: "\(wsBase)/stt?token=\(token)&encoding=linear16&sample_rate=16000") else {
       onResult("")
@@ -373,14 +407,20 @@ final class BroBackgroundService: NSObject {
     let finishLock = NSLock()
     var finished = false
 
+    // Rolling ~2s tail of raw capture samples, the same window shape WakeWordDetector keeps for
+    // its own trigger-time check — reset after every utterance (accepted or rejected) so it
+    // always reflects "whoever just finished speaking," not audio from an earlier, already-judged
+    // attempt within the same listening window.
+    var verificationBuffer: [Int16] = []
+    let verificationBufferMaxSamples = Int(2.0 * 16000)
+    let bufferLock = NSLock()
+
     func stopAndReport() {
       finishLock.lock()
       if finished { finishLock.unlock(); return }
       finished = true
       finishLock.unlock()
-      engine.stop()
-      inputNode.removeTap(onBus: 0)
-      self.audioEngine = nil
+      SharedMicInput.shared.stopCapture()
       task.cancel(with: .normalClosure, reason: nil)
       self.sttTask = nil
       DispatchQueue.main.async { onResult(finalTranscript) }
@@ -401,7 +441,26 @@ final class BroBackgroundService: NSObject {
             if isFinal && !transcript.isEmpty {
               finalTranscript = finalTranscript.isEmpty ? transcript : "\(finalTranscript) \(transcript)"
             }
-            if speechFinal { stopAndReport(); return }
+            if speechFinal {
+              // Gate this utterance against the enrolled voiceprint before treating it as the
+              // real user's answer. A mismatch doesn't end the window — it discards just this
+              // utterance and keeps listening, so the actual owner still gets their full
+              // remaining time to answer instead of losing the turn to whoever spoke over them.
+              bufferLock.lock()
+              let sample = verificationBuffer
+              verificationBuffer.removeAll()
+              bufferLock.unlock()
+              self.verifySpeaker(sample) { matched, enrolled in
+                guard matched || !enrolled else {
+                  NSLog("[BroBackground] listening window: voice didn't match enrolled profile — ignoring this utterance, still listening")
+                  finalTranscript = ""
+                  receiveLoop()
+                  return
+                }
+                stopAndReport()
+              }
+              return
+            }
           }
           receiveLoop()
         case .failure:
@@ -411,97 +470,61 @@ final class BroBackgroundService: NSObject {
     }
     receiveLoop()
 
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
-      let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-      let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
-      guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-      var convError: NSError?
-      // Same fix as WakeWordDetector's tap converter: without this guard, AVAudioConverter can
-      // pull this block more than once per convert() call and get the identical buffer back
-      // each time, duplicating audio into the output instead of erroring or stopping cleanly.
-      var suppliedBuffer = false
-      converter.convert(to: converted, error: &convError) { _, outStatus in
-        if suppliedBuffer {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        suppliedBuffer = true
-        outStatus.pointee = .haveData
-        return buffer
+    // Samples arrive already converted to 16kHz mono Int16 by SharedMicInput's own tap — no
+    // engine, tap, or converter of our own anymore (see that file's header for why: this used to
+    // be its own AVAudioEngine, started fresh on every call, which was confirmed to be the actual
+    // source of the "sometimes just doesn't come back" bug). This also means there's no engine
+    // start to fail here anymore — SharedMicInput.shared.startIfNeeded() (called back in start()
+    // above) already handled that, once, for the app's whole lifetime.
+    SharedMicInput.shared.startCapture { samples in
+      bufferLock.lock()
+      verificationBuffer.append(contentsOf: samples)
+      if verificationBuffer.count > verificationBufferMaxSamples {
+        verificationBuffer.removeFirst(verificationBuffer.count - verificationBufferMaxSamples)
       }
-      guard convError == nil, let channelData = converted.int16ChannelData else { return }
-      let frameLength = Int(converted.frameLength)
-      let data = Data(bytes: channelData[0], count: frameLength * MemoryLayout<Int16>.size)
+      bufferLock.unlock()
+      let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
       task.send(.data(data)) { _ in }
     }
 
-    // Starting right after speak() finishes routinely fails with AUIOClient_StartIO error 'what'
-    // (2003329396) — confirmed directly on-device, including on a first attempt with a totally
-    // fresh engine (so not just an orphaned-resource issue — see WakeWordDetector.start()'s own
-    // fix for that separate case). engine.reset() clears any stale internal node/format state
-    // left over from the session's last configuration before asking it to claim the hardware
-    // again; retrying with backoff on the SAME already-set-up engine/tap/websocket (rather than
-    // tearing down and redoing that setup) covers the rest. Only truly gives up — reporting an
-    // empty transcript via stopAndReport() — after exhausting every delay below.
-    func attemptStart(remainingDelays: [TimeInterval]) {
-      engine.reset()
-      do {
-        try engine.start()
-      } catch {
-        NSLog("[BroBackground] failed to start audio engine: \(error)")
-        guard let delay = remainingDelays.first else {
-          stopAndReport()
-          return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-          attemptStart(remainingDelays: Array(remainingDelays.dropFirst()))
-        }
-        return
-      }
-      // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
-      // clear server.js's 10s endpointing wait with real room left for actual speech before it,
-      // not just barely exceed the pause itself. Only armed once the engine is actually running.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 30) { stopAndReport() }
-    }
-    attemptStart(remainingDelays: [0.5, 1.0, 2.0])
+    // Safety net — never listen forever if endpointing never fires (e.g. total silence). The
+    // default 30s clears server.js's 10s endpointing wait with real room left for actual speech
+    // before it, not just barely exceed the pause itself; callers with a lower-key/optional
+    // listening window (e.g. listenForFollowUp() above) pass a much shorter one instead. Not
+    // extended by a rejected/mismatched utterance in between — that's intentional: it keeps a
+    // stranger talking near the end of the window from indefinitely holding the mic open.
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { stopAndReport() }
   }
 
   private func stopListening() {
-    audioEngine?.stop()
-    audioEngine?.inputNode.removeTap(onBus: 0)
-    audioEngine = nil
+    SharedMicInput.shared.stopCapture()
     sttTask?.cancel(with: .normalClosure, reason: nil)
     sttTask = nil
   }
 
   // MARK: - Voice enrollment (voiceprints.js / server.js's /voiceprint)
   //
-  // Deliberately separate from the /bridge-based task flow above (own engine/websocket
-  // properties, own connect function) rather than reusing audioEngine/bridgeTask — enrollment
-  // isn't a task and isn't tied to one being active, so sharing state with start()/stop() would
-  // mean an enrollment session and a real task could stomp on each other if they ever overlapped.
+  // Deliberately separate from the /bridge-based task flow above (own websocket property, own
+  // connect function) rather than reusing bridgeTask/sttTask — enrollment isn't a task and isn't
+  // tied to one being active, so sharing that state with start()/stop() would mean an enrollment
+  // session and a real task could stomp on each other if they ever overlapped. Both this and the
+  // task-capture path above now go through SharedMicInput.shared.startCapture()/stopCapture() for
+  // the actual microphone, though — no engine of its own anymore either.
   // Mirrors mans-best-friend's start-enrollment/finish-enrollment control-message protocol (that
   // repo's original voice design) but over its own dedicated socket instead of a shared
   // always-open audio stream — this app only ever opens a connection when it actually needs one.
 
-  private var enrollmentEngine: AVAudioEngine?
   private var enrollmentTask: URLSessionWebSocketTask?
 
   func startEnrollment(token: String, apiBase: String) throws {
     self.token = token
     self.apiBase = apiBase
 
-    // Only one AVAudioEngine can own the mic at a time — same reasoning as start() above. Added
-    // late (after wake-word landed on this branch): this was never a problem while enrollment
-    // only ever ran during first-launch onboarding, before wake-word was ever armed. Now that
-    // there's a re-enrollment entry point reachable from main-screen — where wake-word is already
-    // listening — skipping this would mean two engines fighting over the same input hardware, the
-    // exact class of bug the AUIOClient_StartIO 'what' failures elsewhere in this file came from.
+    // Stop being wake-word's active consumer for the duration of enrollment — same reasoning as
+    // start() above, now just a mode flag rather than a real hardware handoff.
     WakeWordDetector.shared.stop()
-
-    let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.record, mode: .measurement, options: [.mixWithOthers])
-    try session.setActive(true)
+    SharedMicInput.shared.setMode(.idle)
+    try SharedMicInput.shared.startIfNeeded() // no-op past the app's first call, same as start() above
 
     let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
     guard let url = URL(string: "\(wsBase)/voiceprint?token=\(token)") else {
@@ -513,57 +536,17 @@ final class BroBackgroundService: NSObject {
     receiveEnrollmentMessage()
     sendEnrollmentControl(["type": "start-enrollment"])
 
-    let engine = AVAudioEngine()
-    enrollmentEngine = engine
-    let inputNode = engine.inputNode
-    let inputFormat = inputNode.inputFormat(forBus: 0)
-    guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-          let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      teardownEnrollmentCapture()
-      throw NSError(domain: "BroBackground", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono audio converter"])
-    }
-
-    // Same tap/converter shape as startListening() above (and WakeWordDetector's, once that's
-    // merged in) — one buffer per convert() call, guarded so AVAudioConverter can't re-pull and
-    // duplicate it (see startListening()'s own comment on this exact bug for the full story).
-    inputNode.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
-      guard let self else { return }
-      let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-      let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
-      guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-      var convError: NSError?
-      var suppliedBuffer = false
-      converter.convert(to: converted, error: &convError) { _, outStatus in
-        if suppliedBuffer {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        suppliedBuffer = true
-        outStatus.pointee = .haveData
-        return buffer
-      }
-      guard convError == nil, let channelData = converted.int16ChannelData else { return }
-      let frameLength = Int(converted.frameLength)
-      let data = Data(bytes: channelData[0], count: frameLength * MemoryLayout<Int16>.size)
-      self.enrollmentTask?.send(.data(data)) { _ in }
-    }
-
-    engine.prepare()
-    // engine.reset() before starting: same reasoning as WakeWordDetector's own fix (once merged
-    // in) — clears stale internal node/format state left over from whatever this session was
-    // last configured for, rather than assuming a freshly-constructed AVAudioEngine has none.
-    engine.reset()
-    do {
-      try engine.start()
-    } catch {
-      teardownEnrollmentCapture()
-      throw error
+    // Samples arrive already converted to 16kHz mono Int16 by SharedMicInput — no engine, tap, or
+    // converter of our own anymore (see that file's header for why).
+    SharedMicInput.shared.startCapture { [weak self] samples in
+      let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+      self?.enrollmentTask?.send(.data(data)) { _ in }
     }
   }
 
-  /// Tells the server recording is done and to average+save — actual teardown (engine/tap/
-  /// session/socket) happens once enrollment-done/enrollment-error comes back over the socket
-  /// (see handleEnrollmentMessage below), not here, so whatever's still in flight has a chance to
+  /// Tells the server recording is done and to average+save — actual teardown (tap/session/socket)
+  /// happens once enrollment-done/enrollment-error comes back over the socket (see
+  /// handleEnrollmentMessage below), not here, so whatever's still in flight has a chance to
   /// actually reach the server before the connection closes under it.
   func finishEnrollment() {
     sendEnrollmentControl(["type": "finish-enrollment"])
@@ -578,18 +561,15 @@ final class BroBackgroundService: NSObject {
   }
 
   private func teardownEnrollmentCapture() {
-    enrollmentEngine?.stop()
-    enrollmentEngine?.inputNode.removeTap(onBus: 0)
-    enrollmentEngine = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    // Hand the mic back to the wake-word detector, same backoff-based handoff as stop() uses
-    // after a task — enrollment uses the same .record/.measurement category WakeWordDetector
-    // itself does (a smaller transition than a task's .playAndRecord/.voiceChat), but there's no
-    // reason to assume that makes it immune to the same Core Audio settling race, so this stays
-    // consistent rather than assuming it away untested. "Still valid" here means no *new*
-    // enrollment has started during the delay — covers all three callers of this function
-    // (finishEnrollment's success path, an error response, and cancelEnrollment) with one path.
-    restartWakeWordDetector(attempt: 1) { [weak self] in self?.enrollmentEngine == nil }
+    SharedMicInput.shared.stopCapture()
+    // Hand the mic back to the wake-word detector — instant now, not a retried hardware
+    // operation (see stop()'s matching comment above for the full story of why this used to need
+    // a backoff/retry dance at all).
+    do {
+      try WakeWordDetector.shared.start()
+    } catch {
+      NSLog("[BroBackground] failed to re-arm wake-word after enrollment: \(error)")
+    }
   }
 
   private func sendEnrollmentControl(_ obj: [String: Any]) {
@@ -605,9 +585,28 @@ final class BroBackgroundService: NSObject {
       case .success(let message):
         if case .string(let text) = message { self.handleEnrollmentMessage(text) }
         self.receiveEnrollmentMessage()
-      case .failure:
-        break // socket closed/errored — nothing more to receive; capture was already torn down
-              // by whichever of finishEnrollment/cancelEnrollment/an error response triggered this
+      case .failure(let error):
+        // Compare identity, not just "is enrollmentTask nil" — cancelEnrollment() nils it out
+        // *before* this pending receive's completion fires, so `self.enrollmentTask === task`
+        // is what actually distinguishes "this socket really failed" from "the user backed out
+        // and we're just hearing about the cancellation we ourselves triggered."
+        guard self.enrollmentTask === task else { return }
+        // Previously this branch did nothing — silently swallowed connection failures (dev
+        // server unreachable, network drop, wrong LAN IP, etc.), leaving app.js stuck showing
+        // "Listening…" forever with no progress and no error, and the 20s auto-stop timer's
+        // later finishEnrollment() call just vanishing into a dead socket. Synthesize the same
+        // enrollment-error shape a real server response would send so the existing JS handler
+        // (handleEnrollmentEvent) surfaces it instead.
+        NSLog("[BroBackground] enrollment socket failed: \(error)")
+        self.teardownEnrollmentCapture()
+        self.enrollmentTask = nil
+        let payload: [String: Any] = [
+          "type": "enrollment-error",
+          "error": "Lost connection while recording (\(error.localizedDescription)) — check that the app can reach the server.",
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload), let text = String(data: data, encoding: .utf8) {
+          BroBackgroundPlugin.forwardRaw(event: "enrollment-error", jsonText: text)
+        }
       }
     }
   }

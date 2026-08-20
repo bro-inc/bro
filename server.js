@@ -88,14 +88,27 @@ function startSidecar() {
   return child;
 }
 
-async function waitForSidecar(url, timeoutMs = 60000) {
+// 60s was the original timeout here, tuned against nothing in particular — measured directly
+// (see this session's diagnostic: PYTHONUNBUFFERED python3 -c "import sidecar.embed_server")
+// against a cold container with no cached model, it actually took ~488s: NGC download is fast
+// (~6s), but nemo_toolkit's own import plus EncDecSpeakerLabelModel restoring the TitaNet
+// checkpoint (parsing its embedded training-time manifest/augmentor config, building the graph,
+// loading weights) genuinely takes minutes on CPU, not seconds. 60s was failing every cold boot,
+// local or Railway. Logs progress periodically so a long wait doesn't look like a silent hang.
+async function waitForSidecar(url, timeoutMs = 600000) {
   const start = Date.now();
+  let lastLog = 0;
   while (Date.now() - start < timeoutMs) {
     try {
       const res = await fetch(`${url}/health`);
       if (res.ok) return;
     } catch {
       // not up yet
+    }
+    const elapsed = Date.now() - start;
+    if (elapsed - lastLog > 15000) {
+      console.log(`[sidecar] still waiting for health check... (${Math.round(elapsed / 1000)}s elapsed)`);
+      lastLog = elapsed;
     }
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -738,11 +751,21 @@ voiceprintWss.on("connection", (ws, userId) => {
   });
 });
 
-// Sidecar has to be healthy before this server starts accepting connections — a classify/enroll
-// call landing before it's up would just fail confusingly instead of the app seeing a clean
-// "still starting" state. See voiceprints.js/Dockerfile for why this exists at all.
+// Sidecar readiness used to block httpServer.listen() entirely — meaning task submission,
+// wallet, auth, everything, was unreachable for as long as the sidecar took to boot. Harmless
+// when that was ~seconds, but the ~488s measured above means a cold boot (local or Railway) took
+// the WHOLE app down for 8 minutes to gate a feature (voice enrollment/wake-word verification)
+// nothing else depends on. Now: listen immediately, bring the sidecar up in the background, and
+// let initVoiceprints(SIDECAR_URL) land whenever it's actually ready. Until then, sidecarUrl
+// stays null inside voiceprints.js — classifySpeaker/finishEnrollment's fetch calls fail fast
+// with a real (if unpolished) error, which the existing per-request try/catch in the routes
+// below already surfaces to the client rather than hanging.
 startSidecar();
-await waitForSidecar(SIDECAR_URL);
-initVoiceprints(SIDECAR_URL);
+waitForSidecar(SIDECAR_URL)
+  .then(() => {
+    initVoiceprints(SIDECAR_URL);
+    console.log("[sidecar] healthy — voice enrollment/verification is now available");
+  })
+  .catch((err) => console.error(`[sidecar] never became healthy: ${err.message} — voice enrollment/verification will keep failing until this is fixed and the server restarted`));
 
 httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${PORT}/auth/google, bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt, voiceprint on ws://localhost:${PORT}/voiceprint`));

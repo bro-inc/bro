@@ -436,6 +436,39 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// Extra chat-completion params, spread into every real completion call below — provider-specific
+// since there's no standard field for this across APIs (same shape as communicator.js's own
+// judgeExtraParams). Empty for now: reasoning_effort:"none" was tried here first, on the theory
+// that deepseek-v4-flash's default reasoning was behind the "garbled looping replies" bug, and it
+// DID look like a fix in an isolated single-turn test — but re-running the real runTask
+// reproduction (tools attached) with it applied still looped for ~40 minutes. Turned out the loop
+// itself was the actual bug (see the `.length` fix on the tool_calls check below), completely
+// unrelated to reasoning — so this was reverted rather than left in paying its real cost (worse
+// multi-step judgment, the same tradeoff communicator.js already chose against for its own judge
+// calls) for zero actual benefit. Kept as a real, working hook for if a genuine reasoning-related
+// need shows up later, not removed entirely.
+const PROVIDER_EXTRA_PARAMS = {
+  grok: {},
+  deepseek: {},
+  "deepinfra-deepseek": {},
+};
+const providerExtraParams = PROVIDER_EXTRA_PARAMS[providerName] ?? {};
+
+// Defensive cleanup applied to every piece of model-generated text before it's used/spoken/logged
+// — a safety net alongside reasoning_effort above, not a replacement for it: even with reasoning
+// off, DeepInfra's hosting of this model has been seen leaking raw special tokens
+// (<｜begin▁of▁sentence｜> and friends) and/or an unterminated <think> block straight into
+// `content` rather than keeping them out of it or in the separate `reasoning_content` field where
+// they belong. Strips both patterns; harmless no-op against clean output from any other provider.
+function sanitizeModelText(text) {
+  if (!text) return text;
+  return text
+    .replace(/<｜[^｜]*｜>/g, "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^[\s\S]*?<\/think>/i, "") // an unterminated/leading </think> with no matching open tag
+    .trim();
+}
+
 // Used by communicator.js's ask_subagent tool (injected in by server.js, not imported directly —
 // see communicator.js's top-of-file note on why): forwards a side question into a running/waiting
 // task's own conversation and gets back a natural reply based on what that task actually
@@ -449,8 +482,9 @@ export async function quickSideReply(liveMessages, question) {
   const res = await llm.chat.completions.create({
     model: provider.model,
     messages: [...liveMessages, { role: "user", content: question }],
+    ...providerExtraParams,
   });
-  return res.choices[0]?.message?.content ?? "";
+  return sanitizeModelText(res.choices[0]?.message?.content ?? "");
 }
 
 // Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
@@ -502,8 +536,8 @@ export async function plainChat(history, message, signal, pendingQuestion) {
     ...(Array.isArray(history) ? history : []),
     { role: "user", content: message },
   ];
-  const res = await llm.chat.completions.create({ model: provider.model, messages }, { signal });
-  return res.choices[0]?.message?.content ?? "";
+  const res = await llm.chat.completions.create({ model: provider.model, messages, ...providerExtraParams }, { signal });
+  return sanitizeModelText(res.choices[0]?.message?.content ?? "");
 }
 
 // The judge/communicator model (used for /judge-listening's directed/complete call, task
@@ -898,8 +932,10 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         model: provider.model,
         messages,
         tools,
+        ...providerExtraParams,
       });
       const msg = res.choices[0].message;
+      if (msg.content) msg.content = sanitizeModelText(msg.content);
       messages.push(msg);
 
       if (msg.content) log("assistant", msg.content);
@@ -909,13 +945,34 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // won't come next. Either way, pauseAndWait() holds the exact same tab/session/message
       // history open rather than closing anything, until the communicator either gives a real
       // follow-up (continue_task) or decides nothing more is coming (kill_task) — see tasks.js.
-      if (!msg.tool_calls) {
+      //
+      // .length check, not just truthiness — THE actual root cause of the "garbled repeated
+      // output" investigation (reasoning_effort/max_tokens above turned out to be red herrings):
+      // confirmed directly that DeepInfra's OpenAI-compat wrapper for this model always returns
+      // tool_calls as [] rather than omitting the field/returning null the way DeepSeek's native
+      // API and (presumably) grok do. `![]` is false in JS, so the old `!msg.tool_calls` check
+      // never recognized "no tool calls" for this provider at all — it fell through every single
+      // turn into a zero-iteration tool-dispatch loop, then straight back to the top of `while`
+      // with no pause and no delay, feeding the model its own immediately-prior ramble as context
+      // on every single pass. That's the entire mechanism behind the "infinite loop of glitchy
+      // repeated text": not a model quality problem, not a reasoning-token leak, just this.
+      if (!msg.tool_calls?.length) {
         // Defensive fallback — end_task (below) is the model's actual explicit way to signal
         // this; a bare reply with no tool call at all still means the same thing in practice
         // (there's nothing else for this turn to do), so it's treated the same way rather than
         // risking a stuck loop if the model just forgets to call end_task.
         if (!(await pauseAndWait(userId, taskId, msg.content ?? "", messages))) {
-          stopped = "Ended by the user.";
+          // msg.content, not the generic string, whenever there actually is one — confirmed
+          // directly as a real, previously-undiscovered bug: server.js's legacy start_task path
+          // (what the wake-word flow uses) never registers a taskId in tasks.js's registry, so
+          // waitForContinuation() always hits its "no such task" fallback and resolves `kill`
+          // immediately, on literally every plain conversational reply, not just genuine
+          // cancellations. That discarded the sub-agent's real, correct answer every single time
+          // in favor of this hardcoded string — confirmed live: asked "Sup?", got back "Hey, not
+          // much — just hanging out" server-side (visible in the logs), but the phone only ever
+          // heard "Ended by the user." Falls back to the generic string only when there's truly
+          // no content to report (an edge case, not the common path this was hitting).
+          stopped = msg.content || "Ended by the user.";
           break;
         }
         continue;
@@ -942,8 +999,11 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       if (stopped) break;
 
       if (pausedSummary !== null) {
+        // Same fix as the plain-reply branch above, same reasoning: pausedSummary (e.g. end_task's
+        // own summary) is real, just-produced content — prefer it over the generic string for the
+        // same "legacy start_task path always resolves kill immediately" reason.
         if (!(await pauseAndWait(userId, taskId, pausedSummary, messages))) {
-          stopped = "Ended by the user.";
+          stopped = pausedSummary || "Ended by the user.";
           break;
         }
         continue;

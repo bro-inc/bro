@@ -26,7 +26,20 @@ final class WakeWordDetector {
   private let embedDim = 96
   let threshold: Float = 0.5
 
-  private var audioEngine: AVAudioEngine?
+  // No longer owns an AVAudioEngine at all — SharedMicInput.shared owns the one engine for the
+  // app's whole lifetime now (see that file's header for the full story of why: restarting
+  // AVAudioEngine on every wake-word <-> task cycle was confirmed, directly and repeatedly, to be
+  // genuinely non-deterministic on real hardware, no backoff/retry scheme ever made 100%
+  // reliable). This class now just registers a sample sink and toggles whether it's the active
+  // consumer — see start()/stop() below.
+
+  // Same reasoning as SharedMicInput's persistent engine, applied to ONNX Runtime's own resources: recreating a
+  // fresh ORTEnv/ORTSession set on every start() is also against ONNX Runtime's own documented
+  // guidance (one environment instance is meant to be created and reused for a process's whole
+  // lifetime, not recreated repeatedly) — a second plausible contributor to the same
+  // accumulates-across-cycles, fixed-by-relaunch pattern, addressed the same way: load once,
+  // reuse. Loaded lazily on first start() rather than at init() so a fresh app launch that never
+  // arms wake-word (e.g. the plugin genuinely isn't available) never pays this cost at all.
   private var ortEnv: ORTEnv?
   private var melspecSession: ORTSession?
   private var embeddingSession: ORTSession?
@@ -65,18 +78,21 @@ final class WakeWordDetector {
   func start() throws {
     guard !isRunning else { return }
 
-    guard let melspecPath = Bundle.main.path(forResource: "melspectrogram", ofType: "onnx", inDirectory: "WakeWordModels"),
-          let embeddingPath = Bundle.main.path(forResource: "embedding_model", ofType: "onnx", inDirectory: "WakeWordModels"),
-          let wakewordPath = Bundle.main.path(forResource: "hey_jarvis_v0.1", ofType: "onnx", inDirectory: "WakeWordModels")
-    else {
-      throw NSError(domain: "WakeWordDetector", code: 1, userInfo: [NSLocalizedDescriptionKey: "Bundled ONNX models not found in WakeWordModels/"])
+    // Load once, reuse forever — see the property comment above for why. A no-op past the very
+    // first successful start() of the app's lifetime (melspecSession etc. already non-nil).
+    if melspecSession == nil {
+      guard let melspecPath = Bundle.main.path(forResource: "melspectrogram", ofType: "onnx", inDirectory: "WakeWordModels"),
+            let embeddingPath = Bundle.main.path(forResource: "embedding_model", ofType: "onnx", inDirectory: "WakeWordModels"),
+            let wakewordPath = Bundle.main.path(forResource: "hey_jarvis_v0.1", ofType: "onnx", inDirectory: "WakeWordModels")
+      else {
+        throw NSError(domain: "WakeWordDetector", code: 1, userInfo: [NSLocalizedDescriptionKey: "Bundled ONNX models not found in WakeWordModels/"])
+      }
+      let env = try ORTEnv(loggingLevel: .warning)
+      ortEnv = env
+      melspecSession = try ORTSession(env: env, modelPath: melspecPath, sessionOptions: nil)
+      embeddingSession = try ORTSession(env: env, modelPath: embeddingPath, sessionOptions: nil)
+      wakewordSession = try ORTSession(env: env, modelPath: wakewordPath, sessionOptions: nil)
     }
-
-    let env = try ORTEnv(loggingLevel: .warning)
-    ortEnv = env
-    melspecSession = try ORTSession(env: env, modelPath: melspecPath, sessionOptions: nil)
-    embeddingSession = try ORTSession(env: env, modelPath: embeddingPath, sessionOptions: nil)
-    wakewordSession = try ORTSession(env: env, modelPath: wakewordPath, sessionOptions: nil)
 
     rawBuffer = []
     verificationBuffer = []
@@ -86,99 +102,22 @@ final class WakeWordDetector {
     pending = []
     hasTriggered = false
 
-    let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.record, mode: .measurement, options: [.mixWithOthers])
-    try session.setActive(true)
-
-    let engine = AVAudioEngine()
-    audioEngine = engine
-    let inputNode = engine.inputNode
-    let inputFormat = inputNode.outputFormat(forBus: 0)
-
-    guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true) else {
-      throw NSError(domain: "WakeWordDetector", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono target audio format"])
-    }
-    guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      throw NSError(domain: "WakeWordDetector", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not create audio converter (input format \(inputFormat))"])
-    }
-
-    // Taps at the hardware's native rate (typically 44.1/48kHz) — AVAudioEngine's input tap
-    // doesn't reliably resample on its own, so every buffer is run through an explicit
-    // AVAudioConverter down to 16kHz mono Int16 before it reaches the chunker below, which then
-    // slices it into exact 1280-sample (80ms) pieces regardless of how the taps happen to align.
-    inputNode.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
-      guard let self = self else { return }
-      // Generous fixed capacity rather than computing the exact resampled length — a dropped
-      // frame here and there from an undersized buffer would just mean a slightly noisier score,
-      // not a crash, but there's no reason to cut it close.
-      guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else { return }
-      var error: NSError?
-      // AVAudioConverter pulls from this block as many times as it needs to fill `converted`'s
-      // capacity — NOT just once. Without this guard, every pull after the first re-hands the
-      // exact same `buffer` back, and the converter treats it as fresh audio each time: the same
-      // ~1600 frames get duplicated/repeated into the output, corrupting the resampled signal
-      // before it ever reaches the model (confirmed directly — the web port of this exact
-      // pipeline scores 0.99 on a real "Hey Jarvis," the on-device one never crossed 0.001).
-      var suppliedBuffer = false
-      let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-        if suppliedBuffer {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        suppliedBuffer = true
-        outStatus.pointee = .haveData
-        return buffer
-      }
-      converter.convert(to: converted, error: &error, withInputFrom: inputBlock)
-      if let error = error {
-        NSLog("[WakeWordDetector] convert error: \(error)")
-        return
-      }
-      guard let channelData = converted.int16ChannelData else { return }
-      let frameLength = Int(converted.frameLength)
-      guard frameLength > 0 else { return }
-      let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameLength))
-      self.feed(samples)
-    }
-
-    engine.prepare()
-    // Clears any stale internal node/format state left over from the session's last
-    // configuration (e.g. BroBackgroundService's .playAndRecord/.voiceChat, just torn down)
-    // before this engine asks to claim the hardware under a different category/mode. On its own
-    // this wasn't sufficient to fix the AUIOClient_StartIO 'what' failures seen restarting after a
-    // task — see stop() catch block below and BroBackgroundService's own matching fix — but it's
-    // cheap, safe, and addresses the same class of staleness, so keeping it alongside those.
-    engine.reset()
-    do {
-      try engine.start()
-    } catch {
-      // Don't leave a half-configured engine (tap installed, never actually started) sitting
-      // around for the next retry to pile on top of — confirmed directly this is what was turning
-      // a plausibly-transient hardware-settling failure into a permanent one: BroBackgroundService
-      // retries this call on a growing backoff (up to ~7s total) after a task ends, and every
-      // attempt failed identically regardless of delay, which a real settling race wouldn't do.
-      // Each retry was creating a brand new engine + tap on top of the previous failed attempt's
-      // orphaned one, all competing for the same input hardware, instead of cleanly retrying from
-      // scratch. Tearing this one down before rethrowing is what makes the next attempt a real
-      // retry rather than one more claim stacked on the pile.
-      inputNode.removeTap(onBus: 0)
-      audioEngine = nil
-      throw error
-    }
+    // Starts the shared engine if this is the very first caller (WakeWordDetector or
+    // BroBackgroundService, whichever needs the mic first) — a no-op on every subsequent call for
+    // the rest of the app's lifetime. See SharedMicInput's own header for why this replaced a
+    // per-cycle engine of our own.
+    try SharedMicInput.shared.startIfNeeded()
+    SharedMicInput.shared.setWakeWordSink { [weak self] samples in self?.feed(samples) }
+    SharedMicInput.shared.setMode(.wakeWord)
     isRunning = true
     NSLog("[WakeWordDetector] started — listening for wake word")
   }
 
   func stop() {
     guard isRunning else { return }
-    audioEngine?.inputNode.removeTap(onBus: 0)
-    audioEngine?.stop()
-    audioEngine = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    melspecSession = nil
-    embeddingSession = nil
-    wakewordSession = nil
-    ortEnv = nil
+    // Doesn't touch SharedMicInput's engine at all anymore — just stops being the active mode's
+    // consumer (whoever calls next, e.g. BroBackgroundService.start(), sets mode elsewhere).
+    // isRunning here is purely this class's own idempotency bookkeeping.
     isRunning = false
     NSLog("[WakeWordDetector] stopped")
   }

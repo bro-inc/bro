@@ -20,6 +20,7 @@
 		56BB096B6A99252857EBECA3 /* BroBackgroundService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 566E334E59927BBAC6A6AE66 /* BroBackgroundService.swift */; };
 		57E5CAA6001B34234FDD5B71 /* WakeWordModels in Resources */ = {isa = PBXBuildFile; fileRef = 155CB706220F452D59FB4F2D /* WakeWordModels */; };
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
+		9B4E50521D60C3BED4A9CB57 /* SharedMicInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C71881F07C396441E5A702D /* SharedMicInput.swift */; };
 		B0344D63357E45852D2DB674 /* BroBackgroundPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B76DA4D97CF330CD1B3262BB /* BroBackgroundPlugin.swift */; };
 		C588034EDAF0F579E1957DC9 /* onnxruntime in Frameworks */ = {isa = PBXBuildFile; productRef = 4006A191A2F4C8CA087DBDFC /* onnxruntime */; };
 		CE2B9502D6E6A0B09B7287EB /* WakeWordPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6D661237C46B1CB5819F93C /* WakeWordPlugin.swift */; };
@@ -38,6 +39,7 @@
 		50B271D01FEDC1A000F3C39B /* public */ = {isa = PBXFileReference; lastKnownFileType = folder; path = public; sourceTree = "<group>"; };
 		566E334E59927BBAC6A6AE66 /* BroBackgroundService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BroBackgroundService.swift; sourceTree = "<group>"; };
 		5F047A71D4203073A245A15E /* WakeWordDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WakeWordDetector.swift; sourceTree = "<group>"; };
+		8C71881F07C396441E5A702D /* SharedMicInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SharedMicInput.swift; sourceTree = "<group>"; };
 		9423A7FF7B2E523A7AF4AE6C /* MainViewController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
@@ -93,6 +95,7 @@
 				B76DA4D97CF330CD1B3262BB /* BroBackgroundPlugin.swift */,
 				566E334E59927BBAC6A6AE66 /* BroBackgroundService.swift */,
 				9423A7FF7B2E523A7AF4AE6C /* MainViewController.swift */,
+				8C71881F07C396441E5A702D /* SharedMicInput.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -188,6 +191,7 @@
 				B0344D63357E45852D2DB674 /* BroBackgroundPlugin.swift in Sources */,
 				56BB096B6A99252857EBECA3 /* BroBackgroundService.swift in Sources */,
 				30C13AE2D393A719BFE4F7DD /* MainViewController.swift in Sources */,
+				9B4E50521D60C3BED4A9CB57 /* SharedMicInput.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

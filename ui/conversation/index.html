@@ -8,12 +8,13 @@
   button { font-size: 16px; padding: 12px 24px; margin-right: 8px; }
   #toggleBtn.live { background: #e53e3e; color: #fff; }
   #status { font-size: 14px; color: #5b3fe5; font-weight: 600; margin: 12px 0; }
-  .turn { margin: 10px 0; padding: 10px 12px; border-radius: 8px; }
+  .turn { margin: 10px 0; padding: 10px 12px; border-radius: 8px; transition: opacity 400ms ease; }
   .turn.user { background: #f0eefe; }
-  .turn.user.live { outline: 2px dashed #c9bdfa; outline-offset: 2px; } /* still being spoken — not committed yet */
+  .turn.user.live { outline: 2px dashed #c9bdfa; outline-offset: 2px; } /* still being spoken — not yet checkpointed */
+  .turn.user.discarded { opacity: 0.32; } /* this checkpoint attempt was thrown away — see .discard-reason for why specifically */
+  .discard-reason { font-size: 10px; color: #a33; font-style: italic; margin-top: 3px; } /* e.g. "not directed at the assistant" vs "superseded — you kept talking" — different situations, see discardBubble() */
   .turn.assistant { background: #f7f7f7; }
   .turn .label { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 2px; }
-  .pause-marker { display: inline-block; font-size: 11px; color: #9a8fd6; font-style: italic; }
   .interim { color: #999; font-style: italic; } /* not yet finalized by Deepgram */
   #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #f7f7f7;
          padding: 12px; height: 140px; overflow-y: auto; border-radius: 6px; margin-top: 16px; }

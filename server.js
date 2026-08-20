@@ -18,8 +18,10 @@
 //   POST /tts          — text-to-speech proxy to Fish Audio (s2.1-pro-free, fixed voice), same
 //                        never-ship-the-key reasoning as /stt. Returns raw audio/mpeg bytes.
 //   POST /chat-test     — plain tool-free chat completion on the main model (agent.js's
-//                        plainChat), for ui/chat-test's isolated model-latency test — no
-//                        communicator, no tasks, no tools in the picture at all.
+//                        plainChat), for ui/chat-test's isolated model-latency test and
+//                        ui/conversation's turn-taking — no communicator, no tasks, no tools in
+//                        the picture at all. Optional `pendingQuestion` folds in "is this even
+//                        addressed to me" alongside the real reply — see plainChat's own comment.
 //   POST /log          — lets the browser forward its console output here, appended to the same
 //                        diag.log file as this server's own [diag] lines (see diagLog below) — so
 //                        client-side and server-side diagnostics land in one place readable
@@ -30,7 +32,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { runTask, quickSideReply, plainChat } from "./agent.js";
+import { runTask, quickSideReply, plainChat, NOT_FOR_ME } from "./agent.js";
 import { runCommunicatorTurn, runAnnounceTurn } from "./communicator.js";
 import { taskEvents, getUnannounced } from "./tasks.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
@@ -191,7 +193,14 @@ httpServer.on("request", (req, res) => {
   // TEMP DEBUG: lets the app forward its console output here since WKWebView console.log never
   // reaches the OS unified log (Capacitor doesn't bridge it) — makes client-side logs visible in
   // this process's stdout instead of requiring Safari Web Inspector. Remove once simulator
-  // testing is done; unauthenticated on purpose, it's not touching any per-user state.
+  // testing is done; unauthenticated on purpose, it's not touching any per-user state. Also now
+  // what ui/conversation/main.js's log() forwards to — routed through diagLog (not plain
+  // console.log) so it lands in diag.log too, not just this process's stdout. Confirmed directly
+  // as a real bug, by request: a SECOND, near-identical /log handler had been added further down
+  // this file, using diagLog — but since this one (already here, pre-dating that addition) matches
+  // first in the if-chain, that second one was completely unreachable dead code, and zero
+  // client-side lines ever actually made it into diag.log despite looking like they should have.
+  // Removed the duplicate; this is now the only /log handler.
   if (pathname === "/log" && req.method === "OPTIONS") {
     setCorsHeaders(res);
     res.writeHead(204);
@@ -202,7 +211,7 @@ httpServer.on("request", (req, res) => {
   if (pathname === "/log" && req.method === "POST") {
     setCorsHeaders(res);
     readJsonBody(req)
-      .then(({ message }) => console.log(`[client] ${message}`))
+      .then(({ message }) => diagLog(`[client] ${message}`))
       .catch(() => {})
       .finally(() => {
         res.writeHead(204);
@@ -381,7 +390,7 @@ httpServer.on("request", (req, res) => {
     // it's only treated as a real client-abort if the response hasn't already been sent.
     res.on("close", () => { if (!res.writableEnded) clientAbort.abort(); });
     readJsonBody(req)
-      .then(async ({ token, message, history }) => {
+      .then(async ({ token, message, history, pendingQuestion }) => {
         if (!verifySessionToken(token)) {
           res.writeHead(401);
           res.end();
@@ -398,10 +407,10 @@ httpServer.on("request", (req, res) => {
         // should be near-zero; if it isn't, that's Node's own event loop being busy with something
         // else, not the model or the network. history.length shows exactly how much context this
         // particular call is carrying, since a longer conversation sends a bigger prompt every turn.
-        diagLog(`[diag] /chat-test: queued-before-call=${t0 - reqRecvAt}ms · historyEntries=${Array.isArray(history) ? history.length : 0} · messageLen=${String(message).length}`);
-        const reply = await plainChat(history, message, clientAbort.signal);
+        diagLog(`[diag] /chat-test: queued-before-call=${t0 - reqRecvAt}ms · historyEntries=${Array.isArray(history) ? history.length : 0} · messageLen=${String(message).length}${pendingQuestion ? " · answer-window turn" : ""}`);
+        const reply = await plainChat(history, message, clientAbort.signal, pendingQuestion);
         const t1 = Date.now();
-        diagLog(`[diag] /chat-test: llm-call=${t1 - t0}ms · replyLen=${reply.length}`);
+        diagLog(`[diag] /chat-test: llm-call=${t1 - t0}ms · replyLen=${reply.length}${reply.trim() === NOT_FOR_ME ? " · NOT_FOR_ME" : ""}`);
         if (res.writableEnded || res.destroyed) return; // client already gone — nothing to send back
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ reply, ms: Date.now() - t0 }));
@@ -415,25 +424,6 @@ httpServer.on("request", (req, res) => {
         if (res.writableEnded || res.destroyed) return;
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(e.message ?? e) }));
-      });
-    return;
-  }
-
-  if (pathname === "/log" && req.method === "OPTIONS") {
-    setCorsHeaders(res);
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-
-  if (pathname === "/log" && req.method === "POST") {
-    setCorsHeaders(res);
-    readJsonBody(req)
-      .then(({ message }) => diagLog(`[client] ${message}`))
-      .catch(() => {})
-      .finally(() => {
-        res.writeHead(204);
-        res.end();
       });
     return;
   }

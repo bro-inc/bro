@@ -453,11 +453,16 @@ export async function quickSideReply(liveMessages, question) {
   return res.choices[0]?.message?.content ?? "";
 }
 
+// Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
+// message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
+// checks against the same literal instead of a hardcoded copy drifting out of sync.
+export const NOT_FOR_ME = "NOT_FOR_ME";
+
 // Plain, tool-free chat completion on the SAME main model/provider as runTask (whatever
 // MODEL_PROVIDER is set to) — for ui/chat-test's isolated "just talk to the model, how fast is
-// it really" latency test. No system prompt about browsing, no tools, no tasks/communicator
-// involved at all — the whole point is measuring this one model's raw conversational latency
-// with nothing else in the picture.
+// it really" latency test, and ui/conversation's turn-taking. No system prompt about browsing, no
+// tools, no tasks/communicator involved at all — the whole point is measuring/using this one
+// model's raw conversational latency with nothing else in the picture.
 //
 // `signal`: optional AbortSignal, threaded through from server.js's /chat-test — tied there to the
 // client's own HTTP request closing, so a superseded checkpoint (ui/conversation/main.js aborts
@@ -466,9 +471,34 @@ export async function quickSideReply(liveMessages, question) {
 // no cancellation, several overlapping checkpoints from one bout of rapid-fire pauses were each a
 // full, uncancelled call contending for the same provider-side concurrency — captured live in
 // diag.log, two of five overlapping calls took 18.8s and 31.2s while an isolated one took 4.7s.
-export async function plainChat(history, message, signal) {
+//
+// `pendingQuestion`: set only for ui/conversation's "answer window" — the assistant just asked
+// something (its own last reply) and this `message` is the very next thing the mic heard, without
+// the wake word confirming it's actually addressed to the assistant. It might be answering, or it
+// might be the user talking to someone else nearby. Folded into this same call rather than a
+// separate classification round-trip, since "is this for me" and "what's my reply" need the same
+// context anyway and a second network hop would just add latency. If the model decides the message
+// isn't a genuine response to what was asked, it returns NOT_FOR_ME verbatim and nothing else — the
+// caller treats that as "stay silent," never spoken, never added to history. Deliberately biased
+// toward declining rather than answering (this was backwards once — confirmed directly as a real
+// bug, by request: a live capture had the model answer "is the dog travel ready?" as if it were a
+// response to "what's on your mind?", which it plainly isn't — just a new, separate question,
+// topically adjacent at best). The cost is asymmetric: a wrongly-skipped reply costs nothing (say
+// it again, or use the wake word), a reply spoken into someone else's unrelated conversation is the
+// expensive, embarrassing failure — so uncertainty should resolve toward NOT_FOR_ME, not away from
+// it. A new question is not an answer, even on a related topic; neither is a remark that merely
+// continues the same subject without actually responding to what was asked.
+export async function plainChat(history, message, signal, pendingQuestion) {
+  const systemLines = [
+    "You're a friendly, natural voice assistant. Keep replies short and conversational — plain spoken words, no markdown, no asterisks/bullets.",
+  ];
+  if (pendingQuestion) {
+    systemLines.push(
+      `You just asked: "${pendingQuestion}". The user is always-listening but not always talking to you — the next message might be their direct answer to that question, or it might be something else entirely: a new question, a remark to someone else nearby, or an unrelated thought, even one on a similar topic. Only treat it as addressed to you if it's a genuine response to what you specifically asked — an answer, acknowledgment, or clarification of it. If it's a new question, a new topic, or you're genuinely unsure, reply with exactly ${NOT_FOR_ME} and nothing else — when in doubt, decline rather than answer. Only answer naturally (continuing the conversation as if it is the answer) when it clearly is one.`
+    );
+  }
   const messages = [
-    { role: "system", content: "You're a friendly, natural voice assistant. Keep replies short and conversational — plain spoken words, no markdown, no asterisks/bullets." },
+    { role: "system", content: systemLines.join("\n\n") },
     ...(Array.isArray(history) ? history : []),
     { role: "user", content: message },
   ];

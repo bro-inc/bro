@@ -8,8 +8,9 @@
 // spoken and the turn close out. This is what makes reacting to speech_final (noisier, but lower
 // latency, than the separate UtteranceEnd message — see below) safe to use directly: a false
 // "they're done" doesn't cut anyone off, it just gets silently thrown away and re-tried. No
-// push-to-talk, no wake word, no tasks/tools/communicator — just the two things asked for: notice
-// when the person stops talking, and respond back.
+// push-to-talk, no tasks/tools/communicator — just notice when the person stops talking, and
+// respond back. Wake word (see the on-device pipeline further down) and turn-taking (see
+// pendingQuestion/NOT_FOR_ME below) are layered on top of this same core loop, not a rewrite of it.
 // Deliberately using speech_final directly rather than the separate UtteranceEnd message (an
 // earlier version of this file used UtteranceEnd, same choice ui/wakeword-test's checkPause makes)
 // — trying the simpler, lower-latency signal on purpose. speech_final can fire on a quick
@@ -69,12 +70,39 @@ function addTurn(role, text) {
   turnsEl.scrollTop = turnsEl.scrollHeight;
 }
 
+// Fades a checkpoint's bubble AND labels why it was thrown away — per request, these are genuinely
+// different situations and looked identical before (both just "faded"): "not-for-me" means the
+// model heard it fine and judged it wasn't addressed to the assistant (e.g. talking to someone
+// else in the room); "superseded" means you just kept talking and a later checkpoint took over —
+// no judgment involved, that one's still very likely part of the same real thought.
+function discardBubble(el, reason) {
+  if (!el || el.querySelector(".discard-reason")) return; // already labeled — don't stack duplicate reasons if something calls this twice for the same bubble
+  el.classList.add("discarded");
+  const label = document.createElement("div");
+  label.className = "discard-reason";
+  label.textContent = reason;
+  el.appendChild(label);
+}
+
 let apiBase = "";
 let sessionToken = null;
 let history = []; // [{role, content}, ...] — matches agent.js's plainChat
 
+// --- Turn-taking: is a given utterance even addressed to the assistant? ---
+// Real transcription only ever runs for two kinds of turn: right after the wake word fires (see
+// onWakeTriggered below — always addressed to the assistant, no gating needed at all), or inside a
+// short window right after the assistant's own last reply read as a question (gated here via
+// pendingQuestion/NOT_FOR_ME, since there was no wake word to confirm THIS turn is addressed to
+// it). NOT_FOR_ME must match agent.js's exported sentinel of the same name exactly.
+const ANSWER_WINDOW_MS = 20000; // how long "the assistant just asked something" stays eligible for a no-wake-word reply
+const COMMAND_TIMEOUT_MS = 8000; // how long a post-wake-word turn waits for you to actually say something before giving up and re-arming the wake word
+const NOT_FOR_ME = "NOT_FOR_ME";
+let pendingQuestion = null; // the assistant's own last reply, IF it ended in "?" — null means no open question
+let pendingQuestionAt = 0; // performance.now() when pendingQuestion was set — window is measured from here
+
 resetBtn.addEventListener("click", () => {
   history = [];
+  pendingQuestion = null;
   turnsEl.innerHTML = "";
   if (logEl) logEl.textContent = "";
   console.log("[reset] conversation cleared");
@@ -141,6 +169,7 @@ async function startConversation() {
 
 function stopConversation() {
   live = false;
+  pendingQuestion = null;
   turnGen++; // any in-flight turn's handlers are now stale — live:false already stops reconnect, this just makes it explicit
   toggleBtn.textContent = "Start conversation";
   toggleBtn.classList.remove("live");
@@ -173,7 +202,18 @@ function listenOneTurn() {
   transcript = "";
   turnEnding = false;
   lastWordEndSec = 0;
-  setStatus("listening…");
+
+  // Captured ONCE, right now, rather than read live off the `pendingQuestion` global throughout
+  // this turn: this is what tells handleCheckpoint's gate below whether this turn was opened as an
+  // explicit wake-word command (pendingQuestion already cleared to null by the wake-trigger handler
+  // in processWakeWordChunk before calling here — always addressed to the assistant, no gating
+  // needed) or as an answer-window follow-up (pendingQuestion still set to the question just asked
+  // — needs the NOT_FOR_ME check).
+  const answerWindowQuestion = pendingQuestion;
+  const timeoutMs = answerWindowQuestion
+    ? Math.max(1000, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt))
+    : COMMAND_TIMEOUT_MS;
+  setStatus(answerWindowQuestion ? "listening for an answer…" : "listening…");
 
   const wsBase = apiBase.replace(/^http/, "ws");
   const socket = new WebSocket(`${wsBase}/stt?token=${encodeURIComponent(sessionToken)}`);
@@ -184,35 +224,66 @@ function listenOneTurn() {
   let chatAbortController = null; // aborts a still-in-flight /chat-test call superseded by more speech
   let lastCheckpointedText = ""; // guards against a spurious duplicate speech_final — see handleCheckpoint
 
-  // --- Live user bubble: renders directly in the turns list as you talk, instead of only
-  // appearing once the turn commits. `checkpointBoundaries` records transcript.length at every
-  // speech_final (every handleCheckpoint attempt, superseded or not) — rendering just splits
-  // `transcript` at those points and drops a pause marker between segments. This falls out
-  // correctly with no extra bookkeeping: if a boundary turns out to be the LAST thing said (that
-  // checkpoint actually commits), there's no text after it, so no trailing marker ever renders;
-  // a marker only ever appears once speech is confirmed to have continued past that point — i.e.
-  // exactly, and only, on a real fold-in.
-  let checkpointBoundaries = [];
+  // Gives up and drops back to on-device wake-word listening if nothing NEW gets said within `ms`
+  // — rearmable, not just a one-shot at turn start, specifically so a NOT_FOR_ME discard (see
+  // handleCheckpoint's answer-window gate) can re-arm it for whatever's left of the answer window
+  // instead of leaving the turn to hang forever. Confirmed directly as a real bug, by request: a
+  // NOT_FOR_ME discard already clears whatever timer got it this far (real speech DID happen, it
+  // just wasn't judged as an answer) and then just `return`s — nothing was left to ever recover the
+  // turn, so it sat on "thinking… (still listening)" permanently even with zero interim text ever
+  // shown. `myTimerGen` pins this specific timer instance to the current checkpointGen at the
+  // moment it's armed — if a real new checkpoint starts before it fires, checkpointGen moves past
+  // it and it silently no-ops instead of firing a stale "give up."
+  let silenceTimer = null;
+  function armGiveupTimer(ms) {
+    clearTimeout(silenceTimer);
+    const myTimerGen = checkpointGen;
+    silenceTimer = setTimeout(() => {
+      if (checkpointGen !== myTimerGen || turnEnding || myGen !== turnGen) return;
+      log(`[turntaking] nothing new said within ${Math.round(ms / 1000)}s — giving up, back to wake-word listening`);
+      discardBubble(liveUserBubbleEl, "gave up — nothing more was said"); // any partial mumble that never became a real checkpoint — thrown away too
+      turnGen++; // invalidate this turn so its own "close" handler doesn't also try to reconnect it
+      pendingQuestion = null;
+      if (recorder?.state === "recording") recorder.stop();
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+      armNextTurn();
+    }, ms);
+  }
+  armGiveupTimer(timeoutMs);
+
+  // --- Live user bubble, one per checkpoint attempt: renders directly in the turns list as you
+  // talk, instead of only appearing once the turn commits. `segmentStart` is the offset into
+  // `transcript` where the CURRENTLY-open bubble's text begins — it only ever advances when a
+  // checkpoint actually dispatches (see handleCheckpoint), which is also the moment that bubble
+  // gets frozen (stops receiving live updates, `liveUserBubbleEl` is nulled) and a fresh one starts
+  // for whatever's said next. So each checkpoint ends up with its own distinct bubble showing
+  // exactly the new text that attempt added — not the full cumulative text sent to the model (that
+  // would just repeat everything every bubble), the delta since the last one. Per request: a
+  // checkpoint that gets thrown away (superseded, judged NOT_FOR_ME, or the turn gives up on
+  // silence) fades that specific bubble's opacity (the `.discarded` class, see index.html) rather
+  // than just silently vanishing — so what actually happened is visible, not just inferred from
+  // the log.
+  let segmentStart = 0;
+  // Offset into `transcript` marking where the text actually SENT to the model starts — separate
+  // from segmentStart (which is purely a bubble-display concern). Normally stays at 0 all turn, so
+  // every checkpoint sends the full growing transcript (the fold-in scheme this file is built
+  // around). The one exception: a NOT_FOR_ME judgment (see handleCheckpoint) advances this past
+  // whatever was just rejected. Confirmed directly as a real bug, by request: without this, text
+  // already judged "not directed at the assistant" (e.g. a tangent to someone else in the room)
+  // stayed glued to the front of `transcript` forever, so a later, genuinely-new thing you said
+  // still got sent to the model concatenated with that old, irrelevant tangent.
+  let consideredStart = 0;
   let liveUserBubbleEl = null;
   function renderUserBubble(interimText) {
-    if (!transcript && !interimText) return;
+    const segmentText = transcript.slice(segmentStart).trim();
+    if (!segmentText && !interimText) return;
     if (!liveUserBubbleEl) {
       liveUserBubbleEl = document.createElement("div");
       liveUserBubbleEl.className = "turn user live";
       liveUserBubbleEl.innerHTML = `<div class="label">user</div><div class="text"></div>`;
       turnsEl.appendChild(liveUserBubbleEl);
     }
-    const segs = [];
-    let start = 0;
-    for (const b of checkpointBoundaries) {
-      if (b > start && b <= transcript.length) {
-        segs.push(escapeHtml(transcript.slice(start, b).trim()));
-        start = b;
-      }
-    }
-    const tail = transcript.slice(start).trim();
-    if (tail) segs.push(escapeHtml(tail));
-    let html = segs.join(' <span class="pause-marker">⏸ pause, continued…</span> ');
+    let html = escapeHtml(segmentText);
     if (interimText) html += (html ? " " : "") + `<span class="interim">${escapeHtml(interimText)}</span>`;
     liveUserBubbleEl.querySelector(".text").innerHTML = html || "…";
     turnsEl.scrollTop = turnsEl.scrollHeight;
@@ -252,6 +323,7 @@ function listenOneTurn() {
   socket.addEventListener("close", (e) => {
     if (turnEnding) return; // our own handleCheckpoint already closed this socket on purpose — not a failure
     if (myGen !== turnGen) return; // a newer turn already superseded this one — this is just its own belated close event, nothing to do
+    clearTimeout(silenceTimer);
     // Deepgram itself closes an idle connection if no audio ever arrives on it within its own
     // short grace window (a Metadata frame with duration:0/channels:0 immediately followed by a
     // clean code:1000 close, zero Results in between). That mostly happens right as a fresh turn
@@ -355,8 +427,9 @@ function listenOneTurn() {
     // it" was — a speech_final landing in that gap got silently dropped instead of folded in, and
     // in some runs the second checkpoint caught up and also spoke.
     if (turnEnding) return;
-    const text = transcript.trim();
+    const text = transcript.slice(consideredStart).trim(); // consideredStart usually 0 (full growing transcript) — see its own declaration for the one exception
     if (!text) return; // nothing said yet — false alarm, stay in this same listening turn
+    clearTimeout(silenceTimer); // real speech happened — the "gave up, nothing was said" path no longer applies to this turn
     // Deepgram can fire speech_final more than once for the same content — notably with an EMPTY
     // transcript on that particular message (silence/room noise right after you actually stop
     // talking), which renders nothing on screen since that's gated on `alt` being truthy, entirely
@@ -370,13 +443,23 @@ function listenOneTurn() {
     // last attempt — a repeat with identical text is a no-op, let whatever's in flight finish.
     if (text === lastCheckpointedText) return;
     lastCheckpointedText = text;
+    renderUserBubble(""); // final render of this segment's text before freezing it below
 
-    // Record this attempt's boundary for the live bubble's fold markers (see renderUserBubble) —
-    // recorded unconditionally, before we even know whether this checkpoint will be superseded.
-    // Harmless either way: if this turns out to be the LAST checkpoint (the one that commits),
-    // there's no text after this boundary, so the render function naturally shows no marker there.
-    checkpointBoundaries.push(text.length);
-    renderUserBubble("");
+    // Freeze the current live bubble as THIS checkpoint's own bubble — captured now, before we even
+    // know whether it'll be superseded/discarded or committed, so every exit path below has a
+    // reference to fade (with a reason — see discardBubble) if it doesn't pan out. Its content is
+    // expanded to `text` (the FULL transcript-so-far, what's
+    // actually being sent to the model this checkpoint) rather than left at whatever delta it had
+    // been showing live — per request, this bubble is specifically "what's being considered in the
+    // new llm call," not just the newest fragment. `segmentStart` advances so anything said next
+    // starts a fresh (delta-only, clean) bubble instead of re-showing text this one already covers.
+    const myBubbleEl = liveUserBubbleEl;
+    if (myBubbleEl) {
+      myBubbleEl.classList.remove("live");
+      myBubbleEl.querySelector(".text").textContent = text;
+    }
+    segmentStart = transcript.length; // an ABSOLUTE position in transcript — NOT text.length, since text is sliced from consideredStart and so isn't transcript-relative once consideredStart has moved
+    liveUserBubbleEl = null;
 
     if (chatAbortController) chatAbortController.abort(); // supersede any earlier still-in-flight attempt
     const myCheckpoint = ++checkpointGen;
@@ -400,7 +483,7 @@ function listenOneTurn() {
       const res = await fetch(`${apiBase}/chat-test`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: sessionToken, message: text, history }),
+        body: JSON.stringify({ token: sessionToken, message: text, history, pendingQuestion: answerWindowQuestion }),
         signal: myController.signal,
       });
       log(`[chat][diag] /chat-test response headers received, ${Math.round(performance.now() - t0)}ms since dispatch`); // diagnostics only — before the body is even read
@@ -410,8 +493,9 @@ function listenOneTurn() {
       serverMs = data.ms; // model-only time reported by the server, excludes network round trip
       chatMs = Math.round(performance.now() - t0);
     } catch (e) {
-      if (e.name === "AbortError") return; // superseded by more speech — a newer checkpoint has already taken over
+      if (e.name === "AbortError") { discardBubble(myBubbleEl, "superseded — you kept talking"); return; } // a newer checkpoint has already taken over
       console.error(`[chat] failed: ${e}`);
+      discardBubble(myBubbleEl, "chat request failed");
       if (myCheckpoint === checkpointGen) setStatus("chat failed");
       return;
     }
@@ -422,13 +506,37 @@ function listenOneTurn() {
     // triggered by the next speech_final) handle the real, fuller sentence instead.
     if (myCheckpoint !== checkpointGen) {
       log(`[chat] reply arrived but more was said in the meantime — discarded, folded into the growing sentence`);
+      discardBubble(myBubbleEl, "superseded — you kept talking");
       return;
     }
     // Rarer edge case: the STT socket itself died and reconnected (see the "close" handler above)
     // while this checkpoint's /chat-test call was still in flight — that reconnect starts an
     // entirely new turn with its own checkpointGen, so the check above wouldn't catch it. myGen
     // pins this checkpoint to the turn it actually belongs to.
-    if (myGen !== turnGen) return;
+    if (myGen !== turnGen) { discardBubble(myBubbleEl, "turn ended before this resolved"); return; }
+
+    // The model itself judged this wasn't actually an answer to answerWindowQuestion (only
+    // possible for an answer-window turn, see the turn-taking gate at the top of listenOneTurn) —
+    // discard silently: no reply spoken, no history entry. pendingQuestion/pendingQuestionAt are
+    // left untouched, so a real answer arriving in a later checkpoint (still inside the window)
+    // gets a fair shot. Status + a fresh giveup timer are re-armed here — confirmed directly as a
+    // real bug, by request: without this, status stays stuck on "thinking… (still listening)"
+    // forever after a discard (the ORIGINAL giveup timer was already cleared above, since real
+    // speech did happen — it just wasn't judged an answer), with nothing left to ever recover the
+    // turn, even with zero interim text ever having shown on screen.
+    if (answerWindowQuestion && reply.trim() === NOT_FOR_ME) {
+      log(`[turntaking] model judged this wasn't an answer to "${answerWindowQuestion}" — ignored: "${text}"`);
+      discardBubble(myBubbleEl, "not directed at the assistant");
+      // Everything up through this rejected utterance is done being considered — advance past it so
+      // it doesn't stay glued to the front of whatever gets sent for a LATER, genuinely new thing
+      // you say. Read fresh here (not from `text`/dispatch time) so anything that accumulated WHILE
+      // this judgment was in flight — presumably more of the same rejected tangent — gets skipped
+      // too, not just what was captured at dispatch.
+      consideredStart = transcript.length;
+      setStatus("listening for an answer…");
+      armGiveupTimer(Math.max(0, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt)));
+      return;
+    }
 
     // Chat text is ready, but DON'T stop listening yet — TTS generation still takes real time
     // (this was the actual bug: committing right here meant the mic went dead for the whole TTS
@@ -451,13 +559,19 @@ function listenOneTurn() {
     const onReadyToPlay = () => {
       if (onReadyToPlayCalled) return onReadyToPlayResult;
       onReadyToPlayCalled = true;
-      if (myCheckpoint !== checkpointGen || myGen !== turnGen) return (onReadyToPlayResult = false); // superseded during TTS generation — don't play
+      if (myCheckpoint !== checkpointGen || myGen !== turnGen) { // superseded during TTS generation — don't play
+        discardBubble(myBubbleEl, "superseded — you kept talking");
+        return (onReadyToPlayResult = false);
+      }
       turnEnding = true; // synchronous — blocks any new checkpoint from starting, effective immediately
-      renderUserBubble(""); // finalize the live bubble — no more updates coming for this turn
-      liveUserBubbleEl?.classList.remove("live");
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: reply });
       addTurn("assistant", reply);
+      // Heuristic, not a real signal from the model: if the reply reads as a question, open the
+      // answer window so the very next thing heard (even without a wake word) gets a fair shot at
+      // being treated as the answer — see the turn-taking gate at the top of listenOneTurn.
+      pendingQuestion = reply.trim().endsWith("?") ? reply : null;
+      pendingQuestionAt = performance.now();
       committed = true;
       (async () => { // background teardown — not awaited, never delays audio.play()
         await new Promise((resolve) => {
@@ -492,21 +606,25 @@ function listenOneTurn() {
       );
     } catch (e) {
       if (e.cancelled) {
+        // Bubble already faded — onReadyToPlay is what decided this was superseded, right above.
         log(`[tts] reply generated but more was said before it started playing — discarded, folded into the growing sentence`);
         return;
       }
-      if (e.name === "AbortError") return; // TTS network request itself was superseded — same as a chat-stage supersede, nothing to log
+      if (e.name === "AbortError") { discardBubble(myBubbleEl, "superseded — you kept talking"); return; } // TTS network request itself was superseded, before onReadyToPlay ever ran
       console.error(`[tts] failed: ${e} — reply not spoken, text shown only`);
+      // A real technical failure, not a supersede — only fade if we never actually committed (text
+      // considered but no reply ever resulted). If we DID commit and playback just failed partway
+      // through, this was still the real decided answer (addTurn already showed it) — leave it solid.
+      if (!committed) discardBubble(myBubbleEl, "voice generation failed");
       // If we'd already committed (mic stopped/socket closed) before this failure, this turn's
-      // listening is genuinely dead now — recover by opening a fresh one. If we hadn't committed
+      // listening is genuinely dead now — recover by arming the next one. If we hadn't committed
       // yet, the original socket/recorder are still alive and listening, so there's nothing to
-      // recover — starting a new turn on top would just create a duplicate, live listenOneTurn().
-      if (committed && live) listenOneTurn();
+      // recover — arming a new turn on top would just create a duplicate.
+      if (committed) armNextTurn();
       return;
     }
 
-    setStatus(live ? "listening…" : "idle");
-    if (live) listenOneTurn(); // next turn, automatically — no button
+    armNextTurn(); // next turn, automatically — no button (real STT if pendingQuestion is open, otherwise back to wake-word listening)
   }
 }
 
@@ -782,7 +900,17 @@ async function processWakeWordChunk(chunk /* Float32Array len WAKE_CHUNK_SIZE, I
       wakeHasTriggered = true;
       log(`[wake] *** "hey jarvis" triggered *** score=${score.toFixed(4)} · at trigger: backlog=${wakePending.length} samples (~${Math.round(wakePending.length / 16)}ms) inFlight=${wakeInFlight} maxInFlight=${wakeMaxInFlight} slowestChunk=${wakeSlowestChunkMs}ms`);
       disarmWakeWord();
-      if (!live) toggleBtn.click(); // same as pressing "Start conversation" yourself — untouched flow from here
+      // An explicit "hey jarvis" always wins and always starts a fresh command turn — drop any
+      // question that might still be "open" rather than let it leak into this unrelated request.
+      pendingQuestion = null;
+      // First-ever trigger: click "Start conversation" (same as pressing it yourself) to run
+      // through startConversation()'s own setup (mic, token, etc.) untouched. Every trigger AFTER
+      // that: the conversation is already `live` (armNextTurn only ever re-arms the wake word, it
+      // never stops the conversation loop), so clicking the button again would do nothing — open a
+      // fresh command turn directly instead. Without this branch, only the very first "hey jarvis"
+      // of a session would ever do anything.
+      if (live) listenOneTurn();
+      else toggleBtn.click();
     }
   } finally {
     // try/finally (not just measuring at the bottom) so every early `return` above — the lookback-
@@ -844,6 +972,7 @@ async function armWakeWord() {
   wakeArmed = true;
   wakeBtn.textContent = 'Disarm wake word ("hey jarvis")';
   wakeBtn.classList.add("armed");
+  setStatus('listening for "hey jarvis"…'); // real, confirmed bug: this was missing — status stayed on whatever it said last (e.g. "listening for an answer…") even once armNextTurn() dropped back to wake-word listening, misleadingly implying real STT was still active
   log('[wake] armed — listening for "hey jarvis"');
 }
 
@@ -856,6 +985,22 @@ function disarmWakeWord() {
   wakeProcessorNode = wakeSourceNode = wakeAudioCtx = wakeMicStream = null;
   wakeBtn.textContent = 'Arm wake word ("hey jarvis")';
   wakeBtn.classList.remove("armed");
+  // Same class of bug as armWakeWord's missing setStatus, for the disarm side: without this, a
+  // manual "Disarm wake word" click left the status line saying "hey jarvis" was still being
+  // listened for. Harmless to also call this from the trigger-handler path (disarmWakeWord() is
+  // called there too, right before it immediately starts a real turn) — that path's own
+  // setStatus() call lands synchronously right after, before anything ever repaints "idle".
+  setStatus("idle");
+}
+
+// Called after every turn ends, one way or another (reply spoken, TTS failed after commit, gave
+// up on silence). If the assistant's last reply was a question, stay in real-listening mode for
+// the answer window; otherwise drop back to on-device wake-word listening. Both callees set their
+// own status text, so nothing else needs to here.
+function armNextTurn() {
+  if (!live) { setStatus("idle"); return; }
+  if (pendingQuestion) listenOneTurn();
+  else armWakeWord().catch((e) => { console.error(e); log(`[wake] ERROR: ${e.stack || e}`); });
 }
 
 wakeBtn.addEventListener("click", () => {

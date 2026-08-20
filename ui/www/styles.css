@@ -207,6 +207,30 @@ button, input {
   min-height: 0;
 }
 
+/* Re-entry point into #enroll-screen — positioned absolute against .phone (not inside .topbar,
+   which is just a thin safe-area spacer with no room for content) so it sits just below the
+   status bar regardless of device notch/Dynamic Island height. */
+.voice-settings-btn {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 24px) + 10px);
+  right: 16px;
+  z-index: 5;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(109, 40, 217, 0.35);
+}
+
+.voice-settings-btn:active {
+  transform: scale(0.92);
+}
+
 .robot {
   width: 42%;
   max-width: 190px;

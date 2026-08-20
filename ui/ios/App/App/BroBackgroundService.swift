@@ -107,7 +107,7 @@ final class BroBackgroundService: NSObject {
     // instant — starting WakeWordDetector's engine (its own setCategory/.record + setActive(true))
     // too soon loses the race, failing with AUIOClient_StartIO error 'what' (2003329396). See
     // restartWakeWordDetector's backoff schedule for how much margin this actually needs.
-    restartWakeWordDetector(attempt: 1)
+    restartWakeWordDetector(attempt: 1) { [weak self] in self?.shuttingDown ?? false }
   }
 
   // See stop() above for why this is delayed/retried rather than called inline. Guarded on
@@ -123,16 +123,24 @@ final class BroBackgroundService: NSObject {
   // of just hammering the same too-short wait harder.
   private static let restartDelays: [TimeInterval] = [0.5, 1.0, 2.0, 3.5]
 
-  private func restartWakeWordDetector(attempt: Int) {
+  // shouldStillRestart is checked when the delay actually fires, not when scheduled — same
+  // reasoning as the original task-only version: if a new task or a new enrollment started
+  // during the delay window, whichever of those reclaimed the mic already owns it, and firing
+  // here would yank it back out from under that new activity instead of the wake-word detector's
+  // own next-run. Shared by two callers with different notions of "still valid to restart" —
+  // stop() below (task lifecycle: still valid iff shuttingDown) and teardownEnrollmentCapture
+  // (enrollment lifecycle: still valid iff no new enrollment has started) — rather than hardcoding
+  // either one's specific flag here.
+  private func restartWakeWordDetector(attempt: Int, shouldStillRestart: @escaping () -> Bool) {
     let delay = Self.restartDelays[min(attempt - 1, Self.restartDelays.count - 1)]
     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, self.shuttingDown else { return }
+      guard let self, shouldStillRestart() else { return }
       do {
         try WakeWordDetector.shared.start()
       } catch {
-        NSLog("[BroBackground] failed to restart wake-word detector after stop() (attempt \(attempt), delay \(delay)s): \(error)")
+        NSLog("[BroBackground] failed to restart wake-word detector (attempt \(attempt), delay \(delay)s): \(error)")
         if attempt < Self.restartDelays.count {
-          self.restartWakeWordDetector(attempt: attempt + 1)
+          self.restartWakeWordDetector(attempt: attempt + 1, shouldStillRestart: shouldStillRestart)
         } else {
           NSLog("[BroBackground] giving up on wake-word restart after \(attempt) attempts")
         }
@@ -483,6 +491,14 @@ final class BroBackgroundService: NSObject {
     self.token = token
     self.apiBase = apiBase
 
+    // Only one AVAudioEngine can own the mic at a time — same reasoning as start() above. Added
+    // late (after wake-word landed on this branch): this was never a problem while enrollment
+    // only ever ran during first-launch onboarding, before wake-word was ever armed. Now that
+    // there's a re-enrollment entry point reachable from main-screen — where wake-word is already
+    // listening — skipping this would mean two engines fighting over the same input hardware, the
+    // exact class of bug the AUIOClient_StartIO 'what' failures elsewhere in this file came from.
+    WakeWordDetector.shared.stop()
+
     let session = AVAudioSession.sharedInstance()
     try session.setCategory(.record, mode: .measurement, options: [.mixWithOthers])
     try session.setActive(true)
@@ -566,6 +582,14 @@ final class BroBackgroundService: NSObject {
     enrollmentEngine?.inputNode.removeTap(onBus: 0)
     enrollmentEngine = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    // Hand the mic back to the wake-word detector, same backoff-based handoff as stop() uses
+    // after a task — enrollment uses the same .record/.measurement category WakeWordDetector
+    // itself does (a smaller transition than a task's .playAndRecord/.voiceChat), but there's no
+    // reason to assume that makes it immune to the same Core Audio settling race, so this stays
+    // consistent rather than assuming it away untested. "Still valid" here means no *new*
+    // enrollment has started during the delay — covers all three callers of this function
+    // (finishEnrollment's success path, an error response, and cancelEnrollment) with one path.
+    restartWakeWordDetector(attempt: 1) { [weak self] in self?.enrollmentEngine == nil }
   }
 
   private func sendEnrollmentControl(_ obj: [String: Any]) {

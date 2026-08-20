@@ -138,6 +138,7 @@ async function enterApp(sessionToken) {
   if (enrolled) {
     enterMainScreen(sessionToken);
   } else {
+    enrollSkipBtn.textContent = "Skip for now";
     enrollScreen.classList.remove("hidden");
   }
 }
@@ -1190,6 +1191,22 @@ const enrollMicBtn = document.getElementById('enrollMicBtn');
 const enrollStatus = document.querySelector('.enroll-status');
 const enrollStatusText = document.getElementById('enrollStatusText');
 const enrollSkipBtn = document.getElementById('enrollSkipBtn');
+const voiceSettingsBtn = document.getElementById('voiceSettingsBtn');
+
+// Manual re-entry into #enroll-screen from main-screen's top-right button — the mirror of
+// finishOnboarding() below. Only reachable once already signed in (first-run onboarding already
+// covers the "never enrolled yet" case), so re-recording just overwrites the existing profile
+// (voiceprints.js's finishEnrollment saves over whatever was already there for this user).
+// Exiting goes through the same finishOnboarding() path either way, which re-arms wake-word —
+// a safe no-op if it's already running (see WakeWordDetector.start()'s isRunning guard).
+voiceSettingsBtn?.addEventListener('click', () => {
+  // Reset in case a previous attempt left stale "All set!" / error text showing.
+  setEnrollUiRecording(false);
+  enrollStatusText.textContent = 'Tap the mic to set up voice recognition';
+  enrollSkipBtn.textContent = 'Back';
+  mainScreen.classList.add('hidden');
+  enrollScreen.classList.remove('hidden');
+});
 
 let enrolling = false;
 let enrollAutoStopTimer = null;

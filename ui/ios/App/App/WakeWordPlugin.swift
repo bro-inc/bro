@@ -27,9 +27,16 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
       return
     }
     WakeWordDetector.shared.onTrigger = { [weak self] score in
-      NSLog("[WakeWord] triggered (score=\(score))")
-      BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
-      self?.notifyListeners("wake", data: ["score": score])
+      NSLog("[WakeWord] triggered (score=\(score)) — checking voice gate")
+      Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
+        guard matched || !enrolled else {
+          NSLog("[WakeWord] voice didn't match the enrolled profile — ignoring trigger")
+          return
+        }
+        NSLog("[WakeWord] voice gate passed (enrolled=\(enrolled), matched=\(matched)) — starting from wake")
+        BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
+        self?.notifyListeners("wake", data: ["score": score])
+      }
     }
     do {
       try WakeWordDetector.shared.start()
@@ -42,5 +49,38 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func stop(_ call: CAPPluginCall) {
     WakeWordDetector.shared.stop()
     call.resolve()
+  }
+
+  /// Classifies the ~2s of audio WakeWordDetector buffered around the trigger against this
+  /// user's enrolled voiceprint (server.js's /voiceprint/classify) before letting the wake word
+  /// actually start a task. Fails OPEN in two deliberate cases, both reported as (matched: true,
+  /// enrolled: false) to the caller so the guard above reads the same way either way:
+  ///   1. No profile enrolled yet — enrollment is skippable (#enroll-screen), so gating
+  ///      unconditionally would make "hey bro" permanently unusable for anyone who skipped it.
+  ///   2. The classify call itself fails (network blip, server hiccup) — a broken gate check
+  ///      should never be what silently breaks the wake word for its legitimate owner.
+  /// Only genuinely blocks when a profile exists (enrolled: true) and the voice doesn't match it.
+  private static func verifySpeaker(token: String, apiBase: String, completion: @escaping (_ matched: Bool, _ enrolled: Bool) -> Void) {
+    let samples = WakeWordDetector.shared.recentAudioForVerification()
+    guard !samples.isEmpty, let url = URL(string: "\(apiBase)/voiceprint/classify?token=\(token)") else {
+      completion(true, false)
+      return
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+    request.httpBody = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    URLSession.shared.dataTask(with: request) { data, _, error in
+      guard error == nil, let data,
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        NSLog("[WakeWord] voice-gate check failed, letting the wake word through: \(error?.localizedDescription ?? "bad response")")
+        completion(true, false)
+        return
+      }
+      let matched = json["matched"] as? Bool ?? true
+      let enrolled = json["enrolled"] as? Bool ?? false
+      completion(matched, enrolled)
+    }.resume()
   }
 }

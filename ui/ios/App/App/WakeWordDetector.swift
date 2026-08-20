@@ -42,6 +42,14 @@ final class WakeWordDetector {
   private let featureBufferCap = 120  // ~10s, matches openWakeWord's feature_buffer_max_len
   private var chunksProcessed = 0   // warm-up counter — mirrors "zero predictions for first 5 frames"
   private var pending: [Int16] = [] // leftover samples smaller than one full chunk
+
+  // Separate from rawBuffer on purpose — rawBuffer only retains the short window the wake-word
+  // model itself needs for melspectrogram lookback context (~0.43s), nowhere near enough for a
+  // reliable TitaNet embedding (voiceprints.js's sidecar rejects anything under 0.3s outright, so
+  // 0.43s would be right at the noisy edge). This is what WakeWordPlugin's voice-gate check
+  // actually sends to /voiceprint/classify at trigger time — see recentAudioForVerification().
+  private var verificationBuffer: [Int16] = []
+  private let verificationBufferMaxSamples = Int(2.0 * 16000) // ~2s — real margin above the 0.3s floor
   // Score can stay above threshold for several consecutive 80ms chunks while the phrase is being
   // said — without this, onTrigger would fire repeatedly for one utterance before stop() (called
   // async, on the main queue, from the trigger handler) actually tears the tap down. Cleared by
@@ -71,6 +79,7 @@ final class WakeWordDetector {
     wakewordSession = try ORTSession(env: env, modelPath: wakewordPath, sessionOptions: nil)
 
     rawBuffer = []
+    verificationBuffer = []
     melBuffer = Array(repeating: Array(repeating: Float(1.0), count: melBins), count: melWindow)
     featureBuffer = []
     chunksProcessed = 0
@@ -174,6 +183,12 @@ final class WakeWordDetector {
     NSLog("[WakeWordDetector] stopped")
   }
 
+  /// Snapshot of the last ~2s of raw audio, for WakeWordPlugin's voice-gate check at trigger time
+  /// — see verificationBuffer above for why this is separate from rawBuffer.
+  func recentAudioForVerification() -> [Int16] {
+    verificationBuffer
+  }
+
   // MARK: - Chunking
 
   private func feed(_ samples: [Int16]) {
@@ -190,6 +205,11 @@ final class WakeWordDetector {
     let maxRaw = chunkSize + melLookback + chunkSize * 4 // slack; doesn't need to be exact
     if rawBuffer.count > maxRaw {
       rawBuffer.removeFirst(rawBuffer.count - maxRaw)
+    }
+
+    verificationBuffer.append(contentsOf: chunk)
+    if verificationBuffer.count > verificationBufferMaxSamples {
+      verificationBuffer.removeFirst(verificationBuffer.count - verificationBufferMaxSamples)
     }
 
     // Need chunkSize + melLookback samples of context for the melspectrogram model; pad the

@@ -19,9 +19,12 @@
 //                                 byte — this socket is single-purpose, unlike mans-best-friend's
 //                                 shared audio socket), server responds with enrollment-progress
 //                                 / enrollment-done / enrollment-error (see voiceprints.js).
-//   POST /voiceprint/classify   — one-shot: raw PCM16 body, { matched, score } back. What the
-//                                 wake-word trigger calls to gate itself against the enrolled
-//                                 voice — see voiceprints.js's classifySpeaker.
+//   POST /voiceprint/classify   — one-shot: raw PCM16 body, { matched, score, enrolled } back.
+//                                 What the wake-word trigger calls to gate itself against the
+//                                 enrolled voice — see voiceprints.js's classifySpeaker and
+//                                 WakeWordPlugin.swift's verifySpeaker for how `enrolled` (fails
+//                                 open when false) is used to tell "nothing to check against" apart
+//                                 from "checked, didn't match".
 //   GET  /voiceprint/status     — { enrolled: bool }. What the app checks right after sign-in to
 //                                 decide whether to show the first-run voice-enrollment screen.
 //   POST /tts          — text-to-speech proxy to Fish Audio (s2.1-pro-free, fixed voice), same
@@ -324,8 +327,12 @@ httpServer.on("request", (req, res) => {
       .then(async (body) => {
         const pcm = new Int16Array(body.buffer, body.byteOffset, body.length / 2);
         const result = await classifySpeaker(userId, pcm);
+        // `enrolled` lets the caller (WakeWordPlugin's voice gate) tell "no profile to check
+        // against" apart from "profile exists, didn't match" — matched is always false in both
+        // cases otherwise, and those need very different handling (let the wake word through
+        // vs. actually block it). See that plugin's verifySpeaker for the fail-open reasoning.
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify({ ...result, enrolled: hasProfile(userId) }));
       })
       .catch((e) => {
         res.writeHead(500, { "Content-Type": "application/json" });

@@ -21,22 +21,34 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
     CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
   ]
 
+  // A same-instant-as-trigger classify call only has the ~1s "hey jarvis" phrase itself to work
+  // with — real-device testing showed that's not enough audio for the embedding to reliably tell
+  // the enrolled user and an impostor apart (see voiceprints.js's MATCH_THRESHOLD comment: their
+  // score ranges actually overlapped). WakeWordDetector's own tap keeps feeding its verification
+  // buffer the whole time regardless (mode stays .wakeWord until BroBackgroundService.start()
+  // switches it) — so waiting here before snapshotting just means recentAudioForVerification()
+  // returns more real trailing audio, not a frozen instant of the phrase alone. Costs about a
+  // beat of extra latency before "Yeah?" is spoken; worth it for the reliability gain.
+  private static let verificationCaptureDelay: TimeInterval = 1.0
+
   @objc func start(_ call: CAPPluginCall) {
     guard let token = call.getString("token"), let apiBase = call.getString("apiBase") else {
       call.reject("token and apiBase are both required")
       return
     }
     WakeWordDetector.shared.onTrigger = { [weak self] score in
-      NSLog("[WakeWord] triggered (score=\(score)) — checking voice gate")
-      Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
-        guard matched || !enrolled else {
-          NSLog("[WakeWord] voice didn't match the enrolled profile — ignoring trigger")
-          WakeWordDetector.shared.resetTrigger()
-          return
+      NSLog("[WakeWord] triggered (score=\(score)) — waiting briefly to capture more audio before checking voice gate")
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.verificationCaptureDelay) {
+        Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
+          guard matched || !enrolled else {
+            NSLog("[WakeWord] voice didn't match the enrolled profile — ignoring trigger")
+            WakeWordDetector.shared.resetTrigger()
+            return
+          }
+          NSLog("[WakeWord] voice gate passed (enrolled=\(enrolled), matched=\(matched)) — starting from wake")
+          BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
+          self?.notifyListeners("wake", data: ["score": score])
         }
-        NSLog("[WakeWord] voice gate passed (enrolled=\(enrolled), matched=\(matched)) — starting from wake")
-        BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
-        self?.notifyListeners("wake", data: ["score": score])
       }
     }
     do {
@@ -52,7 +64,7 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
     call.resolve()
   }
 
-  /// Classifies the ~2s of audio WakeWordDetector buffered around the trigger against this
+  /// Classifies the ~4s of audio WakeWordDetector buffered around the trigger against this
   /// user's enrolled voiceprint (server.js's /voiceprint/classify) before letting the wake word
   /// actually start a task. Fails OPEN in two deliberate cases, both reported as (matched: true,
   /// enrolled: false) to the caller so the guard above reads the same way either way:

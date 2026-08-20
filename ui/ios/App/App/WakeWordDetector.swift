@@ -61,8 +61,19 @@ final class WakeWordDetector {
   // reliable TitaNet embedding (voiceprints.js's sidecar rejects anything under 0.3s outright, so
   // 0.43s would be right at the noisy edge). This is what WakeWordPlugin's voice-gate check
   // actually sends to /voiceprint/classify at trigger time — see recentAudioForVerification().
+  //
+  // Cap raised from 2s to 4s (2026-08-20) — but a bigger cap alone doesn't help much here on its
+  // own: verifySpeaker snapshots this buffer the INSTANT onTrigger fires, and at that exact
+  // moment the only real speech in it is the ~1s "hey jarvis" phrase itself, so a bigger rolling
+  // window mostly just adds more leading silence, not more signal. The cap increase pairs with
+  // WakeWordPlugin now delaying its classify call briefly after the trigger (see
+  // verificationCaptureDelay there) so this buffer keeps accumulating real trailing audio during
+  // that wait — the 4s cap is headroom for that combined pre+post-trigger window, not the fix by
+  // itself. Real-device testing showed genuine/impostor cosine scores overlapping badly on the
+  // old ~1s-of-actual-speech snapshot (floor/ceiling from real vs. impostor attempts crossed);
+  // this is the "extend the capture window" fix for that, not just another threshold nudge.
   private var verificationBuffer: [Int16] = []
-  private let verificationBufferMaxSamples = Int(2.0 * 16000) // ~2s — real margin above the 0.3s floor
+  private let verificationBufferMaxSamples = Int(4.0 * 16000) // ~4s — see comment above
   // Score can stay above threshold for several consecutive 80ms chunks while the phrase is being
   // said — without this, onTrigger would fire repeatedly for one utterance before stop() (called
   // async, on the main queue, from the trigger handler) actually tears the tap down. Cleared by
@@ -122,8 +133,9 @@ final class WakeWordDetector {
     NSLog("[WakeWordDetector] stopped")
   }
 
-  /// Snapshot of the last ~2s of raw audio, for WakeWordPlugin's voice-gate check at trigger time
-  /// — see verificationBuffer above for why this is separate from rawBuffer.
+  /// Snapshot of the last ~4s of raw audio, for WakeWordPlugin's voice-gate check at trigger time
+  /// — see verificationBuffer above for why this is separate from rawBuffer, and why the caller
+  /// delays briefly before calling this rather than snapshotting the instant onTrigger fires.
   func recentAudioForVerification() -> [Int16] {
     verificationBuffer
   }

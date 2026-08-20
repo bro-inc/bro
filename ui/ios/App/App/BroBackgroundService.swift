@@ -407,12 +407,16 @@ final class BroBackgroundService: NSObject {
     let finishLock = NSLock()
     var finished = false
 
-    // Rolling ~2s tail of raw capture samples, the same window shape WakeWordDetector keeps for
-    // its own trigger-time check — reset after every utterance (accepted or rejected) so it
-    // always reflects "whoever just finished speaking," not audio from an earlier, already-judged
-    // attempt within the same listening window.
+    // Rolling ~4s tail of raw capture samples (raised from 2s — see WakeWordDetector's own
+    // verificationBuffer comment for the real-device data behind that number) — reset after every
+    // utterance (accepted or rejected) so it always reflects "whoever just finished speaking," not
+    // audio from an earlier, already-judged attempt within the same listening window. Unlike
+    // WakeWordDetector's trigger-time check, this one doesn't need an extra post-snapshot delay:
+    // it's already snapshotted at speechFinal, i.e. right as the person finishes actually
+    // talking, so a bigger cap directly means more of their real utterance survives the rolling
+    // window instead of getting trimmed off the front.
     var verificationBuffer: [Int16] = []
-    let verificationBufferMaxSamples = Int(2.0 * 16000)
+    let verificationBufferMaxSamples = Int(4.0 * 16000)
     let bufferLock = NSLock()
 
     func stopAndReport() {

@@ -31,6 +31,13 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
   // beat of extra latency before "Yeah?" is spoken; worth it for the reliability gain.
   private static let verificationCaptureDelay: TimeInterval = 1.0
 
+  // Even with the extended capture window above, real-device testing still showed occasional
+  // overlap between genuine and impostor scores close to MATCH_THRESHOLD — one lucky/unlucky
+  // score can still land on the wrong side. Requiring this many CONSECUTIVE, INDEPENDENTLY
+  // sampled passes (see runConfirmationPass/clearVerificationBuffer) squeezes that down: a lucky
+  // score has to repeat, not just happen once.
+  private static let confirmationPasses = 2
+
   @objc func start(_ call: CAPPluginCall) {
     guard let token = call.getString("token"), let apiBase = call.getString("apiBase") else {
       call.reject("token and apiBase are both required")
@@ -38,24 +45,47 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     WakeWordDetector.shared.onTrigger = { [weak self] score in
       NSLog("[WakeWord] triggered (score=\(score)) — waiting briefly to capture more audio before checking voice gate")
-      DispatchQueue.main.asyncAfter(deadline: .now() + Self.verificationCaptureDelay) {
-        Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
-          guard matched || !enrolled else {
-            NSLog("[WakeWord] voice didn't match the enrolled profile — ignoring trigger")
-            WakeWordDetector.shared.resetTrigger()
-            return
-          }
-          NSLog("[WakeWord] voice gate passed (enrolled=\(enrolled), matched=\(matched)) — starting from wake")
-          BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
-          self?.notifyListeners("wake", data: ["score": score])
-        }
-      }
+      self?.runConfirmationPass(1, token: token, apiBase: apiBase, score: score)
     }
     do {
       try WakeWordDetector.shared.start()
       call.resolve()
     } catch {
       call.reject("Failed to start wake-word detection: \(error.localizedDescription)")
+    }
+  }
+
+  /// One round of the confirmationPasses-round voice-gate check: waits verificationCaptureDelay
+  /// for real audio to accumulate, classifies it, then either rejects outright, finishes (nothing
+  /// enrolled to check against, or this was the final pass and it matched), or wipes the buffer
+  /// and recurses for one more pass on a genuinely fresh sample. Not just re-scoring the same clip
+  /// twice — clearVerificationBuffer() between passes is what makes the second check statistically
+  /// independent of the first, which is what actually lets requiring both matter.
+  private func runConfirmationPass(_ pass: Int, token: String, apiBase: String, score: Float) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.verificationCaptureDelay) { [weak self] in
+      Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
+        guard matched || !enrolled else {
+          NSLog("[WakeWord] voice didn't match the enrolled profile (pass \(pass)/\(Self.confirmationPasses)) — ignoring trigger")
+          WakeWordDetector.shared.resetTrigger()
+          return
+        }
+        guard enrolled else {
+          // Nothing to gate against at all — one pass tells us as much as any number would.
+          NSLog("[WakeWord] voice gate passed (not enrolled) — starting from wake")
+          BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
+          self?.notifyListeners("wake", data: ["score": score])
+          return
+        }
+        guard pass < Self.confirmationPasses else {
+          NSLog("[WakeWord] voice gate passed \(pass)/\(Self.confirmationPasses) checks — starting from wake")
+          BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
+          self?.notifyListeners("wake", data: ["score": score])
+          return
+        }
+        NSLog("[WakeWord] voice gate pass \(pass)/\(Self.confirmationPasses) succeeded — confirming with another independent sample")
+        WakeWordDetector.shared.clearVerificationBuffer()
+        self?.runConfirmationPass(pass + 1, token: token, apiBase: apiBase, score: score)
+      }
     }
   }
 

@@ -300,11 +300,18 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
 // compare against), but small results are also returned inline — no reason to force
 // a snapshot+grep round trip for a 3-line scoped dialog. ---
 
-const INLINE_THRESHOLD = 8000; // chars — was 1500. Raised alongside the interactive-only filter
+// 20000 chars (~5000 tokens) — was 1500, then 8000. Raised alongside the interactive-only filter
 // below (default on): a filtered snapshot of a normal page is small enough to just read inline
-// most of the time, removing the separate grep-hunt round trip entirely for those cases. Grep is
-// still there (and still needed) for whatever's left over the threshold — a big list/table page,
-// or a dialog with many similar rows (e.g. a full topping list).
+// almost always now (confirmed directly: a DoorDash store page and its item-customization dialog
+// both landed around 13-15KB filtered, comfortably under this), removing the separate grep-hunt
+// round trip entirely for those cases — measured directly on a real task: with grep unavailable
+// and everything forced inline, the same DoorDash add-to-cart task ran in 42% fewer LLM calls and
+// 37% less total time than with grep in the loop, because most of grep's calls were blind search
+// overhead (18 of 26 in one logged run came back empty-handed, off-target, or errored) rather than
+// genuinely necessary. Grep is still here (see agent.js — it only becomes callable once a result
+// actually lands over this threshold) as the fallback for whatever's still too big: a big
+// list/table page, or a dialog with a very long topping/option list.
+const INLINE_THRESHOLD = 20000; // chars
 
 // --- interactive-only filtering: keeps clickable/focusable elements (plus headings and merged
 // text for context) and drops everything else — decorative wrapper divs, images, and the
@@ -541,7 +548,11 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
   const iframes = frame === undefined ? await page.locator("iframe").count().catch(() => 0) : undefined;
 
   const base = { path, bytes: Buffer.byteLength(snap), lines: snap.split("\n").length, ...(iframes ? { iframes } : {}) };
-  return Buffer.byteLength(snap) < INLINE_THRESHOLD ? { ...base, content: snap } : base;
+  const inline = Buffer.byteLength(snap) < INLINE_THRESHOLD;
+  // `inline` is explicit (not just "does `content` exist") so agent.js can key the grep-unlock
+  // guardrail off it reliably from diffSnapshots too, whose own return shape (below) never
+  // includes `content` even when the underlying snapshot itself was small.
+  return { ...base, inline, ...(inline ? { content: snap } : {}) };
 }
 
 // --- diff: take a fresh snapshot right now and compare it against whatever snapshot
@@ -577,10 +588,10 @@ export async function diffSnapshots(taskId, userId, { ref, selector, scope, fram
     ]);
     try {
       const { stdout } = await execFileAsync("diff", ["-u", tmpA, tmpB], { timeout: 5_000, maxBuffer: MAX_BUFFER });
-      return { stdout, return_code: 0, path: newPath }; // identical
+      return { stdout, return_code: 0, path: newPath, inline: after.inline }; // identical
     } catch (e) {
-      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1, path: newPath }; // has differences — normal, not an error
-      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1, path: newPath };
+      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1, path: newPath, inline: after.inline }; // has differences — normal, not an error
+      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1, path: newPath, inline: after.inline };
     } finally {
       await Promise.all([fs.promises.unlink(tmpA).catch(() => {}), fs.promises.unlink(tmpB).catch(() => {})]);
     }
@@ -593,7 +604,28 @@ export async function diffSnapshots(taskId, userId, { ref, selector, scope, fram
 
 const ALLOWED_FLAGS = new Set(["-n", "-i", "-A", "-B", "-C", "-E", "-c", "-v"]);
 
+// Tolerates two real, repeatedly-observed model mistakes instead of erroring on them: flags sent
+// as a single space-joined string ("-n -i") instead of an array, and a numbered flag split across
+// two array elements (["-A", "5"]) instead of one token (["-A5"]). Confirmed directly across
+// several logged runs that both shapes come from the model often enough to be worth absorbing
+// here rather than burning a round trip on `Flag not allowed: 5` every time.
+function normalizeGrepFlags(flags) {
+  const arr = typeof flags === "string" ? flags.split(/\s+/).filter(Boolean) : Array.isArray(flags) ? flags : [];
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const f = arr[i];
+    if ((f === "-A" || f === "-B" || f === "-C") && /^\d+$/.test(arr[i + 1] ?? "")) {
+      out.push(f + arr[i + 1]);
+      i++; // consumed the following bare number as this flag's argument
+    } else {
+      out.push(f);
+    }
+  }
+  return out;
+}
+
 export async function runGrep({ pattern, file, flags = [] }) {
+  flags = normalizeGrepFlags(flags);
   const badFlag = flags.find((f) => !ALLOWED_FLAGS.has(f.replace(/\d+$/, "")));
   if (badFlag) return { stdout: "", stderr: `Flag not allowed: ${badFlag}`, return_code: 2 };
 

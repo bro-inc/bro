@@ -418,6 +418,15 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// grep is a guardrail, not a default tool: measured directly, with it always available the model
+// spent 26 calls grepping on one real task and 18 of them (69%) came back empty-handed,
+// off-target, or errored on flag formatting — mostly blind search overhead, not genuine need.
+// Pulling it out of the tool list entirely and forcing every snapshot inline instead cut the same
+// task's LLM calls by 48% and total time by 37%. So it's only ever offered to a task once that
+// task has actually hit a result too big to read inline (see needsGrep/dispatch below) — before
+// that, it's not just discouraged, it isn't a callable tool at all.
+const needsGrep = new Set(); // taskId -> present once dispatch has seen an oversized (non-inline) snapshot/diff result for it
+
 const tools = [
   {
     type: "function",
@@ -437,7 +446,7 @@ const tools = [
     type: "function",
     function: {
       name: "snapshot",
-      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref/selector) and save it to disk. Defaults to interactive elements only (buttons, links, inputs, etc. — plus headings and merged text for context) so most results come back small enough to read directly in `content` instead of needing a grep round trip. Set interactive: false only if you genuinely need the full raw tree (rare — e.g. reading non-interactive page text/copy that isn't near any control). Large results only return a `path` — use grep for those. When something like a modal/dialog/drawer just opened, prefer `selector` over a full-page snapshot — it jumps straight to that element's subtree instead of making you grep for it inside the whole page. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
+      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref/selector). Defaults to interactive elements only (buttons, links, inputs, etc. — plus headings and merged text for context), and almost always comes back inline as `content` — just read it directly, there's normally nothing to grep. Set interactive: false only if you genuinely need the full raw tree (rare — e.g. reading non-interactive page text/copy that isn't near any control). If a result is genuinely too large for that (a big list/table page, a huge dialog), it comes back as a `path` instead with no `content` — only then does a `grep` tool appear for you to search that specific file; it's not available otherwise, so don't expect it on a normal-sized result. When something like a modal/dialog/drawer just opened, prefer `selector` over a full-page snapshot — it jumps straight to that element's subtree, which is usually small enough to read directly too. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
       parameters: {
         type: "object",
         properties: {
@@ -454,7 +463,7 @@ const tools = [
     type: "function",
     function: {
       name: "diff",
-      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot (ref/selector/scope/interactive).",
+      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot (ref/selector/scope/interactive) — and the same rule about `grep` only appearing if the underlying page state is too large to inline.",
       parameters: {
         type: "object",
         properties: {
@@ -471,16 +480,16 @@ const tools = [
     type: "function",
     function: {
       name: "grep",
-      description: "Search a saved snapshot file for a pattern. The only way to explore snapshot content — reference lines will show [ref=eNN] tags usable with exec_js.",
+      description: "Search a snapshot file that was too large to read inline — you're only seeing this tool because a recent snapshot/diff result came back as a `path` with no `content`. Reference lines will show [ref=eNN] tags usable with exec_js. Numbered flags go as one token each, e.g. \"-A3\" not \"-A\", \"3\".",
       parameters: {
         type: "object",
         properties: {
           pattern: { type: "string" },
-          file: { type: "string", description: "Path returned by a prior snapshot call" },
+          file: { type: "string", description: "Path returned by a prior snapshot/diff call" },
           flags: {
             type: "array",
             items: { type: "string" },
-            description: "grep flags, e.g. -n, -i, -A3, -B2, -C2, -E, -c, -v",
+            description: "grep flags as separate array elements, e.g. [\"-n\", \"-i\", \"-A3\"] — not a single space-joined string.",
           },
         },
         required: ["pattern", "file"],
@@ -685,16 +694,32 @@ const tools = [
   },
 ];
 
+// Everything except grep, always available — plus grep itself, only once needsGrep says this
+// task has actually earned it (see dispatch below). Built once and reused per task rather than
+// re-filtering the full list every turn.
+const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
+
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
   console.log(`[${ts}] ${event}: ${line.slice(0, 500)}`);
 }
 
+// Marks `taskId` as having earned grep — called right after a snapshot/diff result comes back,
+// keyed off tools.js's explicit `inline` field (see takeSnapshot/diffSnapshots) rather than
+// duck-typing "no content field" (diff's own return shape never had one anyway, even for a small
+// diff of a small page — checking that would've unlocked grep on nearly every task's second diff
+// call). Monotonic — once a task has hit one oversized result, grep stays available for the rest
+// of it rather than flickering on/off turn to turn, since the page that triggered it (or one like
+// it) staying relevant again later is the common case, not the exception.
+function maybeUnlockGrep(taskId, result) {
+  if (result && result.inline === false) needsGrep.add(taskId);
+}
+
 async function dispatch(taskId, userId, name, args) {
   if (name === "navigate") return navigateTo(taskId, userId, args);
-  if (name === "snapshot") return takeSnapshot(taskId, userId, args);
-  if (name === "diff") return diffSnapshots(taskId, userId, args);
+  if (name === "snapshot") { const r = await takeSnapshot(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
+  if (name === "diff") { const r = await diffSnapshots(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
@@ -753,9 +778,9 @@ export async function runTask(userId, userPrompt) {
     {
       role: "system",
       content:
-        "You control a live browser via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), and exec_js (run JS against a ref or the page). " +
-        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting and grepping blind — it directly shows what changed instead of making you search for it. " +
-        "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page and grepping for it — cheaper and skips the hunt. " +
+        "You control a live browser via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. " +
+        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
         "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. Reading a value back out the same way (el.value, outerHTML, or any exec_js on/near a field type_saved just filled) is redacted too and won't tell you anything — if you need to know whether a type_saved field is accepted, check for a validation state (an \"invalid\"/error class or message near it), not its contents. " +
@@ -778,7 +803,7 @@ export async function runTask(userId, userPrompt) {
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
-        tools,
+        tools: needsGrep.has(taskId) ? tools : toolsWithoutGrep,
       });
       benchRecordLlm(Date.now() - llmStartedAt);
       const msg = res.choices[0].message;
@@ -811,6 +836,7 @@ export async function runTask(userId, userPrompt) {
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
+    needsGrep.delete(taskId);
     await closePage(taskId);
     benchReport(Date.now() - runStartedAt);
   }

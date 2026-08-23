@@ -300,7 +300,144 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
 // compare against), but small results are also returned inline — no reason to force
 // a snapshot+grep round trip for a 3-line scoped dialog. ---
 
-const INLINE_THRESHOLD = 1500; // chars
+const INLINE_THRESHOLD = 8000; // chars — was 1500. Raised alongside the interactive-only filter
+// below (default on): a filtered snapshot of a normal page is small enough to just read inline
+// most of the time, removing the separate grep-hunt round trip entirely for those cases. Grep is
+// still there (and still needed) for whatever's left over the threshold — a big list/table page,
+// or a dialog with many similar rows (e.g. a full topping list).
+
+// --- interactive-only filtering: keeps clickable/focusable elements (plus headings and merged
+// text for context) and drops everything else — decorative wrapper divs, images, and the
+// single-node-per-character junk some sites emit. Parses the indentation-based ariaSnapshot text
+// into a tree (2 spaces/level, "- " per node) rather than trying to regex-filter it line by line,
+// since deciding whether to keep a wrapper node depends on whether anything survives underneath
+// it.
+const INTERACTIVE_ROLES = new Set([
+  "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox",
+  "option", "menuitem", "menuitemcheckbox", "menuitemradio", "slider", "spinbutton", "switch",
+  "tab", "treeitem", "select",
+]);
+// Kept when they end up with at least one interactive descendant (or, for a few of these, their
+// own text) — these are the ones that give the model structure/context (a dialog's title, which
+// group a set of radios belongs to), not pure decoration.
+const STRUCTURAL_ROLES = new Set([
+  "dialog", "group", "list", "listitem", "radiogroup", "navigation", "banner", "main",
+  "contentinfo", "article", "region", "tablist", "tabpanel", "table", "row", "rowgroup", "cell",
+  "form", "heading",
+]);
+
+// An interactive-role node is only worth keeping on its own if it's something the model could
+// actually act on (has a ref — usable with exec_js/aria-ref) or at least identify (has a
+// non-empty accessible name). Confirmed directly against a real page: DoorDash renders its
+// "Prices set directly by the Merchant" disclaimer as one `<a>` PER CHARACTER, and none of them
+// get a ref from Playwright's ariaSnapshot at all — nameless, refless, unclickable through this
+// tool no matter what. Auto-keeping every "link"/"button" node regardless would keep 50+ pure-
+// noise lines per occurrence of this pattern; the actual character is already preserved via the
+// adjacent text-merge path, nothing is lost by dropping the wrapper itself.
+function hasUsefulIdentity(content) {
+  if (/\[ref=/.test(content)) return true;
+  const nameMatch = content.match(/"([^"]*)"/);
+  return !!(nameMatch && nameMatch[1].trim().length > 0);
+}
+
+function parseSnapshotLine(line) {
+  const indent = line.length - line.trimStart().length;
+  const body = line.trim().replace(/^- /, "");
+  const hasChildrenColon = body.endsWith(":");
+  const content = hasChildrenColon ? body.slice(0, -1) : body;
+  // role is the first bareword; everything else (quoted name, [ref=...], [attrs]) stays in
+  // `content` untouched so the original line can be reconstructed exactly on output.
+  const roleMatch = content.match(/^([a-zA-Z]+)/);
+  const role = roleMatch ? roleMatch[1] : "";
+  return { indent, content, role };
+}
+
+// Builds a tree from indentation, filters it, and reserializes — children are decided by actual
+// indentation depth, not by the trailing colon (some leaf lines, e.g. `text: "..."`, also end in
+// a colon-shaped `role: value` but never have indented children beneath them).
+export function filterInteractive(text) {
+  const rawLines = text.split("\n").filter((l) => l.trim().length > 0);
+  if (rawLines.length === 0) return text;
+
+  const root = { indent: -1, content: "", role: "", children: [] };
+  const stack = [root];
+  for (const line of rawLines) {
+    const node = { ...parseSnapshotLine(line), children: [] };
+    while (stack.length > 1 && stack.at(-1).indent >= node.indent) stack.pop();
+    stack.at(-1).children.push(node);
+    stack.push(node);
+  }
+
+  // Returns the filtered children of `node` (a flat array — a node that's dropped but has kept
+  // descendants gets unwrapped, its children spliced into the parent's list directly, so pruning
+  // one decorative `generic` layer never loses what's inside it).
+  function filterChildren(children) {
+    const out = [];
+    let textRun = []; // buffers consecutive dropped/text leaves to merge into one line
+    const flushText = () => {
+      if (textRun.length === 0) return;
+      const joined = textRun.join(" ").replace(/\s+/g, " ").trim();
+      if (joined) out.push({ role: "text", content: `text: ${JSON.stringify(joined)}`, children: [], indent: 0 });
+      textRun = [];
+    };
+
+    for (const child of children) {
+      if (child.role === "img") continue; // decorative — never carries interactivity
+      if (child.role === "iframe") {
+        // Always kept, even with nothing interactive found inside — this bare marker is how the
+        // model knows content exists inside a frame at all and to re-snapshot with { frame: N }
+        // (see the snapshot tool's own description). Dropping it when the iframe's own content
+        // has no interactive elements would silently hide that a frame is there.
+        flushText();
+        out.push({ ...child, children: filterChildren(child.children) });
+        continue;
+      }
+      if (child.role === "text") {
+        const m = child.content.match(/^text:\s*"?(.*?)"?$/s);
+        textRun.push(m ? m[1] : child.content);
+        continue;
+      }
+
+      const filteredKids = filterChildren(child.children);
+
+      if (INTERACTIVE_ROLES.has(child.role)) {
+        if (!hasUsefulIdentity(child.content) && filteredKids.length === 0) continue; // unclickable, unnamed, empty — see hasUsefulIdentity
+        flushText();
+        out.push({ ...child, children: filteredKids });
+        continue;
+      }
+      if (STRUCTURAL_ROLES.has(child.role)) {
+        if (filteredKids.length === 0) continue; // nothing interactive underneath — pure chrome
+        flushText();
+        out.push({ ...child, children: filteredKids });
+        continue;
+      }
+      // Everything else (generic, and any role not explicitly classified above) is a wrapper:
+      // unwrap it. 0 kept children and no name of its own -> drop entirely. Exactly 1 -> splice
+      // that child up in its place (skip the pointless single-child layer). 2+ -> keep the
+      // wrapper itself so the grouping (e.g. `[scrollable]`) is still visible, since collapsing
+      // multiple distinct things onto one line would lose which ones went together.
+      if (filteredKids.length === 0) continue;
+      flushText();
+      if (filteredKids.length === 1) out.push(filteredKids[0]);
+      else out.push({ ...child, children: filteredKids });
+    }
+    flushText();
+    return out;
+  }
+
+  function render(nodes, depth) {
+    const pad = "  ".repeat(depth);
+    return nodes.flatMap((n) => {
+      const hasKids = n.children.length > 0;
+      const line = `${pad}- ${n.content}${hasKids ? ":" : ""}`;
+      return hasKids ? [line, ...render(n.children, depth + 1)] : [line];
+    });
+  }
+
+  const filtered = filterChildren(root.children);
+  return render(filtered, 0).join("\n");
+}
 
 // Last snapshot path per task, so `diff` can compare "now" against "whatever was last
 // captured" without the model having to track and pass two file paths itself.
@@ -365,11 +502,11 @@ async function redactSnapshot(root, taskId, snap) {
 // The model never reads these — it reaches any link's destination by clicking the ref (a real
 // navigation) or by constructing its own URL for `navigate`, never by parsing href text out of a
 // snapshot — so this is close to pure token cost with nothing lost by removing it.
-function stripHrefLines(text) {
+export function stripHrefLines(text) {
   return text.replace(/^[ \t]*- \/url: .*\n?/gm, "");
 }
 
-export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame } = {}) {
+export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame, interactive = true } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   // Priority: ref (a specific element already known) > selector (jump straight to e.g. the
@@ -388,7 +525,11 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
     }
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
-  const snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
+  let snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
+  // Redaction/href-stripping run on the full tree first — filtering only restructures/prunes
+  // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
+  // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
+  if (interactive) snap = filterInteractive(snap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -413,14 +554,14 @@ function stripRefs(text) {
   return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
 }
 
-export async function diffSnapshots(taskId, userId, { ref, selector, scope, frame } = {}) {
+export async function diffSnapshots(taskId, userId, { ref, selector, scope, frame, interactive = true } = {}) {
   const prevPath = lastSnapshotPath.get(taskId);
   if (!prevPath) {
-    const first = await takeSnapshot(taskId, userId, { ref, selector, scope, frame });
+    const first = await takeSnapshot(taskId, userId, { ref, selector, scope, frame, interactive });
     return { note: "No prior snapshot for this task yet — this snapshot is now the baseline for future diffs.", ...first };
   }
 
-  const after = await takeSnapshot(taskId, userId, { ref, selector, scope, frame });
+  const after = await takeSnapshot(taskId, userId, { ref, selector, scope, frame, interactive });
   const newPath = after.path;
 
   try {

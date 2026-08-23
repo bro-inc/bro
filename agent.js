@@ -437,7 +437,7 @@ const tools = [
     type: "function",
     function: {
       name: "snapshot",
-      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref/selector) and save it to disk. Small results (a scoped ref, a short dialog) come back with the content directly in `content` — read it, don't grep it. Large results only return a `path` — use grep for those. When something like a modal/dialog/drawer just opened, prefer `selector` over a full-page snapshot — it jumps straight to that element's subtree instead of making you grep for it inside the whole page. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
+      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref/selector) and save it to disk. Defaults to interactive elements only (buttons, links, inputs, etc. — plus headings and merged text for context) so most results come back small enough to read directly in `content` instead of needing a grep round trip. Set interactive: false only if you genuinely need the full raw tree (rare — e.g. reading non-interactive page text/copy that isn't near any control). Large results only return a `path` — use grep for those. When something like a modal/dialog/drawer just opened, prefer `selector` over a full-page snapshot — it jumps straight to that element's subtree instead of making you grep for it inside the whole page. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
       parameters: {
         type: "object",
         properties: {
@@ -445,6 +445,7 @@ const tools = [
           selector: { type: "string", description: "Optional CSS selector to scope the snapshot to, e.g. '[role=\"dialog\"]' for whatever modal is currently open. Cheaper and more direct than snapshotting the whole page and grepping for it. Matches the first element found. Takes priority over scope, but not over ref." },
           scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'. Ignored if ref or selector is given." },
           frame: { type: "number", description: "Index into the page's iframes (0-based) to snapshot inside one instead of the main page" },
+          interactive: { type: "boolean", description: "Defaults to true (interactive elements + headings + merged text only). Set false for the full unfiltered tree." },
         },
       },
     },
@@ -453,7 +454,7 @@ const tools = [
     type: "function",
     function: {
       name: "diff",
-      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot (ref/selector/scope).",
+      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot (ref/selector/scope/interactive).",
       parameters: {
         type: "object",
         properties: {
@@ -461,6 +462,7 @@ const tools = [
           selector: { type: "string", description: "Optional CSS selector to scope the new snapshot to, e.g. '[role=\"dialog\"]'. Takes priority over scope, but not over ref." },
           scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'. Ignored if ref or selector is given." },
           frame: { type: "number", description: "Index into the page's iframes (0-based)" },
+          interactive: { type: "boolean", description: "Defaults to true (interactive elements + headings + merged text only)." },
         },
       },
     },

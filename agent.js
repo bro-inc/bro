@@ -703,6 +703,41 @@ async function dispatch(taskId, userId, name, args) {
   return { error: `unknown tool: ${name}` };
 }
 
+// --- Benchmark instrumentation (BENCHMARK_TIMING=1) ---------------------------------------
+// Buckets wall-clock time spent in each phase of runTask's loop so "is it slow because of
+// inference, or because of the browser side (snapshot/navigate/etc.)" is an actual measured
+// answer instead of a guess. Off by default (near-zero overhead: a few Date.now() calls) —
+// opt in with BENCHMARK_TIMING=1 so normal runs don't get extra console noise.
+const BENCHMARK_TIMING = process.env.BENCHMARK_TIMING === "1";
+const benchStats = { llm_ms: 0, llm_calls: 0, tool_ms: {}, tool_calls: {} };
+
+function benchRecordLlm(ms) {
+  if (!BENCHMARK_TIMING) return;
+  benchStats.llm_ms += ms;
+  benchStats.llm_calls += 1;
+}
+
+function benchRecordTool(name, ms) {
+  if (!BENCHMARK_TIMING) return;
+  benchStats.tool_ms[name] = (benchStats.tool_ms[name] ?? 0) + ms;
+  benchStats.tool_calls[name] = (benchStats.tool_calls[name] ?? 0) + 1;
+}
+
+function benchReport(totalMs) {
+  if (!BENCHMARK_TIMING) return;
+  const toolTotal = Object.values(benchStats.tool_ms).reduce((a, b) => a + b, 0);
+  const other = totalMs - benchStats.llm_ms - toolTotal;
+  const pct = (ms) => `${((ms / totalMs) * 100).toFixed(1)}%`;
+  console.log("\n--- benchmark: time breakdown ---");
+  console.log(`total:      ${(totalMs / 1000).toFixed(1)}s`);
+  console.log(`inference:  ${(benchStats.llm_ms / 1000).toFixed(1)}s (${pct(benchStats.llm_ms)}) over ${benchStats.llm_calls} calls, avg ${(benchStats.llm_ms / Math.max(1, benchStats.llm_calls)).toFixed(0)}ms/call`);
+  for (const [name, ms] of Object.entries(benchStats.tool_ms).sort((a, b) => b[1] - a[1])) {
+    console.log(`  ${name.padEnd(10)} ${(ms / 1000).toFixed(1)}s (${pct(ms)}) over ${benchStats.tool_calls[name]} calls, avg ${(ms / benchStats.tool_calls[name]).toFixed(0)}ms/call`);
+  }
+  console.log(`tool total: ${(toolTotal / 1000).toFixed(1)}s (${pct(toolTotal)})`);
+  console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
+}
+
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
 // wallet.js/phone.js/tools.js. taskId (below) is still what scopes in-memory task state
 // (activeCard/activeIdentity, tools.js's pages/sensitiveRefs/etc.) — the two ids answer
@@ -732,13 +767,16 @@ export async function runTask(userId, userPrompt) {
   let turn = 0;
   let stopped = null; // set by stop_task — breaks the outer loop after this turn's results are recorded
 
+  const runStartedAt = Date.now();
   try {
     while (turn++ < MAX_TURNS) {
+      const llmStartedAt = Date.now();
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
         tools,
       });
+      benchRecordLlm(Date.now() - llmStartedAt);
       const msg = res.choices[0].message;
       messages.push(msg);
 
@@ -749,12 +787,14 @@ export async function runTask(userId, userPrompt) {
         log("tool_call", { name: call.function.name, args: call.function.arguments });
 
         let result;
+        const toolStartedAt = Date.now();
         try {
           const args = JSON.parse(call.function.arguments);
           result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
+        benchRecordTool(call.function.name, Date.now() - toolStartedAt);
 
         log("tool_result", result);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
@@ -768,6 +808,7 @@ export async function runTask(userId, userPrompt) {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     await closePage(taskId);
+    benchReport(Date.now() - runStartedAt);
   }
 
   // stop_task's result lives in a tool-role message (raw JSON), not a readable assistant

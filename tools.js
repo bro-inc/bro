@@ -358,20 +358,37 @@ async function redactSnapshot(root, taskId, snap) {
   return redactCardValues(taskId, out);
 }
 
-export async function takeSnapshot(taskId, userId, { ref, scope = "main", frame } = {}) {
+// Strips per-element `- /url: ...` lines out of an ariaSnapshot. Confirmed directly against a
+// real site (DoorDash): its left-nav alone is ~24 links, and every one carries a base64
+// pagination/tracking cursor 300-400 chars long as its href — repeated in full on every single
+// snapshot for the life of the task, purely because ariaSnapshot's "ai" mode always includes it.
+// The model never reads these — it reaches any link's destination by clicking the ref (a real
+// navigation) or by constructing its own URL for `navigate`, never by parsing href text out of a
+// snapshot — so this is close to pure token cost with nothing lost by removing it.
+function stripHrefLines(text) {
+  return text.replace(/^[ \t]*- \/url: .*\n?/gm, "");
+}
+
+export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
+  // Priority: ref (a specific element already known) > selector (jump straight to e.g. the
+  // currently-open modal without a full-page snapshot+grep first) > scope (whole page).
   const locator = ref
     ? root.locator(`aria-ref=${ref}`)
-    : scope === "body"
-      ? root.locator("body")
-      : root.locator("main").first();
+    : selector
+      ? root.locator(selector).first()
+      : scope === "body"
+        ? root.locator("body")
+        : root.locator("main").first();
 
   const rawSnap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
-    if (ref || scope === "body") throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : "body"}`);
+    if (ref || selector || scope === "body") {
+      throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : selector ? `selector "${selector}"` : "body"}`);
+    }
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
-  const snap = await redactSnapshot(root, taskId, rawSnap);
+  const snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -396,14 +413,14 @@ function stripRefs(text) {
   return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
 }
 
-export async function diffSnapshots(taskId, userId, { ref, scope, frame } = {}) {
+export async function diffSnapshots(taskId, userId, { ref, selector, scope, frame } = {}) {
   const prevPath = lastSnapshotPath.get(taskId);
   if (!prevPath) {
-    const first = await takeSnapshot(taskId, userId, { ref, scope, frame });
+    const first = await takeSnapshot(taskId, userId, { ref, selector, scope, frame });
     return { note: "No prior snapshot for this task yet — this snapshot is now the baseline for future diffs.", ...first };
   }
 
-  const after = await takeSnapshot(taskId, userId, { ref, scope, frame });
+  const after = await takeSnapshot(taskId, userId, { ref, selector, scope, frame });
   const newPath = after.path;
 
   try {

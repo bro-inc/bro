@@ -300,6 +300,16 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
 // compare against), but small results are also returned inline — no reason to force
 // a snapshot+grep round trip for a 3-line scoped dialog. ---
 
+// GREP_NEVER=1 forces every snapshot/diff inline regardless of size, no matter how large —
+// a flag for deliberately re-running the grep-never experiment later (see agent.js, which uses
+// this same env var to keep grep out of the tool list unconditionally too, as a second guarantee
+// independent of this one). Confirmed directly that DeepSeek handles even a genuinely huge single
+// inline snapshot fine (105K prompt tokens, 4.5s, correct answer) — the real risk with this flag
+// isn't per-call size, it's that nothing ever gets dropped from `messages`, so a page that lands a
+// snapshot this big early in a long task keeps re-billing/re-processing it on every turn after.
+// Off by default for exactly that reason; on for testing.
+const GREP_NEVER = process.env.GREP_NEVER === "1";
+
 // 20000 chars (~5000 tokens) — was 1500, then 8000. Raised alongside the interactive-only filter
 // below (default on): a filtered snapshot of a normal page is small enough to just read inline
 // almost always now (confirmed directly: a DoorDash store page and its item-customization dialog
@@ -311,7 +321,7 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
 // genuinely necessary. Grep is still here (see agent.js — it only becomes callable once a result
 // actually lands over this threshold) as the fallback for whatever's still too big: a big
 // list/table page, or a dialog with a very long topping/option list.
-const INLINE_THRESHOLD = 20000; // chars
+const INLINE_THRESHOLD = GREP_NEVER ? Infinity : 20000; // chars
 
 // --- interactive-only filtering: keeps clickable/focusable elements (plus headings and merged
 // text for context) and drops everything else — decorative wrapper divs, images, and the

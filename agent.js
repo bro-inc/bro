@@ -427,6 +427,12 @@ const llm = new OpenAI({
 // that, it's not just discouraged, it isn't a callable tool at all.
 const needsGrep = new Set(); // taskId -> present once dispatch has seen an oversized (non-inline) snapshot/diff result for it
 
+// Same env var as tools.js's GREP_NEVER (which already forces every snapshot inline so this
+// would never trigger naturally) — checked again here independently so "never grep" is a real
+// guarantee of the tool list itself, not just a side effect of nothing ever coming back oversized.
+// For deliberately re-running the grep-never experiment later; off by default.
+const GREP_NEVER = process.env.GREP_NEVER === "1";
+
 const tools = [
   {
     type: "function",
@@ -803,7 +809,7 @@ export async function runTask(userId, userPrompt) {
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
-        tools: needsGrep.has(taskId) ? tools : toolsWithoutGrep,
+        tools: !GREP_NEVER && needsGrep.has(taskId) ? tools : toolsWithoutGrep,
       });
       benchRecordLlm(Date.now() - llmStartedAt);
       const msg = res.choices[0].message;

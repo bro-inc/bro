@@ -31,13 +31,20 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
   // beat of extra latency before "Yeah?" is spoken; worth it for the reliability gain.
   private static let verificationCaptureDelay: TimeInterval = 1.0
 
-  // Even with the extended capture window above, real-device testing still showed occasional
-  // overlap between genuine and impostor scores close to MATCH_THRESHOLD — one lucky/unlucky
-  // score can still land on the wrong side. Requiring this many consecutive passes (see
-  // runConfirmationPass) squeezes that down without needing genuinely independent samples —
-  // each pass re-checks the still-growing verification buffer, so it's really "the match has to
-  // hold up over a bit more time/audio," not two unrelated coin flips.
-  private static let confirmationPasses = 2
+  // Was 2 — tried requiring a second confirmation pass to squeeze down false-accepts further,
+  // but real-device testing (2026-08-24) showed the whole idea doesn't fit how people actually
+  // talk: you say "hey jarvis" and go quiet waiting for "Yeah?", so any check taken later just
+  // has more trailing silence mixed into its window than pass 1 did. That systematically DRAGS
+  // THE SCORE DOWN over time regardless of who's talking — confirmed directly: pass 1 consistently
+  // scored 0.37-0.47 (correct) while pass 2 consistently landed at 0.33-0.35, just under
+  // threshold, on the SAME genuine attempts, every single time. Not noise, not a lucky/unlucky
+  // draw — a structural bias against the normal case. Back to 1 pass: the enrollment-averaging
+  // fix (see voiceprints.js) already raised genuine scores enough on their own (0.10-0.62 spread
+  // -> consistent ~0.40) that a second pass isn't earning its keep. Left the runConfirmationPass
+  // machinery in place (harmless at 1) rather than ripping it out, in case a properly-redesigned
+  // second signal — e.g. a deliberate short follow-up utterance, not just "wait longer" — is
+  // worth revisiting later.
+  private static let confirmationPasses = 1
 
   @objc func start(_ call: CAPPluginCall) {
     guard let token = call.getString("token"), let apiBase = call.getString("apiBase") else {

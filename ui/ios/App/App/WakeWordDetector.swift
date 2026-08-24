@@ -152,18 +152,6 @@ final class WakeWordDetector {
     hasTriggered = false
   }
 
-  /// Wipes the verification buffer so the NEXT recentAudioForVerification() snapshot is built
-  /// from fresh audio instead of mostly overlapping what a previous check already scored.
-  /// WakeWordPlugin's two-pass confirmation calls this between passes — without it, pass 2 would
-  /// just be re-scoring nearly the same ~4s window pass 1 already saw (the buffer only shifts by
-  /// however long the gap between passes is), which barely reduces a lucky/unlucky score's odds
-  /// of repeating. Clearing first means pass 2 is a genuinely independent sample, which is what
-  /// actually lets two-in-a-row meaningfully squeeze down the false-accept probability instead of
-  /// just checking the same coin flip twice.
-  func clearVerificationBuffer() {
-    verificationBuffer.removeAll()
-  }
-
   // MARK: - Chunking
 
   private func feed(_ samples: [Int16]) {

@@ -33,9 +33,10 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
 
   // Even with the extended capture window above, real-device testing still showed occasional
   // overlap between genuine and impostor scores close to MATCH_THRESHOLD — one lucky/unlucky
-  // score can still land on the wrong side. Requiring this many CONSECUTIVE, INDEPENDENTLY
-  // sampled passes (see runConfirmationPass/clearVerificationBuffer) squeezes that down: a lucky
-  // score has to repeat, not just happen once.
+  // score can still land on the wrong side. Requiring this many consecutive passes (see
+  // runConfirmationPass) squeezes that down without needing genuinely independent samples —
+  // each pass re-checks the still-growing verification buffer, so it's really "the match has to
+  // hold up over a bit more time/audio," not two unrelated coin flips.
   private static let confirmationPasses = 2
 
   @objc func start(_ call: CAPPluginCall) {
@@ -57,10 +58,18 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
 
   /// One round of the confirmationPasses-round voice-gate check: waits verificationCaptureDelay
   /// for real audio to accumulate, classifies it, then either rejects outright, finishes (nothing
-  /// enrolled to check against, or this was the final pass and it matched), or wipes the buffer
-  /// and recurses for one more pass on a genuinely fresh sample. Not just re-scoring the same clip
-  /// twice — clearVerificationBuffer() between passes is what makes the second check statistically
-  /// independent of the first, which is what actually lets requiring both matter.
+  /// enrolled to check against, or this was the final pass and it matched), or recurses for one
+  /// more pass after a bit more real audio has had a chance to accumulate.
+  ///
+  /// Does NOT clear the verification buffer between passes (an earlier version did, and it was a
+  /// real bug — confirmed directly against server-side scores, 2026-08-24): clearing assumes the
+  /// person keeps talking for another full second after the wake phrase, which nobody actually
+  /// does — they say "hey jarvis" and go quiet waiting for "Yeah?". Pass 2 was then classifying
+  /// near-silence against the enrolled profile and scoring ~0.02-0.08 almost every time,
+  /// regardless of who triggered it — that's not a security check working, that's comparing
+  /// nothing to a voiceprint. Letting the buffer keep growing means the worst case (total silence
+  /// after the phrase) just re-confirms pass 1's own sample instead of failing against garbage,
+  /// while someone who does keep talking gives pass 2 genuinely more signal.
   private func runConfirmationPass(_ pass: Int, token: String, apiBase: String, score: Float) {
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.verificationCaptureDelay) { [weak self] in
       Self.verifySpeaker(token: token, apiBase: apiBase) { matched, enrolled in
@@ -82,8 +91,7 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
           self?.notifyListeners("wake", data: ["score": score])
           return
         }
-        NSLog("[WakeWord] voice gate pass \(pass)/\(Self.confirmationPasses) succeeded — confirming with another independent sample")
-        WakeWordDetector.shared.clearVerificationBuffer()
+        NSLog("[WakeWord] voice gate pass \(pass)/\(Self.confirmationPasses) succeeded — confirming once more")
         self?.runConfirmationPass(pass + 1, token: token, apiBase: apiBase, score: score)
       }
     }

@@ -16,11 +16,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.join(__dirname, "..", "www", "config.js");
 const PORT = process.env.UI_BRIDGE_PORT || 8787;
 
-// Private-LAN ranges only (RFC 1918) — a real WiFi/Ethernet address, never loopback, a Docker
-// bridge, or a link-local (169.254.x.x, assigned when there's no DHCP response) fallback that
-// would just as silently fail to connect as a hardcoded wrong IP would.
+// Private-LAN ranges — RFC 1918 (10.x, 172.16-31.x, 192.168.x) plus RFC 6598 "shared address
+// space" (100.64.0.0/10), which some routers/ISPs hand out as their own internal LAN range
+// instead of the usual 192.168.x.x (confirmed directly on 2026-08-22: this Mac's own router
+// gateway, 100.110.162.1, lives in that range) — real LAN traffic, not the WAN-facing CGNAT use
+// this range was originally designed for. Never loopback, a Docker bridge, or a link-local
+// (169.254.x.x, assigned when there's no DHCP response) fallback that would just as silently fail
+// to connect as a hardcoded wrong IP would.
 function isLanAddress(addr) {
-  return /^10\./.test(addr) || /^192\.168\./.test(addr) || /^172\.(1[6-9]|2\d|3[01])\./.test(addr);
+  return (
+    /^10\./.test(addr) ||
+    /^192\.168\./.test(addr) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(addr) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr)
+  );
 }
 
 function findLanIp() {

@@ -25,20 +25,27 @@ const SAMPLE_RATE = 16000; // TitaNet's required input rate
 // (wallet/payment gating), and this is still a discuss-with-Akshat-before-prod item.
 const MATCH_THRESHOLD = 0.35;
 
-// Looser threshold specifically for the wake-word TRIGGER check — real-device testing (2026-08-24,
-// post enrollment-averaging fix) showed a consistent, structural gap: the trigger check only has
-// the ~1s "hey jarvis" phrase itself to work with, so genuine scores there cluster right on top of
-// MATCH_THRESHOLD (0.33-0.38 across repeated genuine attempts), while the SAME enrolled user's
-// scores on the response-level check right after (a real spoken answer, more audio) sat
-// comfortably higher (0.43-0.54). That's not the trigger check being more accurate — it's a
-// structurally weaker signal, and holding it to the same bar as a full utterance was mostly
-// producing false rejects on genuine attempts, not catching more impostors.
-// Deliberately safe to loosen: this only gates whether the wake word starts a conversation
-// ("Yeah?") at all — it does NOT gate whether anything actually happens. The response-level check
-// right after (still at the full MATCH_THRESHOLD) is what has to pass before a real task runs, and
-// that one has consistently shown better genuine/impostor separation. Defense in depth, not a
-// weakened gate overall.
-const TRIGGER_MATCH_THRESHOLD = 0.3;
+// Threshold for the wake-word TRIGGER check specifically. Was loosened to 0.3 to cut genuine
+// retry friction (see git history) — reverted upward after real-device testing (2026-08-24) showed
+// an impostor's trigger score (0.3707) actually landed ABOVE a genuine attempt from the same
+// session (0.3644). Those two numbers are basically on top of each other: the trigger check only
+// has ~1s of "hey jarvis" to work with (no way to get more without the person talking more, which
+// they don't do at that exact moment — they go quiet waiting for "Yeah?"), and at that signal
+// quality genuine and impostor scores routinely overlap. No threshold is airtight here; 0.4 clears
+// every genuine trigger score observed except that one 0.3644 outlier, and sits above every
+// impostor trigger score seen so far (max 0.3707) — chosen because the user explicitly prefers
+// occasional retry friction on a genuine attempt over the wake word ever acknowledging someone
+// else's voice at all, even just with "Yeah?".
+//
+// This is NOT the actual security boundary, though — the response-level check right after (still
+// MATCH_THRESHOLD, the stricter one) is. It has a clean, so-far-perfect track record: every test to
+// date shows a genuine response-level floor around 0.42+ against an impostor response-level
+// ceiling around 0.16 — real separation, unlike the trigger check. Nothing the impostor has said
+// has ever gotten through that gate, in any test. If the trigger check occasionally still lets a
+// stranger through to "Yeah?" despite this, that's the accepted residual risk of a ~1s phrase being
+// a structurally weak signal, not a broken gate — the response check is what actually protects
+// anything real from happening.
+const TRIGGER_MATCH_THRESHOLD = 0.4;
 const ENROLL_WINDOW_SECONDS = 5; // enrollment audio is embedded in windows this long, then averaged
 
 let sidecarUrl = null;

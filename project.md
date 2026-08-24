@@ -491,9 +491,8 @@ turn — small, fast, no browser/wallet tools at all, just three: `run_task(prom
 background task and returns immediately, never blocking this turn), `tell_task(task_id,
 message)` (sends a message to one specific task — resolves whatever it's currently waiting on, or
 just relays new context to a task that's still running on its own, for its next loop iteration to
-see), and `finish_task(task_id)` (closes out a pending item — for a real checkpoint this is the
-only thing that ends its browser session; for a plain announcement, whose sub-agent has already
-finished on its own, it just clears the notification, same call either way). The spoken reply
+see), and `finish_task(task_id)` (the only thing that closes a checkpoint's browser session). The
+spoken reply
 itself is plain response `content`, not a tool call — every main-agent completion can return
 `content` alongside any of the three tool calls in the same response, in parallel, one round trip
 (a `reply`-as-a-fourth-tool version was tried and reverted: the only reason to make it a tool would
@@ -524,8 +523,13 @@ completed purchase (or an explicit "that's enough, thanks") is, and deciding whi
 conversational judgment, not something the sub-agent sitting alone in a browser tab can know.
 `spawnTask` tracks whether a task ended via a real `finish_task` call (`finishedByMainAgent`) so its
 own completion handler doesn't re-announce a result the person already heard delivered through the
-checkpoint — only a task that never went through one (hit `MAX_TURNS`, or threw) still gets a fresh
-announcement, since nothing was said about that outcome yet.
+checkpoint. The rare paths that never go through a checkpoint at all — hitting `MAX_TURNS`, or the
+sub-agent throwing — are a known, deliberately unhandled edge case for now: just logged
+server-side, not surfaced to the user at all. There used to be a separate "announcement"
+pending-item kind for this (nothing to resolve, auto-clearing once mentioned) — deleted outright,
+by request, for being a confusing second concept alongside real checkpoints for something that
+barely ever fires; when this edge case actually gets handled, it should reuse the same checkpoint
+machinery, not reintroduce a parallel one.
 
 Confirmed live (via `test-prompt-sim.js`) that the main agent needed an explicit rule here, not just
 the architecture: without it, a checkpoint like "chickpeas added to cart" got a reply that asked a
@@ -546,27 +550,48 @@ stay silent.
 **Pending items — one flat list, not a queue.** `ask_user`/`request_confirmation`/a checkpoint no
 longer round-trip straight to the client, and there's no single "open slot" either (`pendingItems`
 in `agent.js`: every user's array of `{taskId, kind, text, askedAt, resolve, needsResolution,
-mentioned}`, one per live checkpoint/question/announcement across every task, all shown to the main
-agent in full, every single turn). No promotion step, no batching, no "mandatory, no exceptions"
-prompt language — the main agent gets the whole picture and full discretion over what, if anything,
-to bring up right now, reactive or proactive. An item leaves the list only via `tell_task`/
-`finish_task` actually resolving it (splice-then-resolve, one call) — there's no separate
-"check off" tool; a real checkpoint/question needs a real resolution to clear, and an announcement's
-`resolve` is just `null` (nothing left to unblock, its own `runTask` call already returned), so
-`finish_task` on one of those is pure list bookkeeping.
+mentioned}`, one per live checkpoint/question across every task). Every item genuinely needs a real
+resolution — there's no separate "announcement"/fire-and-forget kind exempt from that. An item
+leaves the list only via `tell_task`/`finish_task` actually resolving it (splice-then-resolve, one
+call) — there's no separate "check off" tool either.
 
 Each item also carries `mentioned` (`false` until the first time it's actually shown to the model,
-flipped right there in `describePendingItems`) — this is the real fix for a live bug: without it,
-an item stayed described as "nothing has been said about this yet" forever, so every turn looked
-like the first time and the model kept re-announcing the same finished task or open question. Now
-`describePendingItems` splits into two groups: unmentioned items get the full "here's something
-new, decide what to do with it" framing (this is what a "live notification" actually means —
-`maybeSurfaceNow`'s proactive trigger only fires on this group); already-mentioned-but-unresolved
-items get a single flat line of background fact, no framing pushing toward repeating anything.
-Resolution still works normally on a stale item the moment the conversation actually comes back
-around to it (`mentioned` gates re-announcing, not resolving). What happens if an item gets
-genuinely stuck stale forever (mentioned, never resolved, nobody follows up) is a real, deliberately
-deferred gap — no reminder/staleness mechanism exists for that yet.
+flipped right there in `describePendingItems`) — the fix for a real live bug: without it, an item
+stayed described as "nothing has been said about this yet" forever, so every turn looked like the
+first time and the model kept re-announcing the same finished task or open question.
+`describePendingItems` splits into two groups: unmentioned items are what actually counts as a
+"live notification" (`maybeSurfaceNow`'s proactive trigger only fires on this group);
+already-mentioned-but-unresolved items get a single flat line of background fact, no framing
+pushing toward repeating anything. Resolution still works normally on a stale item the moment the
+conversation actually comes back around to it (`mentioned` gates re-announcing, not resolving).
+
+**Only one item is ever shown to the model in a given turn — oldest first, FIFO, structurally, not
+by prompt request.** Confirmed directly as a real bug, by request: with two genuinely live
+question-bearing items, a turn asked about BOTH at once, and a soft "use your own judgment, don't
+stack two questions" instruction wasn't enough to stop it — worse, since `mentioned` flips true the
+moment an item is merely shown (not the moment it's actually voiced), simply hoping the model would
+defer one still marked it stale forever, so it never got a real introduction on a later turn either.
+The fix is structural: `describePendingItems` excludes every fresh item past the oldest one from
+context entirely that turn — not shown, not marked mentioned, genuinely invisible — so a later turn
+introduces it properly instead of it either piling on or silently going stale unheard. Verified via
+`test-one-at-a-time.js`: two live checkpoints surface one at a time across two turns, in order;
+a checkpoint the user directly resolves doesn't drag an unrelated question along with it.
+
+What happens if an item gets genuinely stuck stale forever (mentioned, never resolved, nobody
+follows up) is a real, deliberately deferred gap — no reminder/staleness mechanism exists for that
+yet. Confirmed live (via `test-status-report.js`) that with several stale items at once and nothing
+new to say, a proactive check-in can come back completely silent rather than nudging about any of
+them — an honest side effect of that same deferral, not a new bug.
+
+Confirmed live (via `test-multi-round-checkpoint.js`, a single task cycling through several real
+checkpoint rounds before actually closing) that the reply can occasionally — roughly 1 in 3 runs —
+falsely claim a real-world action completed ("checkout's done, you're all set") in the same turn it
+only just told the sub-agent to start doing it (`tell_task(..., "go ahead and check out")`), even
+though nothing has actually confirmed completion yet. `finish_task` correctly does NOT fire in that
+same turn (right — checking out is real work the sub-agent still has to go do), but the spoken
+claim is still wrong. Not yet fixed — a real, intermittent hallucination risk, worse than the
+bugs fixed so far since it's specifically a false claim about a real-world action, not just a UX
+annoyance.
 
 A task that's still running (hasn't hit any checkpoint yet — nothing pending to resolve) can still
 be redirected: `tell_task` for a task_id with no pending item just drops the message in that task's
@@ -582,10 +607,14 @@ prompt itself rather than relying on abstract instructions alone. The reply/tool
 its own explicit rule too: a tool call's arguments are a technical document for the sub-agent, the
 reply is a completely separate one for the person, and neither should leak into the other's wording
 — tested against "would this reply make sense to someone with no idea a tool call is even
-happening." An offline harness, `test-prompt-sim.js` (`node --env-file=.env test-prompt-sim.js`),
-exercises real adversarial scenarios (fabricated `runningTasks`/`pendingItems` state, real
-conversation history) against the real model without needing a live voice session — the fast
-iteration loop for tuning any of this.
+happening." An offline harness (`test-harness.js`, shared setup — real `mainAgentTurn`, real model,
+fabricated `runningTasks`/`pendingItems` state and conversation history, no live voice session
+needed) backs several scenario files, each `node --env-file=.env <file>.js`: `test-prompt-sim.js`
+(general adversarial smoke cases), `test-one-at-a-time.js` (the FIFO one-item-per-turn cap),
+`test-status-report.js` (checklist/"missions"-style phrasing when several items get referenced
+together), and `test-multi-round-checkpoint.js` (one task cycling through several real checkpoint
+rounds before actually closing). This is the fast iteration loop for tuning any of this — a
+prompt-wording change gets checked against real adversarial scenarios in seconds.
 
 A reactive `mainAgentTurn` call (answering something just said) IS speculated through, the same
 trick this file always used for `/chat-test`: the mic stays open and listening while the call is in

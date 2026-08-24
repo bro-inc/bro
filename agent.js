@@ -542,28 +542,26 @@ function untrackTask(userId, taskId) {
   runningTasks.get(userId)?.delete(taskId);
 }
 
-// Fire-and-forget: starts the sub-agent in the background and, once it resolves or rejects, drops
-// its completion into the SAME voice queue as everything else (enqueueAnnouncement, defined below)
-// — not a raw bridge push. That's what makes "the task finished" get folded in naturally alongside
-// whatever else the user's talking about, at the next legal moment, instead of blurted the instant
-// it happens (see project.md).
+// Fire-and-forget: starts the sub-agent in the background. Normal completion always goes through a
+// real checkpoint first (finishTask) — see resolveEndTaskCheckpoint — which already speaks the
+// result to the person the moment the main agent decides to actually finish it, and folds it in via
+// the same pending-items list as everything else. The rare paths that never go through a checkpoint
+// at all — hitting MAX_TURNS, or the sub-agent throwing — are a known, deliberately unhandled edge
+// case for now (just logged, not surfaced to the user) rather than a separate "announcement"
+// pending-item kind, which existed here before and was confusing enough (a second, mostly-dormant
+// concept alongside real checkpoints) to just delete rather than keep half-explaining.
 function spawnTask(userId, taskId, prompt) {
   trackTask(userId, taskId, prompt);
   runTask(userId, prompt, [], taskId)
     .then((result) => {
       untrackTask(userId, taskId);
-      // Normal completion now always goes through a checkpoint first (finishTask) — see
-      // resolveEndTaskCheckpoint — which already spoke this exact result to the person the moment
-      // the main agent decided to actually finish it. Re-announcing it here would just repeat
-      // something already said. Only skip the guard (still announce) for the rarer paths that
-      // never went through a checkpoint at all: hitting MAX_TURNS, mid-checkpoint.
       if (finishedByMainAgent.delete(taskId)) return;
-      enqueueAnnouncement(userId, taskId, String(result ?? "Done."));
+      log("task_ended_without_checkpoint", { taskId, result: String(result ?? "Done.") });
     })
     .catch((e) => {
       untrackTask(userId, taskId);
       finishedByMainAgent.delete(taskId);
-      enqueueAnnouncement(userId, taskId, `Something went wrong: ${String(e.message ?? e)}`);
+      log("task_ended_without_checkpoint", { taskId, error: String(e.message ?? e) });
     });
 }
 
@@ -590,21 +588,16 @@ function drainTaskInbox(taskId) {
 
 // --- Voice notifications: ask_user/request_confirmation (resolveAskUser/resolveRequestConfirmation
 // above) no longer go straight to the client at all. They park here instead, in one flat list of
-// "pending items" per user — every live checkpoint, question, and announcement from every
-// background task, all shown to the main agent every turn, in full. There's no queue, no single
-// "open slot," no promotion step: the main agent just always sees everything that's pending and
-// uses its own judgment about when and how to bring each one up — fold it into an ongoing
+// "pending items" per user — every live checkpoint or question from every background task, all
+// shown to the main agent every turn (one fresh one at a time — see describePendingItems). There's
+// no queue, no single "open slot," no promotion step: the main agent just always sees what's
+// pending and uses its own judgment about when and how to bring it up — fold it into an ongoing
 // conversation if that fits, wait for a better moment, or (when proactively pinged because the
-// user's gone idle) decide which of them, if any, are worth actually surfacing right now, alone or
-// combined into one natural update.
+// user's gone idle) decide whether it's actually worth surfacing right now.
 //
-// An item leaves this list one way: `tell_task`/`finish_task` — the same two tools either way, no
-// separate bookkeeping tool needed. A checkpoint/question has a sub-agent genuinely blocked and
-// waiting, so tell_task delivers a real answer to it (unblocks its promise) and finish_task ends it;
-// an announcement's sub-agent has ALREADY finished (nothing left to unblock — its own runTask call
-// already returned), so there's nothing to "tell" it, and finish_task is just how you close the
-// notification out once you've mentioned it — same call, same meaning ("I'm done dealing with
-// this"), it just doesn't have anything left underneath it to actually end.
+// An item leaves this list one way: `tell_task`/`finish_task` — a checkpoint/question has a
+// sub-agent genuinely blocked and waiting, so tell_task delivers a real answer to it (unblocks its
+// promise) and finish_task ends it.
 //
 // load_login/load_saved_card are deliberately NOT part of this — those still go straight through
 // bridge.js's own request()/wallet-sheet flow unchanged, because picking a real saved credential is
@@ -676,17 +669,6 @@ function waitForVoiceResolution(userId, taskId, kind, text) {
   });
 }
 
-// A task finishing/failing — just an announcement, nothing to resolve (resolve: null — its own
-// runTask call already returned, there's no live process left to unblock). Sits in the pending list
-// like everything else, fully visible to the main agent every turn, until finish_task closes it out
-// (see finishTask below — same tool as a real checkpoint, just nothing underneath it to actually
-// end). Only reached now via MAX_TURNS or a thrown error (see spawnTask) — a normal completion goes
-// through a checkpoint (finishTask) instead, which already communicated the result, so it's
-// deliberately NOT re-announced a second time.
-function enqueueAnnouncement(userId, taskId, text) {
-  enqueueVoiceItem(userId, { taskId, kind: "announcement", text, askedAt: null, resolve: null, needsResolution: false });
-}
-
 // end_task (via resolveEndTaskCheckpoint) parks here instead of ending the task — same pending
 // list, but two possible resolutions instead of one. `tell_task` (deliverToTask, generic across
 // every needsResolution kind) just hands back whatever string the main agent decided, which
@@ -702,11 +684,9 @@ function waitForCheckpoint(userId, taskId, text) {
 // real checkpoint, this is also the ONLY thing that actually closes a task's browser session (other
 // than hitting MAX_TURNS or a thrown error — see resolveEndTaskCheckpoint/mainAgentTurn's own
 // comments on why that authority moved here rather than the sub-agent deciding for itself): resolve
-// its blocked promise with __finish, which ends runTask's loop. For a plain announcement, there's no
-// live process left to end (its runTask call already returned) — this just removes it from the
-// pending list, same call, same meaning, just nothing underneath it to actually stop. Marks
-// `finishedByMainAgent` (checkpoints only) so spawnTask's own completion handler doesn't also
-// re-announce a result the person just heard delivered through this same checkpoint a moment ago.
+// its blocked promise with __finish, which ends runTask's loop. Marks `finishedByMainAgent` so
+// spawnTask's own completion handler doesn't also re-announce a result the person just heard
+// delivered through this same checkpoint a moment ago.
 const finishedByMainAgent = new Set();
 function finishTask(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
@@ -744,7 +724,24 @@ function enqueueVoiceItem(userId, item) {
 // repeat yourself" wording needed for that — simply not framing it as new is enough.
 function describePendingItems(items, proactive) {
   if (!items.length) return null;
-  const fresh = items.filter((item) => !item.mentioned);
+  // At most ONE fresh item is ever shown per turn, oldest first — the rest stay completely OUT of
+  // context this turn, still unmentioned, so a later turn can introduce them properly instead of
+  // never getting a real chance to. Confirmed directly as a real gap, by request: a soft "use your
+  // own judgment, don't stack two questions" instruction wasn't enough — with two live items, a
+  // turn asked about BOTH at once, and since `mentioned` flips true the moment an item is merely
+  // SHOWN (not the moment it's actually voiced), simply hoping the model would defer one still
+  // marked it stale forever — it'd never get a real introduction on a later turn either.
+  // Structurally excluding the extra one from context entirely, not just discouraging it in prompt
+  // wording, is what actually fixes both problems at once: one real thing per turn, and the
+  // deferred one still gets shown fresh, in full, whenever its turn comes. Every pending item is a
+  // checkpoint or a real question — both genuinely need a resolution, so both get capped the same
+  // way; there's no separate "announcement" kind that skips this.
+  const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
+  // The rest (everything past index 0) is deliberately left OUT of both `fresh` and `stale` below —
+  // not shown anywhere this turn, not marked mentioned, genuinely invisible — rather than folded
+  // into the "already mentioned" stale bucket, which would be a real, separate bug: that bucket's
+  // own framing says "already mentioned," which would be false for something never actually shown.
+  const fresh = freshAll.slice(0, 1);
   const stale = items.filter((item) => item.mentioned);
 
   const lines = [];
@@ -763,31 +760,24 @@ function describePendingItems(items, proactive) {
           `know there's nothing more (they said so, or it's unambiguous) — call tell_task(${JSON.stringify(item.taskId)}, ` +
           `...) to keep it going with whatever comes back.`;
       }
-      if (item.needsResolution) {
-        return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
-          `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
-          `...) with what to actually tell it.`;
-      }
-      return `- task ${item.taskId} finished (${waitedSec}s ago): "${item.text}" — once you've mentioned it, call ` +
-        `finish_task(${JSON.stringify(item.taskId)}) to close it out (nothing's actually running anymore, this just ` +
-        `clears the notification).`;
+      return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
+        `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
+        `...) with what to actually tell it.`;
     });
     lines.push(
-      `Pending items from background tasks — nothing has been said about any of these yet:\n${freshLines.join("\n")}\n\n` +
+      `Pending item from a background task — nothing has been said about this yet:\n${freshLines.join("\n")}\n\n` +
       (proactive
-        ? "You're checking in proactively because it's been quiet for a while and these are still pending — decide " +
-          "for yourself which of them (if any — could be none, one, or several combined into one natural update) " +
-          "are actually worth bringing up right now."
-        : "Use your own judgment about whether/which of these fit naturally into your reply right now, or whether " +
-          "they can wait for a better moment — never let one push out actually answering what was just said.")
+        ? "You're checking in proactively because it's been quiet for a while and this is still pending — decide " +
+          "for yourself whether it's actually worth bringing up right now."
+        : "Use your own judgment about whether this fits naturally into your reply right now, or whether it can " +
+          "wait for a better moment — never let it push out actually answering what was just said.")
     );
   }
 
   if (stale.length) {
-    const staleLines = stale.map((item) => {
-      const tool = item.needsResolution ? `tell_task/finish_task(${JSON.stringify(item.taskId)}, ...)` : `finish_task(${JSON.stringify(item.taskId)})`;
-      return `- task ${item.taskId}: "${item.text}" — call ${tool} once resolved.`;
-    });
+    const staleLines = stale.map((item) =>
+      `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`
+    );
     lines.push(`Already mentioned, still not resolved, for your own context:\n${staleLines.join("\n")}`);
   }
 
@@ -820,15 +810,13 @@ async function maybeSurfaceNow(userId) {
 // (resolveAskUser/resolveRequestConfirmation above) and removes it from the pending list. If no
 // pending item matches (that task isn't waiting on anything right now — still working on its own,
 // or already finished), the message just goes to its inbox for the sub-agent's own next loop
-// iteration to see. `item.resolve` is null for an announcement (nothing left to unblock) —
-// finish_task is the intended way to clear one of those, but this guards against tell_task being
-// used on one by mistake rather than crashing on a null call.
+// iteration to see.
 function deliverToTask(userId, taskId, message) {
   const items = pendingItems.get(userId) ?? [];
   const idx = items.findIndex((i) => i.taskId === taskId);
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
-    if (item.resolve) item.resolve(message);
+    item.resolve(message);
     return { status: "resolved" };
   }
   sendToTaskInbox(taskId, message);
@@ -881,14 +869,11 @@ const MAIN_AGENT_TOOLS = [
     function: {
       name: "finish_task",
       description:
-        "Close out a pending item once you're actually done dealing with it, by task id. For a real checkpoint " +
-        "that's waiting on you: this is the ONLY thing that closes its browser session — tell_task alone always " +
-        "keeps it running. Call this once you and the user are genuinely done with it: you asked if there's " +
-        "anything else and they said no, or it's plainly complete and there's nothing left to add. Don't call it " +
-        "just because a checkpoint came in — decide based on the actual conversation, the same way a person would " +
-        "decide whether to keep going or wrap up. For a plain announcement (a task finished/failed on its own, " +
-        "nothing waiting) there's nothing left to actually end — this just clears the notification once you've " +
-        "mentioned it, so it stops being shown to you.",
+        "Close out a checkpoint once you're actually done dealing with it, by task id — this is the ONLY thing " +
+        "that closes its browser session, tell_task alone always keeps it running. Call this once you and the " +
+        "user are genuinely done with it: you asked if there's anything else and they said no, or it's plainly " +
+        "complete and there's nothing left to add. Don't call it just because a checkpoint came in — decide " +
+        "based on the actual conversation, the same way a person would decide whether to keep going or wrap up.",
       parameters: {
         type: "object",
         properties: { task_id: { type: "string" } },

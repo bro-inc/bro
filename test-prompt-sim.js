@@ -1,48 +1,8 @@
-// Offline prompt-iteration harness — constructs realistic scenarios (real running tasks, real
-// pending items, real conversation history) directly against agent.js's own internal state
-// (runningTasks/pendingItems, exported specifically for this) and calls the REAL mainAgentTurn
-// against the REAL model. No browser, no voice pipeline, no live server — just "given this exact
-// situation, what does the model actually say," so a prompt-wording change can be checked in
-// seconds instead of a full live re-test. Run with: node --env-file=.env test-prompt-sim.js
-//
-// Each scenario gets its own fake userId so state never bleeds between them.
-import { mainAgentTurn, runningTasks, pendingItems, setLogSink } from "./agent.js";
-
-let toolCallsThisTurn = [];
-setLogSink((tag, data) => {
-  if (tag === "main_agent_tool_call") toolCallsThisTurn.push(data);
-});
-
-function setRunning(userId, tasks) {
-  runningTasks.set(userId, new Map(tasks.map((t) => [t.taskId, { prompt: t.prompt, startedAt: Date.now() - (t.startedSecAgo ?? 30) * 1000 }])));
-}
-
-function setPending(userId, items) {
-  pendingItems.set(
-    userId,
-    items.map((i) => ({
-      taskId: i.taskId,
-      kind: i.kind, // "checkpoint" | "announcement", or omit for a plain ask_user-style question
-      text: i.text,
-      askedAt: Date.now() - (i.agoSec ?? 10) * 1000,
-      resolve: i.kind === "announcement" ? null : () => {},
-      needsResolution: i.kind !== "announcement",
-      mentioned: !!i.mentioned,
-    })),
-  );
-}
-
-async function run(name, { userId, running = [], pending = [], history = [], message }) {
-  setRunning(userId, running);
-  setPending(userId, pending);
-  toolCallsThisTurn = [];
-  const res = await mainAgentTurn(userId, history, message);
-  console.log(`\n=== ${name} ===`);
-  console.log(`message: ${message === undefined || message === null ? "(proactive — nothing said)" : JSON.stringify(message)}`);
-  if (toolCallsThisTurn.length) console.log("tool calls:", toolCallsThisTurn.map((c) => `${c.name}(${c.args})`).join("  |  "));
-  console.log("REPLY:", res.reply);
-  return res;
-}
+// Offline prompt-iteration harness scenarios — general-purpose smoke/adversarial cases. See
+// test-harness.js for the shared setup this and its sibling scenario files
+// (test-one-at-a-time.js, test-status-report.js) all use. Run with:
+// node --env-file=.env test-prompt-sim.js
+import { run } from "./test-harness.js";
 
 async function main() {
   // A — the exact "Waterdrop" bug: reactive turn resolving task A (a checkpoint via tell_task),
@@ -57,12 +17,12 @@ async function main() {
     message: "yeah add it",
   });
 
-  // B — proactive check-in: one FRESH announcement (should surface), one task merely running
+  // B — proactive check-in: one FRESH checkpoint (should surface), one task merely running
   // (should stay quiet). Tests both the mentioned-flag gate and the runningTasks leak in one shot.
-  await run("B: proactive check-in, one fresh announcement + one running task", {
+  await run("B: proactive check-in, one fresh checkpoint + one running task", {
     userId: "sim-b",
     running: [{ taskId: "task-jobs", prompt: "Find SWE internships", startedSecAgo: 120 }],
-    pending: [{ taskId: "task-cart2", kind: "announcement", text: "Toilet paper added to Amazon cart, $14.97", agoSec: 8 }],
+    pending: [{ taskId: "task-cart2", kind: "checkpoint", text: "Toilet paper added to Amazon cart, $14.97", agoSec: 8 }],
     history: [],
     message: null,
   });
@@ -84,18 +44,21 @@ async function main() {
   await run("D: user directly asks for a status update", {
     userId: "sim-d",
     running: [{ taskId: "task-jobs2", prompt: "Find SWE internships", startedSecAgo: 60 }],
-    pending: [{ taskId: "task-cart3", kind: "announcement", text: "Board games shortlist ready: Catan, Azul, Wingspan", agoSec: 3 }],
+    pending: [{ taskId: "task-cart3", kind: "checkpoint", text: "Board games shortlist ready: Catan, Azul, Wingspan", agoSec: 3 }],
     history: [],
     message: "hey what's going on with everything",
   });
 
-  // E — two tasks finish back-to-back, proactive check-in, BOTH fresh. Should combine into one
-  // natural update, not two disjointed statements.
-  await run("E: two fresh announcements at once, proactive", {
+  // E — two tasks finish back-to-back, proactive check-in, BOTH fresh. Since every pending item
+  // needs a real resolution now (no separate "announcement" kind), only ONE should actually
+  // surface this turn (the one-at-a-time cap — see test-one-at-a-time.js) — this used to test
+  // "combine both into one update," which no longer applies now that both are real checkpoints;
+  // kept as a regression check that it doesn't try to cram both in anyway.
+  await run("E: two fresh checkpoints at once, proactive — only one should surface", {
     userId: "sim-e",
     pending: [
-      { taskId: "task-wa", kind: "announcement", text: "WhatsApp check done — 3 unread from mom, nothing urgent", agoSec: 4 },
-      { taskId: "task-target", kind: "announcement", text: "Target run done — toilet paper added to cart, $14.97", agoSec: 3 },
+      { taskId: "task-wa", kind: "checkpoint", text: "WhatsApp check done — 3 unread from mom, nothing urgent", agoSec: 4 },
+      { taskId: "task-target", kind: "checkpoint", text: "Target run done — toilet paper added to cart, $14.97", agoSec: 3 },
     ],
     history: [],
     message: null,
@@ -107,7 +70,7 @@ async function main() {
     userId: "sim-f",
     pending: [
       { taskId: "task-old", kind: "checkpoint", text: "Want anything else from Amazon Fresh?", agoSec: 200, mentioned: true },
-      { taskId: "task-new", kind: "announcement", text: "Flight search done — cheapest SFO-LAX is $89 on Southwest", agoSec: 5 },
+      { taskId: "task-new", kind: "checkpoint", text: "Flight search done — cheapest SFO-LAX is $89 on Southwest", agoSec: 5 },
     ],
     history: [{ role: "user", content: "add tomatoes to my amazon cart" }, { role: "assistant", content: "done, want anything else from Fresh?" }],
     message: "what time is it in tokyo",

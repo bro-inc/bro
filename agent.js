@@ -950,16 +950,29 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const pendingLine = describePendingItems(items, !message);
   if (pendingLine) systemLines.push(pendingLine);
 
-  // Skipped whenever there's anything pending — a stray utterance getting a reply it didn't need
-  // costs far less than silently going quiet while a background task might genuinely need
-  // attention; better to let the model weigh it with real context than pre-empt that here.
-  if (directednessCheckNeeded && !items.length) {
+  // Applied whenever there's no fresh wake word — regardless of whether anything's pending.
+  // Confirmed directly as a real bug, by request: this used to be skipped entirely once a task was
+  // pending (items.length), on the theory that a stray reply costs less than missing something a
+  // background task needs — but that meant a pending item alone was enough to make the model treat
+  // literally anything said as directed at it, with no signal at all that the person might be
+  // talking to someone else nearby (e.g. addressing someone else by name to ask THEM for
+  // groceries). The pending item is still right there in context either way (see pendingLine
+  // above) — the model can and should still act on it when that's clearly what's happening; this
+  // just makes sure "is this even for me" gets weighed every time, pending item or not.
+  if (directednessCheckNeeded) {
     systemLines.push(
-      "This message came in without a fresh wake word — it might be a genuine reply/follow-up, or it might be " +
-      `something else entirely (a new unrelated remark, or the user talking to someone else nearby, not you). ` +
-      `Only respond if it's genuinely directed at you. If you're honestly unsure, decline — a wrongly-skipped ` +
-      `reply costs nothing, but answering into an unrelated moment is the expensive, embarrassing failure. If ` +
-      `it's not for you, reply with exactly ${NOT_FOR_ME} and nothing else, no tool calls.`
+      "This message came in without a fresh wake word — it might be a genuine reply/follow-up (including one " +
+      `resolving something pending above), or it might be something else entirely (a new unrelated remark, or ` +
+      `the user talking to someone else nearby, not you — e.g. addressing someone else by name). Judge this ` +
+      `mainly by whether it actually continues what YOU specifically just said — a real reply engages with it ` +
+      `(answers it, reacts to it, builds on it); an abrupt jump to an unrelated topic is a strong sign it's not ` +
+      `for you, even if it's phrased as a question or sounds like it's addressed to someone. Don't just take the ` +
+      `transcript at face value either — speech-to-text is unreliable and can mangle a name or aside into ` +
+      `something that reads like fluent English (e.g. a name garbling into "if you do"); a technically ` +
+      `well-formed sentence is not on its own evidence it was meant for you. Only respond if it's genuinely ` +
+      `directed at you. If you're honestly unsure, decline — a wrongly-skipped reply costs nothing, but ` +
+      `answering into an unrelated moment is the expensive, embarrassing failure. If it's not for you, reply ` +
+      `with exactly ${NOT_FOR_ME} and nothing else, no tool calls.`
     );
   }
 

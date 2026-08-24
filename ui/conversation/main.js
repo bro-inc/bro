@@ -553,11 +553,11 @@ function listenOneTurn() {
   // committed bubble just stays solid either way; nothing fades it after the fact right now.
   let segmentStart = 0;
   // Offset into `transcript` marking where the text actually SENT to the model starts — separate
-  // from segmentStart (which is purely a bubble-display concern). Always 0 now — every checkpoint
-  // sends the full growing transcript. Used to also advance past a NOT_FOR_ME-rejected utterance
-  // when that judgment happened client-side, pre-commit; that whole gate moved server-side (see
-  // mainAgentTurn), so there's nothing left to advance past here — kept as a variable rather than
-  // inlining 0 everywhere it's read, in case a client-side pre-commit gate comes back later.
+  // from segmentStart (which is purely a bubble-display concern). Normally 0 (every checkpoint
+  // sends the full growing transcript); advanced past a NOT_FOR_ME-rejected utterance's own text
+  // once that server-side judgment (mainAgentTurn) comes back, so a later, actually-directed
+  // checkpoint in the same open-mic turn doesn't drag the discarded content along with it — see the
+  // NOT_FOR_ME branch in handleCheckpoint's callback.
   let consideredStart = 0;
   let liveUserBubbleEl = null;
   function renderUserBubble(interimText) {
@@ -737,6 +737,7 @@ function listenOneTurn() {
     // in some runs the second checkpoint caught up and also spoke.
     if (turnEnding) return;
     const text = transcript.slice(consideredStart).trim(); // consideredStart usually 0 (full growing transcript) — see its own declaration for the one exception
+    log(`[turntaking][diag] checkpoint text built: consideredStart=${consideredStart}, transcript.length=${transcript.length}, text="${text}"`);
     if (!text) return; // nothing said yet — false alarm, stay in this same listening turn
     clearTimeout(silenceTimer); // real speech happened — the "gave up, nothing was said" path no longer applies to this turn
     // Deepgram can fire speech_final more than once for the same content — notably with an EMPTY
@@ -817,6 +818,19 @@ function listenOneTurn() {
         // and re-arm the giveup timer for whatever's left of the window. This is what actually
         // restores the old seamless behavior (see project.md) — the mic was never touched either
         // way, so there's nothing to restart.
+        //
+        // Also advance consideredStart past this rejected text — confirmed directly as a real bug,
+        // by request: `transcript` spans the whole open-mic turn and never gets cleared here (the
+        // mic staying open is the whole point), so without this, the NEXT checkpoint's `text` was
+        // still `transcript.slice(0)` — the full growing transcript, rejected content and all. That
+        // meant the moment something genuinely directed was said next, it got sent to the model
+        // stapled behind whatever unrelated thing (e.g. a remark to someone else) was just declined,
+        // instead of that being discarded like it should've been. Safe to use `transcript.length` as
+        // of right now: reaching this branch already means this checkpoint wasn't superseded (the
+        // staleness check above returns first if it was), so nothing's been appended since this
+        // checkpoint captured its own text.
+        consideredStart = transcript.length;
+        log(`[turntaking][diag] consideredStart advanced to ${consideredStart} (past rejected text)`);
         log(`[turntaking] main agent judged this wasn't directed at it — staying silent, still listening`);
         discardBubble(myBubbleEl, "not directed at the assistant");
         armGiveupTimer(Math.max(0, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt)));

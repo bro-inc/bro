@@ -96,6 +96,16 @@ function loadProfile(userId) {
   return Float32Array.from(embedding);
 }
 
+// Same file, but also returns how many enrollment windows went into it (see finishEnrollment's
+// weighted-average comment below). Profiles written before that change have no `weight` field —
+// treat those as weight 1 rather than crashing/erroring, so old enrollments still fold in fine.
+function loadProfileWithWeight(userId) {
+  const p = profilePath(userId);
+  if (!fs.existsSync(p)) return null;
+  const { embedding, weight } = JSON.parse(fs.readFileSync(p, "utf8"));
+  return { vector: Float32Array.from(embedding), weight: weight ?? 1 };
+}
+
 // pcm: Int16Array of utterance audio at SAMPLE_RATE (the window around a wake-word trigger).
 // Returns whether it matches this user's enrolled voice. No profile yet -> never matches, rather
 // than throwing — a user who hasn't enrolled just never passes the gate until they do.
@@ -136,9 +146,10 @@ export function feedEnrollment(userId, pcm) {
   return totalSamples / SAMPLE_RATE;
 }
 
-// Chunks the full recording into windows, embeds each, and averages+normalizes into one profile
-// vector — TitaNet has no built-in "enrollment session", so this is our equivalent. Overwrites
-// any existing profile for this user (re-enrolling is just enrolling again).
+// Chunks the full recording into windows and embeds each — TitaNet has no built-in "enrollment
+// session", so this is our equivalent of one. Folds the result into any EXISTING profile via a
+// weighted average, instead of overwriting it (see below) — re-enrolling via the voice-settings
+// re-entry button makes the profile progressively more robust, not a fresh gamble every time.
 export async function finishEnrollment(userId) {
   const chunks = activeChunks.get(userId);
   if (!chunks) throw new Error("No active enrollment for this user.");
@@ -157,16 +168,44 @@ export async function finishEnrollment(userId) {
   if (vectors.length === 0) throw new Error("Not enough audio to enroll.");
 
   const dim = vectors[0].length;
-  const avg = new Float32Array(dim);
-  for (const v of vectors) for (let i = 0; i < dim; i++) avg[i] += v[i];
-  for (let i = 0; i < dim; i++) avg[i] /= vectors.length;
-  const finalVec = normalize(avg);
+  const sum = new Float32Array(dim);
+  for (const v of vectors) for (let i = 0; i < dim; i++) sum[i] += v[i];
+
+  // A single enrollment session — even averaged across its own windows — is still just one
+  // sample of "what you sound like right now": one room, one distance from the mic, one moment.
+  // Real testing showed that noise alone was enough to make genuine scores swing from 0.10 to
+  // 0.62 (see classifySpeaker's MATCH_THRESHOLD comment). Averaging across GENUINELY SEPARATE
+  // enrollment sessions (different times, rooms, phone positions) is what actually damps that
+  // down, the same way the wake-word gate's two-pass confirmation damps down noise on the
+  // matching side. Weighted by window count on each side so a big re-enrollment doesn't get
+  // diluted by one tiny earlier one, or vice versa.
+  const existing = loadProfileWithWeight(userId);
+  let totalWeight = vectors.length;
+  const combined = Float32Array.from(sum);
+  if (existing) {
+    for (let i = 0; i < dim; i++) combined[i] += existing.vector[i] * existing.weight;
+    totalWeight += existing.weight;
+  }
+  for (let i = 0; i < dim; i++) combined[i] /= totalWeight;
+  const finalVec = normalize(combined);
 
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(profilePath(userId), JSON.stringify({ embedding: Array.from(finalVec), enrolledAt: new Date().toISOString() }));
+  fs.writeFileSync(profilePath(userId), JSON.stringify({
+    embedding: Array.from(finalVec),
+    enrolledAt: new Date().toISOString(),
+    weight: totalWeight,
+  }));
 
   const seconds = full.length / SAMPLE_RATE;
-  return { seconds, windows: vectors.length };
+  return { seconds, windows: vectors.length, totalWeight };
+}
+
+// Deletes the enrolled profile outright — the escape hatch for "start over clean" rather than
+// folding a bad/atypical session into an otherwise-good averaged profile. Not currently wired to
+// any UI button; call directly (or add one) when a hard reset is actually needed.
+export function resetEnrollment(userId) {
+  const p = profilePath(userId);
+  if (fs.existsSync(p)) fs.unlinkSync(p);
 }
 
 export function cancelEnrollment(userId) {

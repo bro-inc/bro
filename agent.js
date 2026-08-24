@@ -628,32 +628,17 @@ export function setClientIdle(userId) {
   maybeSurfaceNow(userId);
 }
 
-// Short server-side memory of the last couple things a PROACTIVE turn actually said — not the
-// full conversation (that lives client-side, sent fresh with every reactive call, and already
-// carries proactive replies forward into the NEXT reactive turn's own history just fine). The gap
-// this closes is specifically TWO proactive turns in a row with nothing reactive in between: both
-// used to call mainAgentTurn with an empty history, so the second one had zero memory the first had
-// just been said. Confirmed directly as a real UX complaint, by request: two tasks finishing close
-// together came out as "I finished your WhatsApp task" ... "I finished your Target task" with no
-// acknowledgment they were both just mentioned, because there was genuinely nothing telling the
-// model otherwise. Capped short — this is a targeted patch for proactive continuity, not a general
-// history store.
-const recentProactiveHistory = new Map(); // userId -> [{role, content}, ...]
-const RECENT_PROACTIVE_HISTORY_MAX = 4; // ~2 exchanges
-
-function recordProactiveReply(userId, reply) {
-  const hist = recentProactiveHistory.get(userId) ?? [];
-  hist.push({ role: "assistant", content: reply });
-  recentProactiveHistory.set(userId, hist.slice(-RECENT_PROACTIVE_HISTORY_MAX));
-}
-
-// Called once a REACTIVE turn actually happens — the client's own history already carries proactive
-// replies forward from that point on, so this server-side stand-in would just be stale duplicate
-// context past this point (worse: it could resurface as if it were still "the last thing said" long
-// after the conversation moved on). Cleared, not carried forward.
-function clearProactiveHistory(userId) {
-  recentProactiveHistory.delete(userId);
-}
+// Server-side mirror of the FULL conversation, same shape as what the client itself keeps (see
+// ui/conversation/main.js's own `history` — user/assistant text only, no tool-call internals) and
+// normally sent fresh with every reactive "user_message" call. A proactive turn (maybeSurfaceNow)
+// has no client request to source that from — it's server-initiated — so without this it saw
+// nothing before this session started responding to it: no earlier user turns, nothing beyond its
+// own last couple of proactive replies. Kept in sync from mainAgentTurn itself: a reactive call
+// overwrites it with the client's just-sent history (the authoritative copy) plus this turn's own
+// exchange; a proactive call appends its own reply on top, so two proactive turns close together
+// (e.g. two tasks finishing seconds apart) still have memory of each other instead of repeating the
+// first one's framing from scratch. Unbounded, matching the client's own history — see its comment.
+const lastKnownHistory = new Map(); // userId -> [{role, content}, ...]
 
 export function setDnd(userId, on) {
   if (on) dndUsers.add(userId);
@@ -788,10 +773,8 @@ function describePendingItems(items, proactive) {
 // time an item resolves (deliverToTask/finishTask). Only actually does anything if the client last
 // said it was genuinely idle (clientIdle) — otherwise this is a no-op, and the next real idle ping
 // (whenever the person's current exchange actually concludes) is what tries again.
-// `recentProactiveHistory` — not the full conversation (that lives client-side) — is what gives two
-// proactive turns close together (e.g. two tasks finishing a few seconds apart) actual memory of
-// each other, so the second one can say "also, ..." instead of repeating the first one's framing
-// from scratch. See its own comment.
+// `lastKnownHistory` (see its own comment) is what gives this the real conversation — same context
+// a reactive turn would have had — instead of starting from nothing every time.
 async function maybeSurfaceNow(userId) {
   // Only an unmentioned item is a genuine "live notification" worth proactively checking in about
   // — one that's already been mentioned and is just waiting on a resolution doesn't need a fresh
@@ -800,8 +783,7 @@ async function maybeSurfaceNow(userId) {
   if (dndUsers.has(userId)) return;
   if (!clientIdle.has(userId)) return; // not confirmed idle — wait for the next real ping instead of guessing
   clientIdle.delete(userId); // consumed — about to occupy the conversation again
-  const { reply, taskIds } = await mainAgentTurn(userId, recentProactiveHistory.get(userId) ?? [], null);
-  recordProactiveReply(userId, reply);
+  const { reply, taskIds } = await mainAgentTurn(userId, lastKnownHistory.get(userId) ?? [], null);
   notify(userId, "main_reply", { reply, taskIds, proactive: true });
 }
 
@@ -903,11 +885,6 @@ const MAIN_AGENT_TOOLS = [
 // starting in the same tick the abort was meant to land in (a real, if narrow, race) — see
 // runningTasks below, which is what makes THAT case cheap to recover from instead of silent.
 export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal) {
-  // A real reactive turn means the client's OWN history now carries everything forward correctly
-  // (sayAndWait pushes every reply, proactive or reactive, into it) — recentProactiveHistory would
-  // just be stale, duplicate context from here on, so it's dropped rather than carried along.
-  if (message) clearProactiveHistory(userId);
-
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -963,7 +940,8 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   if (running.length) {
     const list = running.map(([id, t]) => `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`).join("\n");
     systemLines.push(
-      `Currently running in the background:\n${list}\nIf what's being said now is actually a correction or new ` +
+      `Currently running:\n${list}\nThis list is for you to steer via tell_task, not to mention — you never need ` +
+      `to tell them what's running in the background. If what's being said now is actually a correction or new ` +
       `instruction for one of these (e.g. they just asked for pizza and immediately said they meant sushi), call ` +
       `tell_task with that task's id rather than starting a new, separate task or ignoring it.`
     );
@@ -1066,6 +1044,19 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // the reply itself happens to be worded (more reliable than just checking for a trailing "?" —
   // see project.md).
   const openItemPending = (pendingItems.get(userId) ?? []).some((i) => i.needsResolution);
+
+  // Keep lastKnownHistory (see its own comment) in sync so the next PROACTIVE turn — which has no
+  // client request to draw context from — still sees the real conversation. A reactive call
+  // overwrites it with the client's just-sent history (the authoritative copy — this turn's `history`
+  // arg) plus this turn's own exchange; a proactive call's `history` arg already *is* the stored
+  // mirror, so this just appends its own reply on top.
+  lastKnownHistory.set(
+    userId,
+    message
+      ? [...(Array.isArray(history) ? history : []), { role: "user", content: message }, { role: "assistant", content: reply }]
+      : [...(Array.isArray(history) ? history : []), { role: "assistant", content: reply }]
+  );
+
   return { reply, taskIds, openItemPending };
 }
 

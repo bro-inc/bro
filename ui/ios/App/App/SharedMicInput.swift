@@ -58,6 +58,21 @@ final class SharedMicInput {
     try session.setActive(true)
 
     let inputNode = engine.inputNode
+    // .voiceChat session mode alone does NOT turn on iOS's actual voice-processing DSP chain
+    // (AEC + AGC + noise suppression) — that's a separate opt-in on the engine's input node, and
+    // this file never had it (confirmed: previously not set anywhere in this codebase). Real
+    // testing this whole session showed genuine-voice classify scores swinging surprisingly
+    // widely (as low as ~0.10, as high as ~0.62, for the SAME person) — background noise and
+    // inconsistent capture volume are a very plausible chunk of that, and this is the direct,
+    // purpose-built fix for exactly that, not another threshold/window tweak. Best-effort: caught
+    // rather than thrown, since losing noise suppression is a quality regression, not a reason to
+    // break the mic entirely (unlike every other failure in this function, which does propagate).
+    // Must happen before reading inputFormat below — enabling it can change the node's format.
+    do {
+      try inputNode.setVoiceProcessingEnabled(true)
+    } catch {
+      NSLog("[SharedMicInput] voice processing (noise suppression/AGC) unavailable, continuing without it: \(error)")
+    }
     let inputFormat = inputNode.outputFormat(forBus: 0)
     guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true) else {
       throw NSError(domain: "SharedMicInput", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono target audio format"])

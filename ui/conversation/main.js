@@ -1,16 +1,20 @@
 // Continuous voice conversation: press "Start conversation" once, then just talk. Each time you
 // stop talking, Deepgram's own speech_final (server.js's /stt asks for endpointing=500 — see
-// server.js's comment on that) tells us the turn MIGHT be over, we speculatively kick off
-// /chat-test right then — but the mic stays open. If more speech shows up before that reply comes
-// back, the reply is discarded (its /chat-test request is aborted outright) and the new words get
-// folded onto the growing sentence instead, re-triggering the same speculative check on the next
-// pause. Only once a reply comes back with nothing new said in the meantime does it actually get
-// spoken and the turn close out. This is what makes reacting to speech_final (noisier, but lower
-// latency, than the separate UtteranceEnd message — see below) safe to use directly: a false
-// "they're done" doesn't cut anyone off, it just gets silently thrown away and re-tried. No
-// push-to-talk, no tasks/tools/communicator — just notice when the person stops talking, and
-// respond back. Wake word (see the on-device pipeline further down) and turn-taking (see
-// pendingQuestion/NOT_FOR_ME below) are layered on top of this same core loop, not a rewrite of it.
+// server.js's comment on that) tells us the turn MIGHT be over, we speculatively kick off a
+// checkpoint right then — but the mic stays open. If more speech shows up before it's dispatched,
+// the newer checkpoint supersedes it and the words fold onto the growing sentence instead. No
+// push-to-talk — just notice when the person stops talking, and respond back.
+//
+// Every committed utterance goes to the main agent (sendToMainAgent, "user_message" over /bridge)
+// — it's the one that reasons over the whole conversation and decides everything: just reply,
+// start a background task (run_task), or resolve/redirect one already running (tell_task). There's
+// no more client-side judgment of "is this even for me" against one fixed pending-question string
+// — that folds into the same server-side call now (directednessCheckNeeded), and a NOT_FOR_ME
+// reply just means stay silent. A task's own questions and results arrive independently
+// (handleBridgeMessage's "main_reply", proactive: true) whenever the main agent decides to surface
+// them — see agent.js/project.md for the full reasoning. Wake word (see the on-device pipeline
+// further down) and this same core loop are what open every turn; nothing about the turn-taking
+// mechanics below changed for any of this.
 // Deliberately using speech_final directly rather than the separate UtteranceEnd message (an
 // earlier version of this file used UtteranceEnd, same choice ui/wakeword-test's checkPause makes)
 // — trying the simpler, lower-latency signal on purpose. speech_final can fire on a quick
@@ -30,9 +34,19 @@ const resetBtn = document.getElementById("resetBtn");
 const statusEl = document.getElementById("status");
 const turnsEl = document.getElementById("turns");
 const logEl = document.getElementById("log");
+const walletStubEl = document.getElementById("walletStub");
+const walletStubPayloadEl = document.getElementById("walletStubPayload");
+const walletStubCancelBtn = document.getElementById("walletStubCancel");
 
-function setStatus(text) {
+// `state` drives #status's color/animation (see index.html's CSS) — per request, "a task is
+// running" vs "back to listening" need to be visually unmistakable, not just different wording.
+// One state per call site below; "working" (a real task dispatched, nothing is being listened to
+// right now) is deliberately the loudest — solid orange, pulsing — since that's the one state
+// where staying silent/off-mic is correct and you need to be able to tell that's what's happening
+// at a glance, not accidentally think it's just stuck.
+function setStatus(text, state = "idle") {
   statusEl.textContent = text;
+  statusEl.dataset.state = state;
 }
 
 function log(msg) {
@@ -91,18 +105,103 @@ let history = []; // [{role, content}, ...] — matches agent.js's plainChat
 // --- Turn-taking: is a given utterance even addressed to the assistant? ---
 // Real transcription only ever runs for two kinds of turn: right after the wake word fires (see
 // onWakeTriggered below — always addressed to the assistant, no gating needed at all), or inside a
-// short window right after the assistant's own last reply read as a question (gated here via
-// pendingQuestion/NOT_FOR_ME, since there was no wake word to confirm THIS turn is addressed to
-// it). NOT_FOR_ME must match agent.js's exported sentinel of the same name exactly.
+// short window right after the assistant's own last reply left something open (pendingQuestion),
+// since there was no wake word to confirm THIS turn is addressed to it. The actual judgment call
+// (is this genuinely directed at the assistant) is made server-side now, inside the same
+// mainAgentTurn call that decides everything else — see sendToMainAgent's directednessCheckNeeded
+// and handleBridgeMessage's NOT_FOR_ME check below. NOT_FOR_ME must match agent.js's exported
+// sentinel of the same name exactly.
 const ANSWER_WINDOW_MS = 20000; // how long "the assistant just asked something" stays eligible for a no-wake-word reply
 const COMMAND_TIMEOUT_MS = 8000; // how long a post-wake-word turn waits for you to actually say something before giving up and re-arming the wake word
 const NOT_FOR_ME = "NOT_FOR_ME";
-let pendingQuestion = null; // the assistant's own last reply, IF it ended in "?" — null means no open question
+let pendingQuestion = null; // the assistant's own last reply, IF it left something open (ends in "?", or a task's own item is still pending) — null means no open question
 let pendingQuestionAt = 0; // performance.now() when pendingQuestion was set — window is measured from here
+
+// --- Real task execution, over the same /bridge socket bridge.js/server.js already use for the
+// native (iOS/Android) app — see project.md. Every judged, directed utterance goes to the main
+// agent (sendToMainAgent, "user_message") — it reasons over the whole conversation and decides for
+// itself: just reply, delegate to a background task (run_task), or relay something to a task
+// that's already running/waiting (tell_task). The client never routes an answer to a specific
+// task itself anymore — no more matching against one fixed "pending question" string; the SERVER
+// figures out what a reply means and what it resolves. The reply always comes back as
+// "main_reply" and is what actually gets spoken.
+let bridgeSocket = null;
+
+// A server-pushed message that speaks unprompted (a proactive main_reply, or a wallet_*
+// announcement) held back because the user was actively mid-turn when it arrived — "we don't want
+// to cut them off if they're speaking to us." Only one slot: at most one such message is ever
+// waiting (task questions are already serialized server-side, one open at a time), delivered the
+// instant the current turn actually ends (see armNextTurn). `userTurnActive` is true from when
+// real listening starts (a wake-word command, or an answer-window turn) until it commits or gives
+// up — see listenOneTurn/handleCheckpoint.
+let userTurnActive = false;
+// True for the entire duration audio is actually playing — set in sayAndWait, not just at commit
+// time. Confirmed directly as a real bug, by request: `userTurnActive` used to be the ONLY guard
+// here, and it flips false the instant a turn COMMITS (mic closes) — well before the reply
+// actually finishes being spoken, which for a long reply can be many more seconds of real TTS
+// playback. A second, unrelated proactive push (a different task's own checkpoint) landing in
+// that gap sailed straight through the `!userTurnActive` check and started speaking immediately,
+// audibly overlapping the first reply's still-playing audio. Both flags have to be clear before an
+// unprompted message is allowed to speak.
+let assistantSpeaking = false;
+let pendingProactive = null;
+const UNPROMPTED_TYPES = new Set(["wallet_pick_card", "wallet_pick_login", "wallet_collect_card", "wallet_collect_identity"]);
+
+// A checkpoint (handleCheckpoint, below) registers its own entry here, keyed by the id it sent
+// with its "user_message" — the mic stays open while this is in flight (speculative, same trick
+// /chat-test's judgment call always used); `callback` IS the actual commit point for that
+// checkpoint's turn, invoked only once/if its reply wins (see cancelInFlightMainAgentCall for what
+// happens if a newer checkpoint supersedes it first). `bubbleEl` is that checkpoint's own frozen
+// user bubble — kept here specifically so cancellation can fade it immediately (see below) rather
+// than depending on `callback` ever running, which it won't if the cancel actually succeeds. A
+// "main_reply"/"main_reply_error" carrying an `id` always means "reactive, tied to a specific
+// checkpoint" and routes here instead of through handleBridgeMessage — one without an `id` is
+// always proactive (server-initiated) and goes through the normal path below.
+const pendingMainAgentCallbacks = new Map(); // id -> { bubbleEl, callback(msg) }
+
+// Cancels whatever checkpoint is currently in flight — sent both when a NEWER checkpoint is about
+// to supersede it, and when the whole turn gives up/ends. Tells the server to abort the underlying
+// LLM call (see server.js/mainAgentTurn's own comment on why aborting before it returns is what
+// keeps this safe — no tool call ever dispatches for a cancelled call) and drops the local entry so
+// an unlikely late reply, if the abort loses that race, is silently ignored rather than acted on.
+//
+// Fades the bubble HERE, synchronously, rather than leaving that to `callback` — confirmed
+// directly as a real bug, by request: once triggering on every is_final (not just speech_final)
+// made supersession routine (a normal continued thought supersedes itself every phrase), several
+// "committed"-looking, never-faded bubbles piled up for what was really one continuous thought
+// with brief pauses in it. That's because `callback`'s own fade-on-supersede branch only runs if a
+// reply actually arrives for a cancelled id — which it usually won't, since the whole point of
+// cancelling is to abort the call before it ever returns. Fading right here, the instant a
+// checkpoint is known to be superseded, doesn't depend on that.
+function cancelInFlightMainAgentCall(id) {
+  if (!id) return;
+  const entry = pendingMainAgentCallbacks.get(id);
+  pendingMainAgentCallbacks.delete(id);
+  if (entry?.bubbleEl) discardBubble(entry.bubbleEl, "superseded — you kept talking");
+  if (bridgeSocket?.readyState === WebSocket.OPEN) bridgeSocket.send(JSON.stringify({ type: "cancel_user_message", id }));
+}
+
+function routeBridgeMessage(msg) {
+  if ((msg.type === "main_reply" || msg.type === "main_reply_error") && msg.id) {
+    const entry = pendingMainAgentCallbacks.get(msg.id);
+    if (entry) entry.callback(msg);
+    else log(`[bridge] reply for ${msg.id} arrived after it was already cancelled/superseded — ignored`);
+    return;
+  }
+  const isUnprompted = msg.proactive || UNPROMPTED_TYPES.has(msg.type);
+  if (isUnprompted && (userTurnActive || assistantSpeaking)) {
+    pendingProactive = msg;
+    log(`[defer] ${userTurnActive ? "user is mid-turn" : "assistant is still speaking"} — holding ${msg.type} until it ends`);
+    return;
+  }
+  handleBridgeMessage(msg).catch((e) => console.error(`[bridge] handling "${msg.type}" failed: ${e.stack || e}`));
+}
 
 resetBtn.addEventListener("click", () => {
   history = [];
   pendingQuestion = null;
+  pendingProactive = null;
+  pendingMainAgentCallbacks.clear();
   turnsEl.innerHTML = "";
   if (logEl) logEl.textContent = "";
   console.log("[reset] conversation cleared");
@@ -113,6 +212,167 @@ async function getDevToken() {
   if (!res.ok) throw new Error(`/auth/dev -> ${res.status} (is ALLOW_DEV_LOGIN=1 set on that server?)`);
   const { sessionToken: token } = await res.json();
   return token;
+}
+
+// --- Real task execution over /bridge — the same WebSocket bridge.js/server.js already use for
+// the native app (ui/ios's app.js). Opened once at conversation start, alongside the mic, and left
+// open for the whole session — server.js re-resolves whichever connection is currently live
+// (getSocket) when a task result is ready, so this doesn't need to handle reconnect-and-resume
+// itself for this to work; a dropped/reopened connection just re-registers via setSocket().
+function connectBridge() {
+  const wsBase = apiBase.replace(/^http/, "ws");
+  bridgeSocket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
+  bridgeSocket.addEventListener("open", () => log("[bridge] connected"));
+  bridgeSocket.addEventListener("close", () => log("[bridge] disconnected"));
+  bridgeSocket.addEventListener("error", () => console.error("[bridge] socket error"));
+  bridgeSocket.addEventListener("message", (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    routeBridgeMessage(msg);
+  });
+}
+
+// Speaks `text` and waits for playback to finish, for lines that come from the task/bridge side
+// (questions, results, wallet announcements) rather than from a checkpoint's own /chat-test reply
+// — reuses the same speak() the checkpoint-commit path uses, just with no supersede/abort signal
+// (nothing here ever gets raced against a newer checkpoint the way a spoken chat reply can) and an
+// onReadyToPlay that always says yes immediately.
+async function sayAndWait(text) {
+  // The actual reply text, not just a length — diag.log's /tts dispatch line only ever logged
+  // textLen, never the content itself, which made a real bug report ("did it really say X") on
+  // this exact turn-taking logic impossible to confirm from the log alone. This is the one place
+  // every spoken reply passes through, reactive or proactive, so logging it here covers all of them.
+  log(`[assistant] "${text}"`);
+  addTurn("assistant", text);
+  history.push({ role: "assistant", content: text });
+  // Set for the FULL duration of playback, not just up to commit — see assistantSpeaking's own
+  // comment for the real bug this fixes (a second, unrelated proactive push audibly overlapping
+  // this reply's still-playing audio). try/finally so a TTS failure still clears it.
+  assistantSpeaking = true;
+  try {
+    await speak(text, undefined, () => true, () => setStatus("🔊 speaking…", "speaking"));
+  } catch (e) {
+    console.error(`[bridge] TTS failed for "${text}": ${e}`);
+  } finally {
+    assistantSpeaking = false;
+  }
+}
+
+// Sends a judged utterance to the main agent (mainAgentTurn, agent.js) — it reasons over the whole
+// conversation and decides for itself: just reply, delegate to a new background task (run_task),
+// or relay something to a task already running (tell_task). The reply always comes back as
+// "main_reply", generally fast (it never blocks on a spawned task), so status starts at
+// "thinking…" here the same as plain conversation always felt, not the louder "working" state —
+// that's reserved for server.js's task_working ping. `history` is this file's own `{role,
+// content}` array (matches plainChat's shape), snapshotted here as-is — NOT pushed onto until this
+// exact call actually commits (see handleCheckpoint's callback). Confirmed directly as a real bug,
+// by request: pushing here unconditionally meant every superseded speculative call (one per
+// speech_final of a single still-forming thought — routine under this design, not an edge case)
+// left its own stale, truncated duplicate behind in `history` forever, since cancelling the network
+// call never undid the push. A single multi-clause utterance could leave four or five
+// near-identical fragments stacked back to back with no assistant reply between them — exactly the
+// kind of malformed context that can make a model lose track of what it's actually being asked.
+// `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word (a
+// wake-word command is already unambiguous) — tells the main agent it's allowed to judge this as
+// not-for-it and reply with NOT_FOR_ME rather than always answering. `id` is the checkpoint's own
+// generated id (see handleCheckpoint) — echoed back on the reply so routeBridgeMessage knows which
+// pending callback to invoke, and passed to cancelInFlightMainAgentCall if a newer checkpoint
+// supersedes this one before it replies.
+function sendToMainAgent(text, directednessCheckNeeded, id) {
+  log(`[bridge] sending to main agent (${id}): "${text}"`);
+  const historySnapshot = history.slice();
+  setStatus("thinking…", "thinking");
+  bridgeSocket.send(JSON.stringify({ type: "user_message", id, text, history: historySnapshot, directednessCheckNeeded }));
+}
+
+function resolveBridgeRequest(id, payload) {
+  log(`[bridge] resolving ${id} with ${JSON.stringify(payload)}`);
+  bridgeSocket.send(JSON.stringify({ id, payload }));
+  setStatus("thinking…", "thinking");
+}
+
+// Fixed phrasing per request ("one task at a time" — no need for anything fancier yet). The real
+// picker sheet already exists in ui/ios's app.js and is out of scope for this pass (see
+// project.md) — web gets a stub (#walletStub) instead, a manual "Cancel" to resolve it while
+// testing locally, since the actual pick has to stay a real on-device tap either way (that's the
+// whole reason it's off the voice path at all: the sensitive value only ever decrypts on a tap).
+const WALLET_ANNOUNCEMENTS = {
+  wallet_pick_card: "Hey, check your app and pick a card.",
+  wallet_pick_login: "Hey, check your app and pick a login.",
+  wallet_collect_card: "Hey, check your app to add a new card.",
+  wallet_collect_identity: "Hey, check your app to add a new login.",
+};
+
+// The actual handling of a main agent reply — factored out so both paths that can receive one
+// share it: a proactive, unprompted push (handleBridgeMessage below — a task's question/result or
+// a 5-min idle reminder, see agent.js) and a REACTIVE reply to something just said, which now
+// arrives asynchronously via pendingMainAgentCallbacks (see handleCheckpoint) rather than through
+// this function directly, since committing the turn (stopping the mic) has to happen first and is
+// specific to that one checkpoint's own closure.
+async function handleMainReplyMessage(msg) {
+  if (msg.type === "main_reply_error") {
+    await sayAndWait(`Something went wrong: ${msg.error}`);
+    // Same "stay listening after ANY reply" rule as a normal one below — an error is still a
+    // finished exchange, no reason to require the wake word again right after it.
+    pendingQuestion = msg.error || "…";
+    pendingQuestionAt = performance.now();
+    armNextTurn();
+    return;
+  }
+  if (msg.reply?.trim() === NOT_FOR_ME) {
+    // Not directed at the assistant — stay silent, leave pendingQuestion/pendingQuestionAt exactly
+    // as they were so a real answer arriving in a later checkpoint (still inside the original
+    // window) gets a fair shot.
+    log(`[turntaking] main agent judged this wasn't directed at it — staying silent`);
+    armNextTurn();
+    return;
+  }
+  await sayAndWait(msg.reply || "…");
+  // Stay listening for ANSWER_WINDOW_MS after ANY reply now — not just ones that happen to end in
+  // "?" or leave a task item open (openItemPending). A natural back-and-forth doesn't require
+  // literally being asked something to keep going; per request, always give a real window to
+  // reply without needing the wake word again. `pendingQuestionAt` is set right here, after
+  // sayAndWait's own `await` — i.e. once playback has actually finished, not from whenever the
+  // reply text arrived or started playing (sayAndWait already blocks on full TTS playback).
+  pendingQuestion = msg.reply || "…";
+  pendingQuestionAt = performance.now();
+  log(`[turntaking] answer window opened for ${ANSWER_WINDOW_MS / 1000}s — playback finished, now listening without needing the wake word`);
+  armNextTurn();
+}
+
+async function handleBridgeMessage(msg) {
+  // Pushed once by a task's own runTask the first time it actually calls a real browser tool —
+  // purely informational, never held back: it doesn't speak or open a turn, so there's nothing to
+  // defer even while the user's mid-conversation about something else.
+  if (msg.type === "task_working") {
+    setStatus("🟠 a task is working in the background…", "working");
+    return;
+  }
+
+  // Only ever a PROACTIVE main_reply/main_reply_error reaches here (no `id`) — a reactive one
+  // (answering something just said) is intercepted in routeBridgeMessage and handled by the
+  // checkpoint's own callback instead, since committing the turn has to happen first. See
+  // handleCheckpoint/pendingMainAgentCallbacks.
+  if (msg.type === "main_reply" || msg.type === "main_reply_error") {
+    await handleMainReplyMessage(msg);
+    return;
+  }
+
+  if (msg.type in WALLET_ANNOUNCEMENTS) {
+    await sayAndWait(WALLET_ANNOUNCEMENTS[msg.type]);
+    walletStubPayloadEl.textContent = JSON.stringify(msg, null, 2);
+    walletStubEl.classList.add("visible");
+    walletStubCancelBtn.onclick = () => {
+      walletStubEl.classList.remove("visible");
+      resolveBridgeRequest(msg.id, { cancelled: true });
+    };
+    // Deliberately NOT opening an answer-window turn — resolving this one happens via the app/stub
+    // tap, not speech (see WALLET_ANNOUNCEMENTS' own comment for why).
+    armNextTurn();
+    return;
+  }
+
+  log(`[bridge] unhandled message type: ${msg.type}`);
 }
 
 // --- Conversation loop state ---
@@ -146,7 +406,7 @@ toggleBtn.addEventListener("click", () => {
   if (live) stopConversation();
   else startConversation().catch((e) => {
     console.error(e);
-    setStatus(`error: ${e.message}`);
+    setStatus(`error: ${e.message}`, "error");
     live = false;
     toggleBtn.textContent = "Start conversation";
     toggleBtn.classList.remove("live");
@@ -160,6 +420,7 @@ async function startConversation() {
     sessionToken = await getDevToken();
   }
   micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  connectBridge();
 
   live = true;
   toggleBtn.textContent = "Stop conversation";
@@ -170,10 +431,16 @@ async function startConversation() {
 function stopConversation() {
   live = false;
   pendingQuestion = null;
+  pendingProactive = null;
+  pendingMainAgentCallbacks.clear();
+  userTurnActive = false;
+  assistantSpeaking = false;
   turnGen++; // any in-flight turn's handlers are now stale — live:false already stops reconnect, this just makes it explicit
   toggleBtn.textContent = "Start conversation";
   toggleBtn.classList.remove("live");
-  setStatus("stopped");
+  setStatus("stopped", "idle");
+  if (bridgeSocket?.readyState === WebSocket.OPEN) bridgeSocket.close();
+  bridgeSocket = null;
   if (sttSocket?.readyState === WebSocket.OPEN) sttSocket.close();
   if (mediaRecorder?.state === "recording") mediaRecorder.stop();
   micStream?.getTracks().forEach((t) => t.stop());
@@ -202,6 +469,7 @@ function listenOneTurn() {
   transcript = "";
   turnEnding = false;
   lastWordEndSec = 0;
+  userTurnActive = true; // real listening is starting — a proactive server push arriving now defers until this turn ends (see routeBridgeMessage); cleared the moment this turn actually commits or gives up
 
   // Captured ONCE, right now, rather than read live off the `pendingQuestion` global throughout
   // this turn: this is what tells handleCheckpoint's gate below whether this turn was opened as an
@@ -213,7 +481,7 @@ function listenOneTurn() {
   const timeoutMs = answerWindowQuestion
     ? Math.max(1000, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt))
     : COMMAND_TIMEOUT_MS;
-  setStatus(answerWindowQuestion ? "listening for an answer…" : "listening…");
+  setStatus(answerWindowQuestion ? "🎤 listening for an answer…" : "🎤 listening…", "listening");
 
   const wsBase = apiBase.replace(/^http/, "ws");
   const socket = new WebSocket(`${wsBase}/stt?token=${encodeURIComponent(sessionToken)}`);
@@ -221,7 +489,7 @@ function listenOneTurn() {
 
   let recorder = null;
   let checkpointGen = 0; // bumped on every speech_final within this one turn — see handleCheckpoint
-  let chatAbortController = null; // aborts a still-in-flight /chat-test call superseded by more speech
+  let inFlightMessageId = null; // id of the checkpoint currently awaiting a main-agent reply — see cancelInFlightMainAgentCall
   let lastCheckpointedText = ""; // guards against a spurious duplicate speech_final — see handleCheckpoint
 
   // Gives up and drops back to on-device wake-word listening if nothing NEW gets said within `ms`
@@ -240,10 +508,29 @@ function listenOneTurn() {
     const myTimerGen = checkpointGen;
     silenceTimer = setTimeout(() => {
       if (checkpointGen !== myTimerGen || turnEnding || myGen !== turnGen) return;
+
+      // Confirmed directly as a real bug, by request: Deepgram can finalize a real, correct
+      // segment (is_final=true, e.g. "Hey. What's up?") and then never send speech_final at all —
+      // background noise right after apparently breaks its own endpointing, trailing into empty
+      // alt="" until this timer fires. `transcript` already has that finalized content sitting in
+      // it (accumulated on every is_final, not just speech_final — see the STT message handler
+      // above), even though no checkpoint ever ran for it since nothing here reacts to anything but
+      // speech_final. The OLD behavior discarded that perfectly good, already-confirmed transcript
+      // as if nothing had been said at all. Treat leftover content as the real checkpoint instead —
+      // same commit path as a normal one, just triggered by "gave up waiting for speech_final" that
+      // has something to act on, rather than by speech_final itself.
+      const leftover = transcript.slice(consideredStart).trim();
+      if (leftover) {
+        log(`[turntaking] nothing NEW said within ${Math.round(ms / 1000)}s, but "${leftover}" was already captured — using it instead of discarding`);
+        handleCheckpoint(performance.now());
+        return;
+      }
+
       log(`[turntaking] nothing new said within ${Math.round(ms / 1000)}s — giving up, back to wake-word listening`);
       discardBubble(liveUserBubbleEl, "gave up — nothing more was said"); // any partial mumble that never became a real checkpoint — thrown away too
       turnGen++; // invalidate this turn so its own "close" handler doesn't also try to reconnect it
       pendingQuestion = null;
+      userTurnActive = false; // no commit happened, but the mic's about to close either way — safe for a deferred proactive message to speak now
       if (recorder?.state === "recording") recorder.stop();
       if (socket.readyState === WebSocket.OPEN) socket.close();
       armNextTurn();
@@ -259,19 +546,18 @@ function listenOneTurn() {
   // for whatever's said next. So each checkpoint ends up with its own distinct bubble showing
   // exactly the new text that attempt added — not the full cumulative text sent to the model (that
   // would just repeat everything every bubble), the delta since the last one. Per request: a
-  // checkpoint that gets thrown away (superseded, judged NOT_FOR_ME, or the turn gives up on
-  // silence) fades that specific bubble's opacity (the `.discarded` class, see index.html) rather
-  // than just silently vanishing — so what actually happened is visible, not just inferred from
-  // the log.
+  // checkpoint that gets thrown away (superseded, or the turn gives up on silence) fades that
+  // specific bubble's opacity (the `.discarded` class, see index.html) rather than just silently
+  // vanishing — so what actually happened is visible, not just inferred from the log. A
+  // NOT_FOR_ME judgment is no longer decided here at all (see mainAgentTurn, agent.js) — the
+  // committed bubble just stays solid either way; nothing fades it after the fact right now.
   let segmentStart = 0;
   // Offset into `transcript` marking where the text actually SENT to the model starts — separate
-  // from segmentStart (which is purely a bubble-display concern). Normally stays at 0 all turn, so
-  // every checkpoint sends the full growing transcript (the fold-in scheme this file is built
-  // around). The one exception: a NOT_FOR_ME judgment (see handleCheckpoint) advances this past
-  // whatever was just rejected. Confirmed directly as a real bug, by request: without this, text
-  // already judged "not directed at the assistant" (e.g. a tangent to someone else in the room)
-  // stayed glued to the front of `transcript` forever, so a later, genuinely-new thing you said
-  // still got sent to the model concatenated with that old, irrelevant tangent.
+  // from segmentStart (which is purely a bubble-display concern). Always 0 now — every checkpoint
+  // sends the full growing transcript. Used to also advance past a NOT_FOR_ME-rejected utterance
+  // when that judgment happened client-side, pre-commit; that whole gate moved server-side (see
+  // mainAgentTurn), so there's nothing left to advance past here — kept as a variable rather than
+  // inlining 0 everywhere it's read, in case a client-side pre-commit gate comes back later.
   let consideredStart = 0;
   let liveUserBubbleEl = null;
   function renderUserBubble(interimText) {
@@ -362,6 +648,25 @@ function listenOneTurn() {
 
     const alt = msg.channel?.alternatives?.[0]?.transcript;
     if (alt) {
+      // Any real transcript chunk — finalized or still-interim — is a live sign the person is
+      // still actively talking, so the giveup timer resets here too, not just inside
+      // handleCheckpoint (which only ever runs on a full speech_final, i.e. a real pause).
+      // Confirmed directly as a real bug, by request: without this, one continuous sentence
+      // longer than the giveup window (8s for a command, e.g.) with no natural pause in it got cut
+      // off mid-thought — the timer had no way to know they were still speaking through it, since
+      // nothing reset it until they actually paused.
+      //
+      // Guarded on `!inFlightMessageId` — this is a SECOND real bug the first fix introduced,
+      // confirmed directly, by request: once a checkpoint has actually been dispatched and is just
+      // waiting on the main agent's reply (which can legitimately take several seconds, especially
+      // under load), a late/trailing Deepgram message for content already sent (Deepgram doesn't
+      // always go perfectly quiet right after speech_final) re-armed a FRESH giveup window that had
+      // nothing to do with silence anymore — and it fired while a real reply was still in flight,
+      // killing a turn that was never actually abandoned. The giveup timer's whole job is "did the
+      // user ever start/keep talking" — once a checkpoint is in flight, that question is already
+      // answered (yes), so nothing here should touch the timer until it's cleared again (a newer
+      // checkpoint superseding this one, right below, or the reply itself arriving).
+      if (!turnEnding && !inFlightMessageId) armGiveupTimer(timeoutMs);
       if (msg.is_final) {
         transcript = transcript ? `${transcript} ${alt}` : alt;
         renderUserBubble("");
@@ -375,20 +680,24 @@ function listenOneTurn() {
         // text exists to send yet), it just invalidates whatever's currently in flight so it
         // discards cleanly whenever it does resolve. The real new checkpoint still only fires once
         // this interim word actually finalizes and its own speech_final arrives.
-        if (!turnEnding && chatAbortController) {
-          chatAbortController.abort();
+        if (!turnEnding && inFlightMessageId) {
+          cancelInFlightMainAgentCall(inFlightMessageId);
+          inFlightMessageId = null;
           checkpointGen++;
         }
         renderUserBubble(alt);
       }
     }
 
-    // speech_final (only ever set on a Results message, and implies is_final) is Deepgram's OWN
-    // endpointing-based "this thought MIGHT be done" signal — reacting to it directly instead of
-    // waiting for the separate UtteranceEnd message, for lower latency. It's noisier than
-    // UtteranceEnd (can fire on a quick word-boundary pause or background noise), which is exactly
-    // why this doesn't commit to anything yet — see handleCheckpoint below.
-    if (msg.speech_final) {
+    // TESTING: triggering on is_final directly instead of waiting for speech_final — per request,
+    // to see whether is_final alone already captures whole thoughts reliably enough in practice.
+    // is_final fires more often (every locked-in chunk, not just a real endpointing-detected
+    // pause), but the existing speculative-commit/supersede machinery in handleCheckpoint already
+    // makes extra, premature attempts harmless — each one just gets cancelled the instant more
+    // speech arrives, same as it already handles a noisy speech_final. The tradeoff if this stays:
+    // more LLM calls fired (most immediately superseded/discarded) than the speech_final-gated
+    // version. If this doesn't feel right in practice, revert to `if (msg.speech_final)`.
+    if (msg.is_final) {
       handleCheckpoint(performance.now());
     }
   });
@@ -461,170 +770,73 @@ function listenOneTurn() {
     segmentStart = transcript.length; // an ABSOLUTE position in transcript — NOT text.length, since text is sliced from consideredStart and so isn't transcript-relative once consideredStart has moved
     liveUserBubbleEl = null;
 
-    if (chatAbortController) chatAbortController.abort(); // supersede any earlier still-in-flight attempt
+    if (inFlightMessageId) cancelInFlightMainAgentCall(inFlightMessageId); // supersede any earlier still-in-flight attempt
     const myCheckpoint = ++checkpointGen;
-    const myController = new AbortController();
-    chatAbortController = myController;
+    const myId = crypto.randomUUID();
+    inFlightMessageId = myId;
 
     // The actual "notices when I stop talking" latency: estimated wall-clock time of the last word
     // (turnStartAt + Deepgram's own audio-relative last_word_end) vs. when speech_final actually
     // arrived. This is mostly server.js's configured endpointing=500 (Deepgram won't finalize
-    // before ~500ms of silence) plus real network/processing overhead on top. Only meaningful (and
-    // only logged) for whichever checkpoint actually ends up committing below.
-    const estimatedLastWordAt = turnStartAt + lastWordEndSec * 1000;
-    const silenceWaitMs = Math.round(turnEndAt - estimatedLastWordAt);
+    // before ~500ms of silence) plus real network/processing overhead on top. Diagnostics only —
+    // no chat/TTS-stage timing to add it to anymore now that a real task's own timing (which can
+    // legitimately take a long time) isn't something to lump into one latency number.
+    const silenceWaitMs = Math.round(turnEndAt - (turnStartAt + lastWordEndSec * 1000));
+    log(`[latency] silence-wait: ${silenceWaitMs}ms`); // diagnostics only
 
-    setStatus(checkpointGen > 1 ? "thinking… (still listening)" : "thinking…");
+    setStatus(checkpointGen > 1 ? "thinking… (still listening)" : "thinking…", "thinking");
 
-    let reply, chatMs, serverMs;
-    const t0 = performance.now();
-    log(`[chat][diag] dispatching /chat-test, historyEntries=${history.length}, messageLen=${text.length}`); // diagnostics only
-    try {
-      const res = await fetch(`${apiBase}/chat-test`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: sessionToken, message: text, history, pendingQuestion: answerWindowQuestion }),
-        signal: myController.signal,
-      });
-      log(`[chat][diag] /chat-test response headers received, ${Math.round(performance.now() - t0)}ms since dispatch`); // diagnostics only — before the body is even read
-      if (!res.ok) throw new Error(`/chat-test -> ${res.status}`);
-      const data = await res.json();
-      reply = data.reply;
-      serverMs = data.ms; // model-only time reported by the server, excludes network round trip
-      chatMs = Math.round(performance.now() - t0);
-    } catch (e) {
-      if (e.name === "AbortError") { discardBubble(myBubbleEl, "superseded — you kept talking"); return; } // a newer checkpoint has already taken over
-      console.error(`[chat] failed: ${e}`);
-      discardBubble(myBubbleEl, "chat request failed");
-      if (myCheckpoint === checkpointGen) setStatus("chat failed");
-      return;
-    }
-
-    // Reply came back clean, but did the person keep talking WHILE we were waiting on it? If a
-    // newer checkpoint has already started, this reply answers a sentence that's no longer
-    // complete — discard it silently and let the newer attempt (already in flight, or about to be
-    // triggered by the next speech_final) handle the real, fuller sentence instead.
-    if (myCheckpoint !== checkpointGen) {
-      log(`[chat] reply arrived but more was said in the meantime — discarded, folded into the growing sentence`);
-      discardBubble(myBubbleEl, "superseded — you kept talking");
-      return;
-    }
-    // Rarer edge case: the STT socket itself died and reconnected (see the "close" handler above)
-    // while this checkpoint's /chat-test call was still in flight — that reconnect starts an
-    // entirely new turn with its own checkpointGen, so the check above wouldn't catch it. myGen
-    // pins this checkpoint to the turn it actually belongs to.
-    if (myGen !== turnGen) { discardBubble(myBubbleEl, "turn ended before this resolved"); return; }
-
-    // The model itself judged this wasn't actually an answer to answerWindowQuestion (only
-    // possible for an answer-window turn, see the turn-taking gate at the top of listenOneTurn) —
-    // discard silently: no reply spoken, no history entry. pendingQuestion/pendingQuestionAt are
-    // left untouched, so a real answer arriving in a later checkpoint (still inside the window)
-    // gets a fair shot. Status + a fresh giveup timer are re-armed here — confirmed directly as a
-    // real bug, by request: without this, status stays stuck on "thinking… (still listening)"
-    // forever after a discard (the ORIGINAL giveup timer was already cleared above, since real
-    // speech did happen — it just wasn't judged an answer), with nothing left to ever recover the
-    // turn, even with zero interim text ever having shown on screen.
-    if (answerWindowQuestion && reply.trim() === NOT_FOR_ME) {
-      log(`[turntaking] model judged this wasn't an answer to "${answerWindowQuestion}" — ignored: "${text}"`);
-      discardBubble(myBubbleEl, "not directed at the assistant");
-      // Everything up through this rejected utterance is done being considered — advance past it so
-      // it doesn't stay glued to the front of whatever gets sent for a LATER, genuinely new thing
-      // you say. Read fresh here (not from `text`/dispatch time) so anything that accumulated WHILE
-      // this judgment was in flight — presumably more of the same rejected tangent — gets skipped
-      // too, not just what was captured at dispatch.
-      consideredStart = transcript.length;
-      setStatus("listening for an answer…");
-      armGiveupTimer(Math.max(0, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt)));
-      return;
-    }
-
-    // Chat text is ready, but DON'T stop listening yet — TTS generation still takes real time
-    // (this was the actual bug: committing right here meant the mic went dead for the whole TTS
-    // window too, not just the chat call, so speech during TTS generation had no chance to fold
-    // in). Speculatively generate the audio too, still listening throughout; `onReadyToPlay` below
-    // is only called by speak() right before it would actually start playing — one last staleness
-    // check, and only THEN do we actually stop the recorder/close the socket. If more speech comes
-    // in even during TTS generation, `onReadyToPlay` returns false, speak() throws a cancellation
-    // (not a real failure — no fallback, no log-as-error) and this checkpoint is discarded exactly
-    // like a chat-stage supersede.
-    let drainMs = null;
-    let committed = false; // true once onReadyToPlay decided to commit — tells the catch block below whether it needs to recover by opening a fresh turn, or whether this turn's listening is still alive and needs no recovery at all
-    let onReadyToPlayCalled = false, onReadyToPlayResult = null; // idempotency guard — speak()'s fallback (speakStreamed fails mid-stream AFTER already committing, falls back to speakBuffered) must not re-run the commit side effects a second time
-    // DELIBERATELY not awaiting recorder.stop()/socket.close() before returning — that was the
-    // actual bug (confirmed directly, by request): listening was being cut BEFORE audio.play() was
-    // even called, by however long that teardown took, not AT the moment speaking starts. The
-    // staleness check + turnEnding flip below are synchronous (return immediately, no real delay),
-    // so speakStreamed calls audio.play() essentially the same instant this returns; the actual mic
-    // teardown runs in the background afterward, never gating when playback begins.
-    const onReadyToPlay = () => {
-      if (onReadyToPlayCalled) return onReadyToPlayResult;
-      onReadyToPlayCalled = true;
-      if (myCheckpoint !== checkpointGen || myGen !== turnGen) { // superseded during TTS generation — don't play
+    // Speculative-commit, same trick this file always used for /chat-test: fire the main-agent
+    // call right now, but do NOT stop the recorder or close the socket — keep listening. If more
+    // speech shows up before a reply comes back, the interim-speech handler above cancels this
+    // exact call (server-side abort — see server.js/mainAgentTurn's own comment on what that does
+    // and doesn't protect against) and the next speech_final starts a fresh checkpoint on the
+    // fuller transcript. Only a reply that's STILL current when it arrives — checked inside the
+    // callback below, since it can land well after this function returns — actually commits: stops
+    // the recorder, closes the socket, and hands off to handleMainReplyMessage. Directedness ("is
+    // this even for me") isn't judged here either — it's folded into the same mainAgentTurn call,
+    // via directednessCheckNeeded, so a NOT_FOR_ME reply is just one more possible outcome the
+    // callback below has to handle, not a separate pre-check.
+    pendingMainAgentCallbacks.set(myId, { bubbleEl: myBubbleEl, callback: (msg) => {
+      pendingMainAgentCallbacks.delete(myId);
+      if (myCheckpoint !== checkpointGen || myGen !== turnGen) {
+        // A newer checkpoint (or a whole new turn) already took over — this reply answers a
+        // sentence that's no longer complete, or a turn that's already moot. Discard silently;
+        // nothing here ever touched the recorder/socket, so there's nothing to undo. In practice
+        // this branch rarely fires now that cancelInFlightMainAgentCall fades the bubble
+        // immediately on supersede — this is just the fallback for whatever narrow race lets a
+        // reply arrive anyway (see its own comment).
         discardBubble(myBubbleEl, "superseded — you kept talking");
-        return (onReadyToPlayResult = false);
-      }
-      turnEnding = true; // synchronous — blocks any new checkpoint from starting, effective immediately
-      history.push({ role: "user", content: text });
-      history.push({ role: "assistant", content: reply });
-      addTurn("assistant", reply);
-      // Heuristic, not a real signal from the model: if the reply reads as a question, open the
-      // answer window so the very next thing heard (even without a wake word) gets a fair shot at
-      // being treated as the answer — see the turn-taking gate at the top of listenOneTurn.
-      pendingQuestion = reply.trim().endsWith("?") ? reply : null;
-      pendingQuestionAt = performance.now();
-      committed = true;
-      (async () => { // background teardown — not awaited, never delays audio.play()
-        await new Promise((resolve) => {
-          if (!recorder || recorder.state === "inactive") { resolve(); return; }
-          recorder.addEventListener("stop", resolve, { once: true });
-          recorder.stop();
-        });
-        if (socket.readyState === WebSocket.OPEN) socket.close();
-        drainMs = Math.round(performance.now() - turnEndAt);
-      })();
-      return (onReadyToPlayResult = true);
-    };
-
-    setStatus("generating voice…"); // NOT "speaking" yet — this is well before audio.play() is ever called; see onPlayStart below for the real signal
-    // Debug signal for exactly when audio.play() is invoked, per request — this is the one moment
-    // that actually matters for "did listening stop at the right time," so it gets its own explicit
-    // marker distinct from every other status change.
-    const onPlayStart = () => {
-      setStatus("🔊 SPEAKING (audio.play() called)");
-      log(`🔊 audio.play() called`);
-    };
-    try {
-      const { firstByteMs, totalMs, playStartedAt, streamed } = await speak(reply, myController.signal, onReadyToPlay, onPlayStart);
-      const timeToFirstAudioMs = Math.round(playStartedAt - estimatedLastWordAt);
-
-      log(
-        `[latency] silence-wait: ${silenceWaitMs}ms · stt-drain: ${drainMs}ms · ` +
-        `chat: ${chatMs}ms (model ${serverMs}ms) · voice-gen first-byte: ${firstByteMs}ms ` +
-        `(full ${totalMs}ms${streamed ? "" : ", not streamed"}) · ` +
-        `total (last word → speaking starts): ${timeToFirstAudioMs}ms` +
-        (checkpointGen > 1 ? ` · (${checkpointGen} speech_final checkpoints this turn)` : "")
-      );
-    } catch (e) {
-      if (e.cancelled) {
-        // Bubble already faded — onReadyToPlay is what decided this was superseded, right above.
-        log(`[tts] reply generated but more was said before it started playing — discarded, folded into the growing sentence`);
         return;
       }
-      if (e.name === "AbortError") { discardBubble(myBubbleEl, "superseded — you kept talking"); return; } // TTS network request itself was superseded, before onReadyToPlay ever ran
-      console.error(`[tts] failed: ${e} — reply not spoken, text shown only`);
-      // A real technical failure, not a supersede — only fade if we never actually committed (text
-      // considered but no reply ever resulted). If we DID commit and playback just failed partway
-      // through, this was still the real decided answer (addTurn already showed it) — leave it solid.
-      if (!committed) discardBubble(myBubbleEl, "voice generation failed");
-      // If we'd already committed (mic stopped/socket closed) before this failure, this turn's
-      // listening is genuinely dead now — recover by arming the next one. If we hadn't committed
-      // yet, the original socket/recorder are still alive and listening, so there's nothing to
-      // recover — arming a new turn on top would just create a duplicate.
-      if (committed) armNextTurn();
-      return;
-    }
+      if (inFlightMessageId === myId) inFlightMessageId = null;
 
-    armNextTurn(); // next turn, automatically — no button (real STT if pendingQuestion is open, otherwise back to wake-word listening)
+      if (msg.type === "main_reply" && msg.reply?.trim() === NOT_FOR_ME) {
+        // Not directed at the assistant — no reason to stop the mic for this at all, same as a
+        // superseded checkpoint: discard, keep listening on this exact still-open recorder/socket,
+        // and re-arm the giveup timer for whatever's left of the window. This is what actually
+        // restores the old seamless behavior (see project.md) — the mic was never touched either
+        // way, so there's nothing to restart.
+        log(`[turntaking] main agent judged this wasn't directed at it — staying silent, still listening`);
+        discardBubble(myBubbleEl, "not directed at the assistant");
+        armGiveupTimer(Math.max(0, ANSWER_WINDOW_MS - (performance.now() - pendingQuestionAt)));
+        return;
+      }
+
+      // This IS the call that actually won — real commit point, so this is the one place `history`
+      // gains a user entry for it (see sendToMainAgent's own comment on why it doesn't push itself).
+      history.push({ role: "user", content: text });
+      turnEnding = true; // synchronous — blocks any new checkpoint from starting, effective immediately
+      if (myBubbleEl) myBubbleEl.classList.remove("live"); // this IS the committed turn — stays solid, no discard
+      if (recorder?.state === "recording") recorder.stop();
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+      userTurnActive = false; // the turn's own mic is closed now — safe for a deferred proactive message (see routeBridgeMessage) to speak from here on
+      handleMainReplyMessage(msg).catch((e) => console.error(`[bridge] handling main_reply failed: ${e.stack || e}`));
+    } });
+
+    sendToMainAgent(text, !!answerWindowQuestion, myId);
+    // No armNextTurn() here — this checkpoint stays "live" (mic still open) until its own callback
+    // above fires, whether that's a real commit or a silent discard-by-supersession.
   }
 }
 
@@ -972,7 +1184,7 @@ async function armWakeWord() {
   wakeArmed = true;
   wakeBtn.textContent = 'Disarm wake word ("hey jarvis")';
   wakeBtn.classList.add("armed");
-  setStatus('listening for "hey jarvis"…'); // real, confirmed bug: this was missing — status stayed on whatever it said last (e.g. "listening for an answer…") even once armNextTurn() dropped back to wake-word listening, misleadingly implying real STT was still active
+  setStatus('🟢 listening for "hey jarvis"…', "wake"); // real, confirmed bug: this was missing — status stayed on whatever it said last (e.g. "listening for an answer…") even once armNextTurn() dropped back to wake-word listening, misleadingly implying real STT was still active
   log('[wake] armed — listening for "hey jarvis"');
 }
 
@@ -993,14 +1205,33 @@ function disarmWakeWord() {
   setStatus("idle");
 }
 
-// Called after every turn ends, one way or another (reply spoken, TTS failed after commit, gave
-// up on silence). If the assistant's last reply was a question, stay in real-listening mode for
-// the answer window; otherwise drop back to on-device wake-word listening. Both callees set their
-// own status text, so nothing else needs to here.
+// Called after every turn/exchange ends, one way or another (reply spoken, TTS failed after
+// commit, gave up on silence). If the last reply left something open (a question, or a task's own
+// item still awaiting an answer — see agent.js's openItemPending), stay in real-listening mode for
+// the answer window. Otherwise this is the actual "back to idle" moment — and idle is exactly when
+// a deferred proactive message (see routeBridgeMessage/pendingProactive) gets delivered, before
+// ever re-arming the wake word for real, so it doesn't sit waiting for the next natural pause once
+// nothing else is going on. Calls handleBridgeMessage directly (not routeBridgeMessage) — this
+// message already went through the defer check once, when it first arrived; re-checking here would
+// just defer it again forever, since userTurnActive only flips false once this function is already
+// running. That handled message ends by calling armNextTurn() again itself if needed.
 function armNextTurn() {
   if (!live) { setStatus("idle"); return; }
-  if (pendingQuestion) listenOneTurn();
-  else armWakeWord().catch((e) => { console.error(e); log(`[wake] ERROR: ${e.stack || e}`); });
+  if (pendingQuestion) { listenOneTurn(); return; }
+  if (pendingProactive) {
+    const next = pendingProactive;
+    pendingProactive = null;
+    log(`[defer] turn ended — delivering held ${next.type}`);
+    handleBridgeMessage(next).catch((e) => console.error(`[bridge] handling deferred "${next.type}" failed: ${e.stack || e}`));
+    return;
+  }
+  // This IS the genuine "back to idle" moment — nothing pending, nothing playing, nothing being
+  // listened to. Tell the server, so it knows it's actually safe to surface the next queued
+  // background update now, rather than guessing with a timer (see agent.js's clientIdle/
+  // maybeSurfaceNow) — that's what used to let several finished tasks' updates fire back to back,
+  // a few seconds apart regardless of whether there was ever a real reply in between.
+  if (bridgeSocket?.readyState === WebSocket.OPEN) bridgeSocket.send(JSON.stringify({ type: "client_idle" }));
+  armWakeWord().catch((e) => { console.error(e); log(`[wake] ERROR: ${e.stack || e}`); });
 }
 
 wakeBtn.addEventListener("click", () => {

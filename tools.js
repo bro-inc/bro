@@ -16,7 +16,7 @@ const MAX_BUFFER = 1024 * 1024; // 1MB
 // startup instead of relying on someone creating it by hand inside the container again.
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 
-const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
@@ -209,42 +209,88 @@ function trackPage(taskId, page, parent) {
   }
 }
 
-// Browserbase session ID per task, kept only so closePage can request a clean release (below)
-// — not needed for LOCAL_CDP_URL, which never creates a Browserbase session at all.
-const sessionIds = new Map();
+// One cleanup function per task, set once in resolvePage's branch below and run exactly once in
+// closePage — replaces a bare sessionIds map + a generic "page.context().browser()?.close()"
+// (which silently no-ops for a launchPersistentContext-based browser: those have no separate
+// Browser object at all, browser() returns null, so nothing was ever actually shutting down the
+// per-task Chrome process this way). Each branch knows exactly how it needs to be torn down —
+// this is that, kept per-task rather than guessed generically at close time.
+const cleanups = new Map();
 
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
-  // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
-  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session —
-  // this path is inherently single-user (this Mac's own local Chrome), so userId isn't used
-  // here at all; it only matters for selecting which Browserbase Context to attach.
-  // Otherwise, every Browserbase session is created against THIS USER's own persistent Context
-  // (see getOrCreateContextId above) — persist: true is what makes it durable past this single
-  // session, not just shared within it, and getOrCreateContextId(userId) is what keeps it from
-  // ever being a different user's context.
-  let browser;
-  if (process.env.LOCAL_CDP_URL) {
-    browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+  // Three ways to get a browser, in priority order:
+  //
+  // 1. LOCAL_STORAGE_STATE_FILE set -> every task gets its own REAL, separate, disposable Chrome
+  //    process, seeded with real cookies/localStorage/IndexedDB via Playwright's own
+  //    `storageState` — NOT a copy of the whole profile directory. That was tried first and
+  //    confirmed directly to be a bad idea: the real profile here is 4.5GB (caches, extensions,
+  //    telemetry — none of it real session state), copying it took 90-190s+ per task, and it
+  //    filled this machine's disk outright (ENOSPC) well before any actual work started. A
+  //    storageState file is small (just cookies + per-origin localStorage/IndexedDB, see
+  //    export-storage-state.js) and costs nothing to load — no copy, no disk risk, no
+  //    Singleton-lock/symlink quirks to keep discovering. This is what makes local concurrent
+  //    testing actually concurrent, cheaply: N tasks, N real disposable browsers, no shared state.
+  //    The real, honest tradeoff versus a full profile copy: this doesn't carry Chrome's own
+  //    saved-password autofill or installed extensions — only cookies/storage. Not a loss here
+  //    specifically, since this app's own credentials already live in wallet.js, not Chrome's.
+  // 2. LOCAL_CDP_URL set -> attach to one already-running Chrome (e.g. started by hand against a
+  //    real profile dir) and open a new tab in it — also what export-storage-state.js itself
+  //    connects to, to capture the state option 1 then reuses. Every task sharing this one
+  //    browser process, so it's NOT a good choice for testing real concurrency, only for driving
+  //    one specific already-open, already-logged-in browser directly.
+  // 3. Otherwise -> a fresh Browserbase session against this user's own persistent Context (see
+  //    getOrCreateContextId) — persist: true makes it durable past this one session.
+  //
+  // Local paths are inherently single-user (this machine's own Chrome/profile), so userId isn't
+  // used by either of them — it only matters for picking which Browserbase Context to attach to.
+  let context;
+  if (process.env.LOCAL_STORAGE_STATE_FILE) {
+    // executablePath: the real, installed Google Chrome — not Playwright's own bundled test
+    // Chromium (chromium.launch()'s default, and a separate binary that has to be fetched via
+    // `npx playwright install` on top of the `playwright` package itself, confirmed directly to
+    // not already be present here). Overridable via CHROME_EXECUTABLE_PATH for a non-default
+    // install location.
+    const browser = await chromium.launch({
+      headless: false,
+      executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    });
+    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE });
+    cleanups.set(taskId, async () => {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+    });
+  } else if (process.env.LOCAL_CDP_URL) {
+    const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+    context = browser.contexts()[0];
+    cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
       browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
       timeout: 900, // seconds (15 min)
     });
-    sessionIds.set(taskId, session.id);
-    browser = await chromium.connectOverCDP(session.connectUrl);
+    const browser = await chromium.connectOverCDP(session.connectUrl);
+    context = browser.contexts()[0];
+    cleanups.set(taskId, async () => {
+      // Request a clean release before disconnecting, not just a raw CDP disconnect — this is
+      // what actually flushes cookies/localStorage back into the persistent Context, rather than
+      // leaving that to whatever Browserbase's own idle-timeout cleanup happens to do.
+      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      await browser.close().catch(() => {});
+    });
   }
 
-  const context = browser.contexts()[0];
-  // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
-  // a real personal profile can have dozens of unrelated tabs already open (confirmed
-  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended
-  // checkout tab), and reusing whichever happened to be first would silently hijack
-  // whatever that tab was showing. Browserbase sessions start from a single blank page
-  // already, so pages()[0] there is unambiguous and left as-is.
-  const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
+  // Always a fresh, dedicated tab for either local path, never context.pages()[0] — a real
+  // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
+  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
+  // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
+  // blank page anyway, so opening a new one is harmless there too. Browserbase sessions start from
+  // a single blank page already, so pages()[0] there is unambiguous and left as-is.
+  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
+    ? await context.newPage()
+    : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, page);
   return page;
 }
@@ -255,24 +301,15 @@ export async function currentUrl(taskId, userId) {
 }
 
 export async function closePage(taskId) {
-  const page = pages.get(taskId);
-  const sessionId = sessionIds.get(taskId);
   lastSnapshotPath.delete(taskId);
   sensitiveRefs.delete(taskId);
   sensitiveValues.delete(taskId);
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
-  sessionIds.delete(taskId);
-  if (!page) return;
-  // For Browserbase specifically: request a clean release before disconnecting, not just a
-  // raw CDP disconnect — this is what actually flushes cookies/localStorage back into the
-  // persistent Context (see getOrCreateContextId), rather than leaving that to whatever
-  // Browserbase's own idle-timeout cleanup happens to do.
-  if (sessionId) {
-    await bb.sessions.update(sessionId, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
-  }
-  await page.context().browser()?.close().catch(() => {});
   pages.delete(taskId);
+  const cleanup = cleanups.get(taskId);
+  cleanups.delete(taskId);
+  await cleanup?.();
 }
 
 // --- iframes: aria snapshots don't descend into them, so scoping into one needs a

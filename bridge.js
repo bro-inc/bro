@@ -54,6 +54,19 @@ export function getSocket(userId) {
   return sockets.get(userId);
 }
 
+// One-way, no reply expected — for status pushes mid-task that aren't a request/response round
+// trip (see `request()` below for those). Currently just `task_working` (agent.js's runTask, the
+// first time a turn actually calls a real browser tool) — lets a client tell "this turn is just
+// talking" apart from "this turn is now doing real browser work" without waiting for the whole
+// task to finish to find out. Silently a no-op if nobody's connected right now; this is a status
+// hint, not something worth failing a task over.
+export function notify(userId, type, payload = {}) {
+  try {
+    getSocket(userId)?.send(JSON.stringify({ type, ...payload }));
+  } catch {}
+}
+
+
 // Every UI round trip funnels through here: push { id, type, payload } down this user's socket,
 // park a resolver keyed by id, return the promise. No timeout — these all gate a real user action
 // (tap, dictate, type), which has no natural deadline; a task that's actually waiting on one of
@@ -69,7 +82,7 @@ function request(userId, type, payload, taskId) {
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, type, userId, taskId });
     try {
-      ws.send(JSON.stringify({ id, type, payload }));
+      ws.send(JSON.stringify({ id, type, payload, taskId }));
     } catch (e) {
       pending.delete(id);
       reject(e);
@@ -126,29 +139,11 @@ export async function collectCard(userId, { previousCard, error } = {}, taskId) 
   return result.cancelled ? { cancelled: true } : { label: result.label, card: result.card };
 }
 
-// --- question bubble: ask_user / request_confirmation (see agent.js) ---
-// Deliberately a different UI surface from the wallet sheet above — these are one-off
-// questions, answered on the same mic/text bar as everything else, typed out above the robot's
-// head one at a time (see askQuestion() in app.js).
-
-// `questions`: string[]. Always free text — no tappable-options rendering. Batched into one
-// round trip (the app walks through them sequentially), same as the old ask_user did with
-// askPlain in a loop, just resolved together instead of one at a time. `spokenText` is the
-// communicator-reworded phrasing (agent.js's resolveAskUser, via communicator.js's
-// rewordForSpeech) — what actually gets spoken; a client speaks this instead of building its own
-// phrasing from `questions` directly, so the minion's raw wording never reaches the person. Falls
-// back to `questions` client-side if a reword ever failed or a client hasn't adopted this yet.
-export async function askQuestions(userId, questions, taskId, spokenText) {
-  const { answers } = await request(userId, "ask_questions", { questions, spokenText }, taskId);
-  return answers; // string[], one per question, same order
-}
-
-// `spokenText` — same reword-before-it-reaches-the-person deal as askQuestions above, built from
-// `summary` by resolveRequestConfirmation (agent.js).
-export async function confirmAction(userId, summary, taskId, spokenText) {
-  const { value } = await request(userId, "confirm_action", { summary, spokenText }, taskId);
-  return value === true;
-}
+// ask_user/request_confirmation used to round-trip straight through here (askQuestions/
+// confirmAction, a bridge-pushed question the client answered directly) — removed. They now go
+// through agent.js's own voice queue (waitForVoiceResolution/deliverToTask): the main agent
+// decides when to surface them and resolves them by reasoning over the whole conversation, not a
+// rigid per-request answer round trip. See project.md.
 
 // --- phone.js's passphrase gate — structurally a secret prompt, not a wallet browse/pick step,
 // so it gets its own type even though it renders as a simple secure field. ---
@@ -167,13 +162,13 @@ export function closeBridge(userId) {
   }
 }
 
-// Called by server.js's kill_task tool (the communicator's, not the sub-agent's — see agent.js's
-// system prompt) — rejects only the ONE pending request belonging to this exact taskId, so ending
-// one task can never accidentally cancel a different concurrently-running task's own pending
-// ask_user/confirm_action. A no-op if that task isn't actually blocked on anything right now
-// (already running its next turn, or already finished) — agent.js's tool-dispatch catch only
-// treats this as a real cancellation when the task's own `killed` flag (tasks.js) is set, so a
-// harmless no-op here never gets mistaken for one.
+// Not currently called by anything — the tool that used to call this (communicator.js's kill_task)
+// is gone along with the rest of that system (see project.md; agent.js's runTask is a plain
+// single-task-flow now, no registry, no mid-task interrupt mechanism). Left in place since the
+// shape is still right for a future real cancel: rejects only the ONE pending request belonging
+// to this exact taskId, so ending one task couldn't accidentally cancel a different
+// concurrently-running task's own pending ask_user/confirm_action. A no-op if that task isn't
+// actually blocked on anything right now (already running its next turn, or already finished).
 export function cancelTask(userId, taskId, reason) {
   for (const [id, waiting] of pending) {
     if (waiting.userId !== userId || waiting.taskId !== taskId) continue;

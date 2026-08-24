@@ -2,15 +2,18 @@
 //   POST /auth/google — verifies a Google ID token (auth.js) and returns a session token. The
 //                        one plain HTTP route on this server; everything else is WebSocket.
 //   /bridge?token=...  — the JSON round trip bridge.js uses for every human-in-the-loop gate
-//                        (wallet sheet, question dropdown, phone unlock) and for pushed
-//                        communicator_announce messages (see pushCommunicatorAnnounce below), plus
-//                        the plain client-initiated { type: "start_task", prompt } the main app
-//                        (ui/src/app.js) still sends to kick off a task directly — it hasn't been
-//                        migrated onto the communicator flow the way ui/wakeword-test/main.js has.
-//                        The session token in the query string is what makes this multi-user: it's
-//                        verified before the upgrade completes, and everything from here on is
-//                        scoped to that one userId — a different user's socket, wallet, phone
-//                        keystore, and Browserbase context are never reachable from this connection.
+//                        (wallet sheet, question dropdown, phone unlock), and the plain
+//                        client-initiated { type: "user_message", text, history } every client
+//                        (ui/src's native apps, ui/conversation) sends for every directed utterance —
+//                        the main agent (agent.js's mainAgentTurn) decides itself whether to just
+//                        reply or delegate to a background task via its one tool, run_task; a task's
+//                        own questions/completion come back independently, tagged by taskId, once
+//                        they actually happen — see project.md. The session token in the query string
+//                        is what
+//                        makes this multi-user: it's verified before the upgrade completes, and
+//                        everything from here on is scoped to that one userId — a different user's
+//                        socket, wallet, phone keystore, and Browserbase context are never
+//                        reachable from this connection.
 //   /stt?token=...     — a thin audio proxy to Deepgram nova-3. Exists only so DEEPGRAM_API_KEY
 //                        never has to ship inside the app bundle. Also token-gated, even though
 //                        it never touches per-user data itself — an unauthenticated client
@@ -19,9 +22,11 @@
 //                        never-ship-the-key reasoning as /stt. Returns raw audio/mpeg bytes.
 //   POST /chat-test     — plain tool-free chat completion on the main model (agent.js's
 //                        plainChat), for ui/chat-test's isolated model-latency test and
-//                        ui/conversation's turn-taking — no communicator, no tasks, no tools in
-//                        the picture at all. Optional `pendingQuestion` folds in "is this even
-//                        addressed to me" alongside the real reply — see plainChat's own comment.
+//                        ui/conversation's turn-taking judgment gate — no tasks/tools in the
+//                        picture at all here specifically. Optional `pendingQuestion` folds in
+//                        "is this even addressed to me" alongside the reply — see plainChat's own
+//                        comment; ui/conversation's real task dispatch/answers go over /bridge,
+//                        this endpoint's own `reply` text is used only for that judgment now.
 //   POST /log          — lets the browser forward its console output here, appended to the same
 //                        diag.log file as this server's own [diag] lines (see diagLog below) — so
 //                        client-side and server-side diagnostics land in one place readable
@@ -32,9 +37,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { runTask, quickSideReply, plainChat, NOT_FOR_ME } from "./agent.js";
-import { runCommunicatorTurn, runAnnounceTurn } from "./communicator.js";
-import { taskEvents, getUnannounced } from "./tasks.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setDnd, setClientIdle } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
@@ -46,6 +49,7 @@ function diagLog(line) {
   console.log(stamped);
   appendFile("diag.log", stamped + "\n").catch(() => {});
 }
+setLogSink(diagLog); // agent.js's assistant/tool_call/tool_result lines now land in diag.log too — see its own comment on setLogSink
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
@@ -88,40 +92,14 @@ function setCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 }
-// Fires whenever a minion pauses/finishes/errors (tasks.js) — pushes a communicator turn right
-// then instead of waiting for the user to talk again, so a completed task gets announced (and its
-// browser tab killed, if the communicator decides nothing more is coming) promptly instead of
-// sitting silently until the next time the user happens to say something. `announceInFlight`
-// guards against two of these overlapping for the same user (two minions finishing seconds apart);
-// the while-loop inside re-checks getUnannounced() after each turn so an update that arrives WHILE
-// a turn is running still gets its own turn right after, rather than waiting for a third event.
-const announceInFlight = new Set();
-
-taskEvents.on("update", (userId) => {
-  pushCommunicatorAnnounce(userId).catch((e) => console.error("[communicator] announce failed:", e));
-});
-
-async function pushCommunicatorAnnounce(userId) {
-  if (announceInFlight.has(userId)) {
-    console.log(`[server] pushCommunicatorAnnounce: already in flight for ${userId}, skipping (getUnannounced will still be picked up by that run's own while-loop)`);
-    return;
-  }
-  announceInFlight.add(userId);
-  try {
-    while (getUnannounced(userId).length) {
-      const ws = getSocket(userId);
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        console.log(`[server] pushCommunicatorAnnounce: nobody connected for ${userId} — leaving unannounced for later`);
-        break;
-      }
-      const judgment = await runAnnounceTurn(userId, { quickSideReply });
-      console.log(`[server] pushCommunicatorAnnounce: judgment for ${userId} = ${JSON.stringify(judgment)}`);
-      if (judgment?.reply) ws.send(JSON.stringify({ type: "communicator_announce", text: judgment.reply }));
-    }
-  } finally {
-    announceInFlight.delete(userId);
-  }
-}
+// The old proactive-announce system (communicator.js's runAnnounceTurn, pushed independently of
+// whatever triggered the task) is gone along with communicator.js — deliberately not replaced
+// with a same-shape stand-in. In the current one-task-at-a-time architecture, a task is always
+// kicked off by a live start_task on the bridge socket (see bridgeWss.on("connection") below),
+// and that same call site already delivers the result directly via task_done/task_error the
+// instant runTask() resolves, re-resolving the live socket (getSocket) so it works even if the
+// connection that sent start_task isn't the one still open. There's no scenario left where a
+// result needs to reach the client any other way, so no separate announce/push path is needed.
 
 
 httpServer.on("request", (req, res) => {
@@ -216,57 +194,6 @@ httpServer.on("request", (req, res) => {
       .finally(() => {
         res.writeHead(204);
         res.end();
-      });
-    return;
-  }
-
-  // Mid-listening communicator call — see project.md. Called after every ~1s pause Deepgram's
-  // endpointing/UtteranceEnd detects, not on a fixed schedule. Decides directed/complete as
-  // before, but is now a small TOOL-CALLING loop (runCommunicatorTurn, communicator.js) instead of
-  // a single JSON-only call: it can look up existing tasks (search_tasks) and, for a status
-  // question, forward it straight into that task's own conversation (ask_subagent) to get a real
-  // answer instead of guessing — then finalizes with the respond tool. mode "new_task" spawns a
-  // genuinely concurrent runTask() (own taskId, own Browserbase session, tracked in tasks.js) that
-  // this endpoint does NOT wait on; the caller gets back just a short spoken acknowledgment and
-  // goes straight back to listening. Multiple such tasks can be running at once for the same user.
-  // This is one of two ways the communicator ever runs now — see pushCommunicatorAnnounce above
-  // for the other (minion-driven, no user utterance involved).
-  if (pathname === "/judge-listening" && req.method === "OPTIONS") {
-    setCorsHeaders(res);
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-
-  if (pathname === "/judge-listening" && req.method === "POST") {
-    setCorsHeaders(res);
-    readJsonBody(req)
-      .then(async ({ token, conversation, segment, forceDirected, forceComplete }) => {
-        const userId = verifySessionToken(token);
-        if (!userId) {
-          res.writeHead(401);
-          res.end();
-          return;
-        }
-        // forceDirected: true only right after the wake word (see ui/wakeword-test/main.js's
-        // onWakeTriggered) — a hard guarantee enforced in runCommunicatorTurn itself, not just a
-        // prompt hint the model could still get wrong. forceComplete: true only on the one retry
-        // fired 2s after an incomplete verdict with nothing new said since — same deal, enforced
-        // in code, not just asked for.
-        const judgment = await runCommunicatorTurn(userId, conversation, segment, { runTask, quickSideReply }, { forceDirected: !!forceDirected, forceComplete: !!forceComplete });
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(judgment));
-      })
-      .catch((e) => {
-        console.error("[judge-listening] error:", e);
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          directed: true,
-          complete: true,
-          mode: "reply",
-          reply: "Sorry, I'm having trouble right now.",
-          reason: `error: ${e.message ?? e}`,
-        }));
       });
     return;
   }
@@ -453,18 +380,27 @@ httpServer.on("upgrade", (req, socket, head) => {
   }
 });
 
-// Two task-kickoff protocols share this socket right now: the main app (ui/src/app.js + its
-// iOS/Android copies) still sends the plain client-initiated "start_task" handled below — it
-// hasn't been migrated onto the communicator flow yet, so this stays in place for it. The newer
-// path (ui/wakeword-test/main.js) never sends start_task at all — every task it starts comes out
-// of a communicator decision instead (communicator.js's runCommunicatorTurn, mode "new_task"),
-// tracked in tasks.js's registry from the moment it's created, with the full pause/announce/kill
-// machinery attached. A start_task-spawned task gets none of that (no taskId, no registry entry —
-// setRunning/setPaused/etc. silently no-op against one, see agent.js's runTask) and just reports
-// back the old way, directly on this socket, once.
+// The one conversational entry point now: any client (ui/src's native apps, ui/conversation) sends
+// plain client-initiated "user_message" for every judged, directed utterance — handled below by the
+// main agent (agent.js's mainAgentTurn), which decides itself whether to just reply or delegate to a
+// background task (run_task -> agent.js's spawnTask -> the sub-agent, runTask). This replaces the
+// old "start_task" protocol, which dispatched straight into runTask and blocked the whole pipeline
+// on it until it finished — see project.md for why that no longer holds once tasks can run
+// concurrently with ordinary conversation. Reply comes back once, directly on this socket, as
+// "main_reply"/"main_reply_error"; any tasks it started report their own completion independently,
+// whenever they're actually done, via bridge.js's taskFinished (task_done/task_error, tagged by
+// taskId) — not from here.
 bridgeWss.on("connection", (ws, userId) => {
   console.log(`[server] app connected (${userId})`);
   setSocket(userId, ws); // installs bridge.js's own message listener, filtered to its pending request ids
+
+  // One AbortController per in-flight "user_message" call, keyed by the client-generated id —
+  // ui/conversation keeps listening speculatively through mainAgentTurn (same trick /chat-test's
+  // plainChat always used) and sends "cancel_user_message" the instant more speech arrives, so a
+  // still-forming thought doesn't get half-acted-on. See mainAgentTurn's own comment on what this
+  // does and doesn't protect against. Scoped to this one connection — a reconnect just starts a
+  // fresh, empty map; any abort controller from a dead connection is already moot.
+  const inFlight = new Map(); // id -> AbortController
 
   ws.on("message", (raw) => {
     let msg;
@@ -473,24 +409,50 @@ bridgeWss.on("connection", (ws, userId) => {
     } catch {
       return;
     }
-    if (msg.type !== "start_task") return; // everything else is a bridge reply — bridge.js's own listener handles it
+    // "start_task" (the older protocol — dispatch straight into the sub-agent, one task at a time,
+    // blocking) is gone; every client now goes through "user_message" -> the main agent, which
+    // decides itself whether to reply or delegate, and can run any number of tasks in the
+    // background while staying free to keep talking. This is a deliberate breaking change (the old
+    // native apps' start_task/ask_questions/confirm_action flows aren't updated for it yet) — see
+    // project.md.
+    if (msg.type === "set_dnd") {
+      setDnd(userId, !!msg.on); // app-level do-not-disturb toggle — freezes the idle reminder clock, nothing else; see agent.js's fireIdleReminder
+      return;
+    }
 
-    // Deliberately NOT closing over `ws` for the completion notification below — startTask() in
-    // app.js closes this exact connection and hands off to a new one (BroBackgroundService on
-    // Android, a reconnected direct socket on iOS/fallback) within milliseconds of sending
-    // start_task, long before a real runTask() finishes. Sending on the stale `ws` here would
-    // silently no-op forever (readyState never OPEN again), leaving the app stuck on "Bro is
-    // working…" with no error surfaced. getSocket(userId) re-resolves to whichever connection is
-    // actually current when the result is ready — same mechanism setSocket()/request() already
-    // use for wallet/question prompts mid-task.
-    runTask(userId, msg.prompt, msg.history)
-      .then((result) => {
+    if (msg.type === "client_idle") {
+      setClientIdle(userId); // ui/conversation just returned to genuine wake-word-armed idle — see agent.js's clientIdle/maybeSurfaceNow for why this, not a blind timer, is what's allowed to surface the next queued item
+      return;
+    }
+
+    if (msg.type === "cancel_user_message") {
+      inFlight.get(msg.id)?.abort();
+      inFlight.delete(msg.id);
+      return;
+    }
+
+    if (msg.type !== "user_message") return; // everything else is a bridge reply — bridge.js's own listener handles it
+
+    const controller = new AbortController();
+    if (msg.id) inFlight.set(msg.id, controller);
+
+    // Deliberately NOT closing over `ws` for the reply below — same reasoning as
+    // taskFinished/notify's own use of getSocket() (see bridge.js): whichever connection is
+    // actually current by the time mainAgentTurn resolves (almost immediately — it never blocks on
+    // a spawned task) is the one that should get the reply, not necessarily the one that sent this.
+    // `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word; a
+    // wake-word command never needs to be second-guessed. See ui/conversation/main.js.
+    mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal)
+      .then(({ reply, taskIds, openItemPending }) => {
+        inFlight.delete(msg.id);
         const current = getSocket(userId);
-        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "task_done", result }));
+        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "main_reply", id: msg.id, reply, taskIds, openItemPending }));
       })
       .catch((e) => {
+        inFlight.delete(msg.id);
+        if (controller.signal.aborted) return; // cancelled — superseded by more speech, not a real error, nothing to reply to
         const current = getSocket(userId);
-        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "task_error", error: String(e.message ?? e) }));
+        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "main_reply_error", id: msg.id, error: String(e.message ?? e) }));
       });
   });
 

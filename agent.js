@@ -14,9 +14,7 @@ import {
   getCard,
   saveCard,
 } from "./wallet.js";
-import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
-import { setRunning, setWaitingForUser, setPaused, waitForContinuation, setFinished, getTask } from "./tasks.js";
-import { rewordForSpeech } from "./communicator.js";
+import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, notify } from "./bridge.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -310,32 +308,33 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 // picker IS the discovery/add-new mechanism, same as load_saved_card) — this is for everything
 // else: quantities, dates, which linked account, one-time codes (email_otp has no secretFields
 // to store — a fresh code every time is structurally only ever answerable here, never via
-// type_saved). Always free text now — no tappable-options rendering (the UI answers this the
-// same surface as everything else: the mic/text bar, above the robot), so there's nothing here
-// to branch on besides the question text itself. Batched one at a time, sequential bubbles —
-// see askQuestions (bridge.js) / askQuestion (app.js).
+// type_saved). No longer goes straight to the client at all — see the voice-queue section below
+// (waitForVoiceResolution): this parks the request, the MAIN agent decides when it's actually
+// legal to voice it and folds it naturally into its own reply, and resolves it via its own
+// `tell_task` tool once it judges the conversation settled it. The resolution comes back as
+// whatever natural-language message the main agent decided to relay — not a rigid per-question
+// answer array — because the sub-agent reading it is itself an LLM perfectly capable of parsing
+// free text against the questions it just asked; forcing a fixed array here would just be
+// re-imposing the same rigid structure this whole redesign was about removing.
 async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   const raw = questions.map((q) => (typeof q === "string" ? q : q.text));
-  // Reworded by the communicator (same voice as everything else the person hears) before it ever
-  // reaches them — see communicator.js's rewordForSpeech. askQuestions still gets `raw` too:
-  // bridge.js/the app fall back to it verbatim if the reword call ever fails or a client hasn't
-  // adopted spokenText yet.
-  const spoken = await rewordForSpeech(userId, taskId, raw.join(" Also, "));
-  const answers = await askQuestions(userId, raw, taskId, spoken);
-  return { result: raw.map((q, i) => ({ question: q, answer: answers[i] })) };
+  const spoken = raw.join(" Also, ");
+  const message = await waitForVoiceResolution(userId, taskId, "ask_user", spoken);
+  return { result: message };
 }
 
 // Declining does NOT end the task. A "no" here means "not that specific action," not "abort
 // everything": the browser tab, the conversation, and everything already figured out (which
 // theatre, which flight) all stay alive. The system prompt tells the model to treat a decline as
 // a cue to ask what to do differently (try another option, a different site) and keep going in
-// the same task — ending a task early is the communicator's call now (see kill_task in
-// server.js), not something this loop decides on its own.
+// the same task. Same voice-queue path as resolveAskUser above — the sub-agent gets back whatever
+// natural-language resolution the main agent relayed (e.g. "yes, go ahead" or "no, try a
+// different theatre") and reads it itself rather than a pre-parsed boolean.
 async function resolveRequestConfirmation(taskId, userId, { summary }) {
   log("confirmation_requested", summary);
-  const spoken = await rewordForSpeech(userId, taskId, `${summary} Ask them to confirm yes or no.`);
-  const approved = await confirmAction(userId, summary, taskId, spoken);
-  return { result: approved ? "approved" : "declined — do not proceed with that action, but stay in this task; ask the user what they'd like to do instead" };
+  const spoken = `${summary} Ask them to confirm yes or no.`;
+  const message = await waitForVoiceResolution(userId, taskId, "confirm_action", spoken);
+  return { result: message };
 }
 
 // Reports whether a freshly-added (not-yet-saved) login or card actually worked on the real
@@ -400,6 +399,24 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
   return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
 }
 
+// end_task (and the bare no-tool-call-reply path in runTask, below) both route here instead of
+// ending the task outright. Per direct request: the sub-agent shouldn't have unilateral authority
+// to close a browser session just because it hit a natural pause — "found some toilet paper
+// options" or "edited the doc" are real checkpoints, not necessarily the actual end of what the
+// person wants (they might say "also add headphones" or "now add this project to my resume" next,
+// and that needs the SAME session/page state still around, not a fresh task from scratch). So this
+// reports back and waits (waitForCheckpoint, in the voice-queue section below), exactly like
+// ask_user/request_confirmation — except it has two possible resolutions: tell_task just relays a
+// message back as this call's own result (the sub-agent keeps running, decides for itself what to
+// do with it), while finish_task (a main-agent-only tool) is the only thing that actually resolves
+// this as __done, letting runTask's loop really end. See mainAgentTurn's own comment on why that
+// authority belongs there and not here.
+async function resolveEndTaskCheckpoint(taskId, userId, { summary } = {}) {
+  const reply = await waitForCheckpoint(userId, taskId, summary ?? "");
+  if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary };
+  return { result: reply };
+}
+
 const PROVIDERS = {
   grok: {
     apiKey: process.env.XAI_API_KEY,
@@ -420,6 +437,15 @@ const PROVIDERS = {
     baseURL: "https://api.deepinfra.com/v1/openai",
     model: "deepseek-ai/DeepSeek-V4-Flash-0731",
   },
+  // Swapped in per request, in place of deepinfra-deepseek — a stronger model specifically to see
+  // whether it holds up better on the model-behavior issues seen live (narrating its own reasoning
+  // into a spoken reply, answering clearly non-directed/garbled speech, missing an obvious
+  // duplicate-task correction) without needing hardcoded prompt patches for each one.
+  "deepinfra-qwen": {
+    apiKey: process.env.DEEPINFRA_API_KEY,
+    baseURL: "https://api.deepinfra.com/v1/openai",
+    model: "Qwen/Qwen3.8-27B",
+  },
 };
 
 const providerName = process.env.MODEL_PROVIDER || "deepseek";
@@ -436,22 +462,6 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
-// Used by communicator.js's ask_subagent tool (injected in by server.js, not imported directly —
-// see communicator.js's top-of-file note on why): forwards a side question into a running/waiting
-// task's own conversation and gets back a natural reply based on what that task actually
-// knows/has done, instead of the communicator having to keep its own separate summary in sync.
-// Reuses the SAME model as real task execution (quality matters for "did the agent actually
-// understand what it found"), but as a one-off call with no tools attached — this is a
-// read/summarize step, not another turn of real browser work — and against a COPY of the live
-// messages array (`[...liveMessages, ...]`), never mutating the original, so it can't race with or
-// disrupt whatever that task's own loop is doing concurrently.
-export async function quickSideReply(liveMessages, question) {
-  const res = await llm.chat.completions.create({
-    model: provider.model,
-    messages: [...liveMessages, { role: "user", content: question }],
-  });
-  return res.choices[0]?.message?.content ?? "";
-}
 
 // Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
 // message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
@@ -506,9 +516,568 @@ export async function plainChat(history, message, signal, pendingQuestion) {
   return res.choices[0]?.message?.content ?? "";
 }
 
-// The judge/communicator model (used for /judge-listening's directed/complete call, task
-// announcements, and rewordForSpeech above) lives entirely in communicator.js now — it's a
-// separate concern from real task execution and has its own provider table there.
+
+// --- Main agent: a small, fast conversational loop that hands real work off to the sub-agent
+// (runTask, below — the big tool loop with the full browser/wallet surface) in the background.
+// This is what lets talking to Bro and Bro actually doing something coexist: runTask is a single
+// blocking loop by nature (real keystrokes, real page loads, one browser tab), so it can't also be
+// what's fielding conversation — the main agent never touches any browser/wallet tool at all, it
+// reasons freely over the whole conversation every turn and decides for itself: just reply,
+// delegate new work (run_task), or relay something to a task that's already running (tell_task).
+// See project.md for why this split exists (it didn't, before — a task dispatch used to just
+// occupy the whole pipeline until it finished, and a task's own questions were resolved by a rigid
+// client-side string match against one fixed "pending question" instead of real reasoning).
+// Exported (alongside pendingItems below) purely so an offline harness can construct a realistic
+// scenario — real tasks "running," real pending items, real conversation history — and call the
+// real mainAgentTurn against the real model, without needing a live browser/voice pipeline to get
+// there. See test-prompt-sim.js. Nothing in production code treats these as anything other than
+// internal state; exporting them doesn't change how they're used here.
+export const runningTasks = new Map(); // userId -> Map(taskId -> { prompt, startedAt }) — bookkeeping only, nothing currently reads it back; kept for future "what's still running" queries
+
+function trackTask(userId, taskId, prompt) {
+  if (!runningTasks.has(userId)) runningTasks.set(userId, new Map());
+  runningTasks.get(userId).set(taskId, { prompt, startedAt: Date.now() });
+}
+function untrackTask(userId, taskId) {
+  runningTasks.get(userId)?.delete(taskId);
+}
+
+// Fire-and-forget: starts the sub-agent in the background and, once it resolves or rejects, drops
+// its completion into the SAME voice queue as everything else (enqueueAnnouncement, defined below)
+// — not a raw bridge push. That's what makes "the task finished" get folded in naturally alongside
+// whatever else the user's talking about, at the next legal moment, instead of blurted the instant
+// it happens (see project.md).
+function spawnTask(userId, taskId, prompt) {
+  trackTask(userId, taskId, prompt);
+  runTask(userId, prompt, [], taskId)
+    .then((result) => {
+      untrackTask(userId, taskId);
+      // Normal completion now always goes through a checkpoint first (finishTask) — see
+      // resolveEndTaskCheckpoint — which already spoke this exact result to the person the moment
+      // the main agent decided to actually finish it. Re-announcing it here would just repeat
+      // something already said. Only skip the guard (still announce) for the rarer paths that
+      // never went through a checkpoint at all: hitting MAX_TURNS, mid-checkpoint.
+      if (finishedByMainAgent.delete(taskId)) return;
+      enqueueAnnouncement(userId, taskId, String(result ?? "Done."));
+    })
+    .catch((e) => {
+      untrackTask(userId, taskId);
+      finishedByMainAgent.delete(taskId);
+      enqueueAnnouncement(userId, taskId, `Something went wrong: ${String(e.message ?? e)}`);
+    });
+}
+
+// --- Task inbox: lets tell_task steer a task that's still running on its own (hasn't hit any
+// ask_user/confirm/login checkpoint yet, so there's no open bridge request to resolve). A message
+// just gets dropped here and picked up at the very top of the sub-agent's own next loop iteration
+// (see runTask below) — not a kill/interrupt, just new context injected into its own reasoning, the
+// same way a person could lean in and say something to someone already mid-task. A task that IS
+// currently blocked on an open item doesn't use this at all — see deliverToTask, which resolves
+// that directly instead.
+const taskInboxes = new Map(); // taskId -> string[]
+
+function sendToTaskInbox(taskId, message) {
+  if (!taskInboxes.has(taskId)) taskInboxes.set(taskId, []);
+  taskInboxes.get(taskId).push(message);
+}
+
+// Called once per runTask loop iteration, before the next model call — see runTask below.
+function drainTaskInbox(taskId) {
+  const msgs = taskInboxes.get(taskId);
+  taskInboxes.delete(taskId);
+  return msgs ?? [];
+}
+
+// --- Voice notifications: ask_user/request_confirmation (resolveAskUser/resolveRequestConfirmation
+// above) no longer go straight to the client at all. They park here instead, in one flat list of
+// "pending items" per user — every live checkpoint, question, and announcement from every
+// background task, all shown to the main agent every turn, in full. There's no queue, no single
+// "open slot," no promotion step: the main agent just always sees everything that's pending and
+// uses its own judgment about when and how to bring each one up — fold it into an ongoing
+// conversation if that fits, wait for a better moment, or (when proactively pinged because the
+// user's gone idle) decide which of them, if any, are worth actually surfacing right now, alone or
+// combined into one natural update.
+//
+// An item leaves this list one way: `tell_task`/`finish_task` — the same two tools either way, no
+// separate bookkeeping tool needed. A checkpoint/question has a sub-agent genuinely blocked and
+// waiting, so tell_task delivers a real answer to it (unblocks its promise) and finish_task ends it;
+// an announcement's sub-agent has ALREADY finished (nothing left to unblock — its own runTask call
+// already returned), so there's nothing to "tell" it, and finish_task is just how you close the
+// notification out once you've mentioned it — same call, same meaning ("I'm done dealing with
+// this"), it just doesn't have anything left underneath it to actually end.
+//
+// load_login/load_saved_card are deliberately NOT part of this — those still go straight through
+// bridge.js's own request()/wallet-sheet flow unchanged, because picking a real saved credential is
+// tap-only by design (the phone-passphrase decrypt gate), never resolvable by voice. tell_task can
+// still CANCEL one of those via the sub-agent's own pendingAdd/report_credential_result flow, but
+// that's the sub-agent's own existing logic reacting to a tell_task inbox message, not this list.
+export const pendingItems = new Map(); // userId -> array of { taskId, kind, text, askedAt, resolve, needsResolution, mentioned }
+const dndUsers = new Set(); // userId currently in do-not-disturb — set by the app, see server.js's "set_dnd"
+
+// Set true only by an explicit "client_idle" ping (server.js, sent from ui/conversation the
+// instant it genuinely returns to passive wake-word listening — nothing pending, nobody speaking,
+// nothing playing) and consumed (cleared) the moment it's actually used to surface something.
+// Confirmed directly as a real bug, by request: a flat few-second timer (the old
+// SURFACE_DEBOUNCE_MS) had no idea whether the person had actually had a chance to engage with
+// what was just said — with several announcements queued (a few tasks finishing close together),
+// each one fired ~3s after the last regardless of the person ever responding, which is exactly
+// "several things thrown at you back to back." Waiting for a real idle signal from the client
+// instead means the next item only ever surfaces once the current exchange has actually concluded
+// — either the person replied, or their own giveup timer ran out — never on a blind clock.
+const clientIdle = new Set(); // userId currently believed idle, per its own last ping
+
+export function setClientIdle(userId) {
+  clientIdle.add(userId);
+  // Confirmed directly as a real bug: setting the flag alone does nothing if the item was already
+  // sitting in the queue before this ping arrived (the common case) — nothing else was going to
+  // come along and re-check it. This ping has to actively retry, not just leave a note for some
+  // other, unrelated event to stumble onto later.
+  maybeSurfaceNow(userId);
+}
+
+// Short server-side memory of the last couple things a PROACTIVE turn actually said — not the
+// full conversation (that lives client-side, sent fresh with every reactive call, and already
+// carries proactive replies forward into the NEXT reactive turn's own history just fine). The gap
+// this closes is specifically TWO proactive turns in a row with nothing reactive in between: both
+// used to call mainAgentTurn with an empty history, so the second one had zero memory the first had
+// just been said. Confirmed directly as a real UX complaint, by request: two tasks finishing close
+// together came out as "I finished your WhatsApp task" ... "I finished your Target task" with no
+// acknowledgment they were both just mentioned, because there was genuinely nothing telling the
+// model otherwise. Capped short — this is a targeted patch for proactive continuity, not a general
+// history store.
+const recentProactiveHistory = new Map(); // userId -> [{role, content}, ...]
+const RECENT_PROACTIVE_HISTORY_MAX = 4; // ~2 exchanges
+
+function recordProactiveReply(userId, reply) {
+  const hist = recentProactiveHistory.get(userId) ?? [];
+  hist.push({ role: "assistant", content: reply });
+  recentProactiveHistory.set(userId, hist.slice(-RECENT_PROACTIVE_HISTORY_MAX));
+}
+
+// Called once a REACTIVE turn actually happens — the client's own history already carries proactive
+// replies forward from that point on, so this server-side stand-in would just be stale duplicate
+// context past this point (worse: it could resurface as if it were still "the last thing said" long
+// after the conversation moved on). Cleared, not carried forward.
+function clearProactiveHistory(userId) {
+  recentProactiveHistory.delete(userId);
+}
+
+export function setDnd(userId, on) {
+  if (on) dndUsers.add(userId);
+  else dndUsers.delete(userId);
+}
+
+// Called by resolveAskUser/resolveRequestConfirmation instead of going straight to bridge.js — the
+// returned promise only resolves once the main agent's own tell_task call delivers a value for
+// this exact item (see deliverToTask below).
+function waitForVoiceResolution(userId, taskId, kind, text) {
+  return new Promise((resolve) => {
+    enqueueVoiceItem(userId, { taskId, kind, text, askedAt: null, resolve, needsResolution: true });
+  });
+}
+
+// A task finishing/failing — just an announcement, nothing to resolve (resolve: null — its own
+// runTask call already returned, there's no live process left to unblock). Sits in the pending list
+// like everything else, fully visible to the main agent every turn, until finish_task closes it out
+// (see finishTask below — same tool as a real checkpoint, just nothing underneath it to actually
+// end). Only reached now via MAX_TURNS or a thrown error (see spawnTask) — a normal completion goes
+// through a checkpoint (finishTask) instead, which already communicated the result, so it's
+// deliberately NOT re-announced a second time.
+function enqueueAnnouncement(userId, taskId, text) {
+  enqueueVoiceItem(userId, { taskId, kind: "announcement", text, askedAt: null, resolve: null, needsResolution: false });
+}
+
+// end_task (via resolveEndTaskCheckpoint) parks here instead of ending the task — same pending
+// list, but two possible resolutions instead of one. `tell_task` (deliverToTask, generic across
+// every needsResolution kind) just hands back whatever string the main agent decided, which
+// resolveEndTaskCheckpoint treats as "keep going" — the sub-agent's own loop continues, deciding
+// for itself what that means. Only `finishTask` below actually ends it.
+function waitForCheckpoint(userId, taskId, text) {
+  return new Promise((resolve) => {
+    enqueueVoiceItem(userId, { taskId, kind: "checkpoint", text, askedAt: null, resolve, needsResolution: true });
+  });
+}
+
+// The main agent's "I'm done dealing with this" call — works on any pending item by taskId. For a
+// real checkpoint, this is also the ONLY thing that actually closes a task's browser session (other
+// than hitting MAX_TURNS or a thrown error — see resolveEndTaskCheckpoint/mainAgentTurn's own
+// comments on why that authority moved here rather than the sub-agent deciding for itself): resolve
+// its blocked promise with __finish, which ends runTask's loop. For a plain announcement, there's no
+// live process left to end (its runTask call already returned) — this just removes it from the
+// pending list, same call, same meaning, just nothing underneath it to actually stop. Marks
+// `finishedByMainAgent` (checkpoints only) so spawnTask's own completion handler doesn't also
+// re-announce a result the person just heard delivered through this same checkpoint a moment ago.
+const finishedByMainAgent = new Set();
+function finishTask(userId, taskId) {
+  const items = pendingItems.get(userId) ?? [];
+  const idx = items.findIndex((i) => i.taskId === taskId);
+  if (idx === -1) return { status: "error", error: "No pending item for that task." };
+  const [item] = items.splice(idx, 1);
+  if (item.kind === "checkpoint") {
+    finishedByMainAgent.add(taskId);
+    item.resolve({ __finish: true });
+  }
+  return { status: "finished" };
+}
+
+// Just appends — no promotion, no single-slot gate, no batching. Every pending item is always
+// fully visible to the main agent on every turn (see mainAgentTurn); this only exists to also kick
+// off a proactive check the instant something new comes in, in case the client's already idle.
+function enqueueVoiceItem(userId, item) {
+  if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  item.askedAt = Date.now(); // stamped here, not by the caller — every item is live in context immediately, nothing waits to be "promoted"
+  item.mentioned = false; // flips true the first time describePendingItems actually shows this to the model — see its own comment
+  pendingItems.get(userId).push(item);
+  maybeSurfaceNow(userId); // no-ops until the client actually reports being idle — see its own comment
+}
+
+// Builds the system line(s) describing everything currently pending for this user. Split into two
+// groups by `item.mentioned` — set true, right here, the instant an item is shown to the model for
+// the first time (reactive or proactive; see mainAgentTurn). This is the actual fix for a real
+// live bug, by request: the old single block always said "nothing has been said about any of these
+// yet," which stayed literally true forever even after the model had already brought something up —
+// so every later turn looked exactly like the first time, and it kept re-announcing the same thing.
+// Now a "live notification" — something worth deciding whether to surface — is specifically an
+// UNMENTIONED item; once mentioned, it drops out of that framing entirely and becomes plain
+// background fact (still resolvable via tell_task/finish_task whenever the actual answer comes in,
+// however many turns later that takes), not something nudging toward a repeat mention. No "don't
+// repeat yourself" wording needed for that — simply not framing it as new is enough.
+function describePendingItems(items, proactive) {
+  if (!items.length) return null;
+  const fresh = items.filter((item) => !item.mentioned);
+  const stale = items.filter((item) => item.mentioned);
+
+  const lines = [];
+
+  if (fresh.length) {
+    const freshLines = fresh.map((item) => {
+      const waitedSec = Math.round((Date.now() - item.askedAt) / 1000);
+      item.mentioned = true; // shown now — never framed as "new" again after this
+      if (item.kind === "checkpoint") {
+        return `- task ${item.taskId} (reported back ${waitedSec}s ago, waiting): "${item.text}" — once you know ` +
+          `whether there's more for it to do, call tell_task(${JSON.stringify(item.taskId)}, ...) to keep it going, ` +
+          `or finish_task(${JSON.stringify(item.taskId)}) if it's genuinely done.`;
+      }
+      if (item.needsResolution) {
+        return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
+          `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
+          `...) with what to actually tell it.`;
+      }
+      return `- task ${item.taskId} finished (${waitedSec}s ago): "${item.text}" — once you've mentioned it, call ` +
+        `finish_task(${JSON.stringify(item.taskId)}) to close it out (nothing's actually running anymore, this just ` +
+        `clears the notification).`;
+    });
+    lines.push(
+      `Pending items from background tasks — nothing has been said about any of these yet:\n${freshLines.join("\n")}\n\n` +
+      (proactive
+        ? "You're checking in proactively because it's been quiet for a while and these are still pending — decide " +
+          "for yourself which of them (if any — could be none, one, or several combined into one natural update) " +
+          "are actually worth bringing up right now."
+        : "Use your own judgment about whether/which of these fit naturally into your reply right now, or whether " +
+          "they can wait for a better moment — never let one push out actually answering what was just said.")
+    );
+  }
+
+  if (stale.length) {
+    const staleLines = stale.map((item) => {
+      const tool = item.needsResolution ? `tell_task/finish_task(${JSON.stringify(item.taskId)}, ...)` : `finish_task(${JSON.stringify(item.taskId)})`;
+      return `- task ${item.taskId}: "${item.text}" — call ${tool} once resolved.`;
+    });
+    lines.push(`Already mentioned, still not resolved, for your own context:\n${staleLines.join("\n")}`);
+  }
+
+  return lines.join("\n\n");
+}
+
+// Proactively checks in, unprompted — called the instant something new is queued, and again every
+// time an item resolves (deliverToTask/finishTask). Only actually does anything if the client last
+// said it was genuinely idle (clientIdle) — otherwise this is a no-op, and the next real idle ping
+// (whenever the person's current exchange actually concludes) is what tries again.
+// `recentProactiveHistory` — not the full conversation (that lives client-side) — is what gives two
+// proactive turns close together (e.g. two tasks finishing a few seconds apart) actual memory of
+// each other, so the second one can say "also, ..." instead of repeating the first one's framing
+// from scratch. See its own comment.
+async function maybeSurfaceNow(userId) {
+  // Only an unmentioned item is a genuine "live notification" worth proactively checking in about
+  // — one that's already been mentioned and is just waiting on a resolution doesn't need a fresh
+  // proactive turn on its account (see describePendingItems's own comment).
+  if (!pendingItems.get(userId)?.some((i) => !i.mentioned)) return;
+  if (dndUsers.has(userId)) return;
+  if (!clientIdle.has(userId)) return; // not confirmed idle — wait for the next real ping instead of guessing
+  clientIdle.delete(userId); // consumed — about to occupy the conversation again
+  const { reply, taskIds } = await mainAgentTurn(userId, recentProactiveHistory.get(userId) ?? [], null);
+  recordProactiveReply(userId, reply);
+  notify(userId, "main_reply", { reply, taskIds, proactive: true });
+}
+
+// The one place `tell_task` (the main agent's tool, see below) actually lands. If a pending item
+// for this task_id exists, this IS its resolution — unblocks whatever's awaiting the promise
+// (resolveAskUser/resolveRequestConfirmation above) and removes it from the pending list. If no
+// pending item matches (that task isn't waiting on anything right now — still working on its own,
+// or already finished), the message just goes to its inbox for the sub-agent's own next loop
+// iteration to see. `item.resolve` is null for an announcement (nothing left to unblock) —
+// finish_task is the intended way to clear one of those, but this guards against tell_task being
+// used on one by mistake rather than crashing on a null call.
+function deliverToTask(userId, taskId, message) {
+  const items = pendingItems.get(userId) ?? [];
+  const idx = items.findIndex((i) => i.taskId === taskId);
+  if (idx !== -1) {
+    const [item] = items.splice(idx, 1);
+    if (item.resolve) item.resolve(message);
+    return { status: "resolved" };
+  }
+  sendToTaskInbox(taskId, message);
+  return { status: "queued_for_task" };
+}
+
+const MAIN_AGENT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "run_task",
+      description:
+        "Start a real task that needs actual browsing/work — booking something, filling out a form, checking a " +
+        "real site, anything that isn't just answering from what you already know. Runs in the background: this " +
+        "call returns immediately, and you'll be told separately (as a new message, later) once it needs " +
+        "something from the user or is finished — never wait for it here, and never describe results you don't " +
+        "have yet. Call it more than once in the same turn if the user asked for more than one separate thing.",
+      parameters: {
+        type: "object",
+        properties: { prompt: { type: "string", description: "The task, in the user's own words plus anything already clarified in this conversation" } },
+        required: ["prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "tell_task",
+      description:
+        "Send a message to one specific background task, by its id. If that task just reported back and is " +
+        "waiting (a checkpoint — you'll see it described in your own context) and there's more for it to do, " +
+        "call this with the new instruction (e.g. \"also add headphones to the cart\", \"now add this project to " +
+        "the resume too\") — it keeps running with its browser session/page intact, so this continues from " +
+        "where it left off rather than starting over. This does NOT end a task, even at a checkpoint — use " +
+        "finish_task for that, once you're sure there's nothing more. If the task ISN'T currently waiting on " +
+        "anything (still working on its own), this just relays new information or a redirect for it to notice " +
+        "the next time it takes a step.",
+      parameters: {
+        type: "object",
+        properties: {
+          task_id: { type: "string" },
+          message: { type: "string", description: "Plain language — whatever the user actually conveyed, in your own words if needed" },
+        },
+        required: ["task_id", "message"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "finish_task",
+      description:
+        "Close out a pending item once you're actually done dealing with it, by task id. For a real checkpoint " +
+        "that's waiting on you: this is the ONLY thing that closes its browser session — tell_task alone always " +
+        "keeps it running. Call this once you and the user are genuinely done with it: you asked if there's " +
+        "anything else and they said no, or it's plainly complete and there's nothing left to add. Don't call it " +
+        "just because a checkpoint came in — decide based on the actual conversation, the same way a person would " +
+        "decide whether to keep going or wrap up. For a plain announcement (a task finished/failed on its own, " +
+        "nothing waiting) there's nothing left to actually end — this just clears the notification once you've " +
+        "mentioned it, so it stops being shown to you.",
+      parameters: {
+        type: "object",
+        properties: { task_id: { type: "string" } },
+        required: ["task_id"],
+      },
+    },
+  },
+];
+
+// The main conversational loop — what actually answers the user turn by turn now. Deliberately
+// tiny next to runTask's own loop: four tools (run_task, tell_task, finish_task, reply — see its
+// own description for why it's a tool call rather than plain response content), no browser/wallet
+// surface at all, so it stays fast and free to keep talking while any number of
+// delegated tasks work in the background. `history`: [{role, content},
+// ...] — the client's own record of the conversation, sent fresh every call (nothing is persisted
+// server-side across turns); `message` is null for a proactive call (see maybeSurfaceNow above).
+// `directednessCheckNeeded` is true only for an
+// answer-window turn with no fresh wake word — a wake-word command is already unambiguous and
+// never needs to be second-guessed (see server.js/ui/conversation for how this gets set).
+//
+// `signal`: optional AbortSignal — ui/conversation keeps listening speculatively through this call
+// (same trick /chat-test's plainChat always used) and aborts it the instant more speech comes in,
+// so a still-forming thought ("order me a pizza — actually, get sushi") doesn't get half-acted-on.
+// If the signal fires before the underlying LLM call returns, the `await` throws and NOTHING after
+// it runs — no tool dispatch, no side effect, same safety as the old chat-only judgment call ever
+// had. The one residual risk this doesn't cover: the response arriving and tool dispatch already
+// starting in the same tick the abort was meant to land in (a real, if narrow, race) — see
+// runningTasks below, which is what makes THAT case cheap to recover from instead of silent.
+export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal) {
+  // A real reactive turn means the client's OWN history now carries everything forward correctly
+  // (sayAndWait pushes every reply, proactive or reactive, into it) — recentProactiveHistory would
+  // just be stale, duplicate context from here on, so it's dropped rather than carried along.
+  if (message) clearProactiveHistory(userId);
+
+  // Every pending item is shown in full, every turn — see the header comment above pendingItems.
+  // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
+  // just the framing describePendingItems gives them, not which ones the model gets to see.
+  const items = pendingItems.get(userId) ?? [];
+
+  const systemLines = [
+    "You're Bro, a friendly, natural voice assistant the user talks to like a person — most turns are just " +
+      "talking back, plain spoken reply text, no tool call needed. You have three tools for when something " +
+      "actually needs doing: run_task, for anything that actually needs doing (booking, checking a real site, " +
+      "filling out a form) — call it and it runs in the background, you'll hear back separately once it needs " +
+      "something or finishes, never wait on it here or claim it's done before you know that; tell_task, for " +
+      "sending a message to a specific already-running task (resolving something it's waiting on, or just " +
+      "redirecting/informing one that's still working on its own); and finish_task, for closing out a pending " +
+      "item once you're done with it — see its own description for when that's actually appropriate. Always give " +
+      "a reply, in the same response as any tool call(s) you make — a tool call is silent on its own, your reply " +
+      "is the only thing actually spoken out loud. If the user asks for more than one separate thing at once, " +
+      "call run_task once per thing. Keep every reply short and conversational — plain spoken words, no markdown, " +
+      "no asterisks/bullets — since everything you write gets spoken aloud exactly as written.",
+    "You know everything about what's happening behind the scenes — which tasks are live, when one finishes, " +
+      "when you killed one — but none of that is for your friend to hear, that's just for you. Just tell them " +
+      "what they need to know, like a real person would. Speak like a 20-year-old friend, be opinionated, a few " +
+      "lines not a paragraph — it's fine to text like it, short lines, not full formal sentences, not too " +
+      "gen-z either, just normal and casual. Here's an example to follow:\n" +
+      "them: can you look thru target for board games\n" +
+      "you: u more strategy or party/chaos games\n" +
+      "them: strategy, two-player's chill too\n" +
+      "you: got it, one sec\n" +
+      "(later, unprompted — only the board games task has anything new, the other one hasn't reported back yet, " +
+      "so it's not mentioned at all)\n" +
+      "you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two " +
+      "people\n" +
+      "you: target doesn't have 7 wonders duel though, that one's online only\n" +
+      "you: want me to add any to cart",
+    "Your reply and any tool call(s) you make answer two completely different questions, and they should never " +
+      "leak into each other: your reply is just what you'd naturally say to your friend right now, based on the " +
+      "conversation — react to what they said, or say you're checking, whatever fits. run_task/tell_task/" +
+      "finish_task's arguments are the precise technical instructions a task actually needs, as detailed as they " +
+      "need to be — a separate document for a separate reader. Never summarize, justify, or narrate a tool call " +
+      "inside your reply. A good test: your reply should make total sense to someone who has no idea a tool call " +
+      "is even happening. (\"ooh you're vegetarian, I'll find good spots\" passes; \"updating the search now, " +
+      "hoping it can grab your location\" fails — that only makes sense to someone who knows about the task and " +
+      "its fallback plan.)",
+  ];
+
+  // What's currently running, by id — this is what lets an immediate correction ("actually, get
+  // sushi instead") land on the task that was JUST started for the thing before it, via tell_task,
+  // instead of starting a third, unrelated task or being lost entirely. Also the recovery path for
+  // a real (if narrow) race in the client's speculative-listening design: a task can occasionally
+  // get started from an utterance that turns out to have been immediately revised a beat later —
+  // this is what makes that a one-more-turn correction instead of a silent wrong action. See
+  // project.md.
+  const running = [...(runningTasks.get(userId)?.entries() ?? [])];
+  if (running.length) {
+    const list = running.map(([id, t]) => `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`).join("\n");
+    systemLines.push(
+      `Currently running in the background:\n${list}\nIf what's being said now is actually a correction or new ` +
+      `instruction for one of these (e.g. they just asked for pizza and immediately said they meant sushi), call ` +
+      `tell_task with that task's id rather than starting a new, separate task or ignoring it.`
+    );
+  }
+
+  const pendingLine = describePendingItems(items, !message);
+  if (pendingLine) systemLines.push(pendingLine);
+
+  // Skipped whenever there's anything pending — a stray utterance getting a reply it didn't need
+  // costs far less than silently going quiet while a background task might genuinely need
+  // attention; better to let the model weigh it with real context than pre-empt that here.
+  if (directednessCheckNeeded && !items.length) {
+    systemLines.push(
+      "This message came in without a fresh wake word — it might be a genuine reply/follow-up, or it might be " +
+      `something else entirely (a new unrelated remark, or the user talking to someone else nearby, not you). ` +
+      `Only respond if it's genuinely directed at you. If you're honestly unsure, decline — a wrongly-skipped ` +
+      `reply costs nothing, but answering into an unrelated moment is the expensive, embarrassing failure. If ` +
+      `it's not for you, reply with exactly ${NOT_FOR_ME} and nothing else, no tool calls.`
+    );
+  }
+
+  const messages = [
+    { role: "system", content: systemLines.join("\n\n") },
+    ...(Array.isArray(history) ? history : []),
+  ];
+  // `role: "user"`, not "system", even for the proactive/silence placeholder — confirmed directly
+  // as a real portability bug: with an empty `history` (a proactive call, nothing said yet this
+  // conversation), an all-system messages array (no user turn at all) is silently tolerated by
+  // some providers but rejected outright by others ("400 No user query found in messages" from
+  // Qwen via DeepInfra). A synthetic user-shaped turn works identically everywhere.
+  messages.push(
+    message
+      ? { role: "user", content: message }
+      : { role: "user", content: "(Silence — nothing new has been said in a while. This is your one chance to proactively check in about anything pending above, if it's worth it; otherwise say nothing.)" },
+  );
+
+  const taskIds = [];
+  let reply = null;
+  // Bounded small — this only ever needs one round trip for a tool call, plus at most one more if
+  // the provider didn't also give spoken content alongside it (see below).
+  for (let turn = 0; reply === null && turn < 4; turn++) {
+    // `signal` here, not just passed once at the top — if this call throws AbortError, nothing
+    // after it (including tool dispatch below) ever runs, which is the entire safety property.
+    //
+    // Timed explicitly — confirmed directly as a real gap, by request: a call that just sat there
+    // for ~60s with nothing else logged in between was impossible to diagnose (provider slowness?
+    // queued behind other concurrent requests? something stuck in our own code?) because nothing
+    // recorded how long the raw API call itself actually took, unlike /tts and /chat-test, which
+    // always have. This is the same fix, applied here too.
+    const llmCallStartedAt = Date.now();
+    const res = await llm.chat.completions.create({ model: provider.model, messages, tools: MAIN_AGENT_TOOLS }, { signal });
+    log("main_agent_llm_call", { ms: Date.now() - llmCallStartedAt, turn });
+    const msg = res.choices[0].message;
+    messages.push(msg);
+
+    if (!msg.tool_calls || msg.tool_calls.length === 0) {
+      reply = msg.content ?? "";
+      break;
+    }
+
+    for (const call of msg.tool_calls) {
+      let args;
+      try { args = JSON.parse(call.function.arguments); } catch { args = {}; }
+      // Every main-agent tool call, logged uniformly — confirmed directly as a real gap, by
+      // request: runTask's own loop has always logged every tool_call it makes, but this loop
+      // never did, so there was no way to confirm from diag.log what a tell_task/finish_task call
+      // actually resolved something with (or that it was called at all) when a task looked stuck.
+      log("main_agent_tool_call", { name: call.function.name, args: call.function.arguments });
+
+      if (call.function.name === "tell_task") {
+        const delivered = deliverToTask(userId, args.task_id, args.message ?? "");
+        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(delivered) });
+        continue;
+      }
+
+      if (call.function.name === "finish_task") {
+        const finished = finishTask(userId, args.task_id);
+        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(finished) });
+        continue;
+      }
+
+      // run_task
+      const taskId = randomUUID();
+      taskIds.push(taskId);
+      log("main_agent_run_task", { taskId, prompt: args.prompt }); // taskId isn't known yet at the uniform log above — logged here once assigned
+      spawnTask(userId, taskId, args.prompt || message);
+      messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ status: "started", task_id: taskId }) });
+    }
+
+    // A provider that already gave content alongside the tool call doesn't need another round trip
+    // — that content IS the spoken acknowledgment. Only loop again (to let the model actually
+    // produce something to say) when it didn't.
+    if (msg.content) { reply = msg.content; break; }
+  }
+  if (reply === null) reply = "Got it, I'll let you know."; // canned fallback — avoids ever coming back with nothing to speak
+
+  // Tells the client whether to stay in real-listening mode without needing the wake word again —
+  // true whenever a real question is still pending, unanswered (dismissed-but-unresolved still
+  // counts, same as never-dismissed — the sub-agent's still waiting either way), regardless of how
+  // the reply itself happens to be worded (more reliable than just checking for a trailing "?" —
+  // see project.md).
+  const openItemPending = (pendingItems.get(userId) ?? []).some((i) => i.needsResolution);
+  return { reply, taskIds, openItemPending };
+}
 
 const tools = [
   {
@@ -760,10 +1329,14 @@ const tools = [
       name: "end_task",
       description:
         "Call this once you've finished what you were JUST asked to do — not necessarily the whole task, just " +
-        "this instruction (e.g. \"added it to the cart\" is a real end_task even if checkout might come next). " +
-        "The browser tab stays open exactly as it is; the communicator decides whether to give you a next step " +
-        "or wrap things up from here — that's not your call to make. `summary` is what actually gets " +
-        "communicated to the person, same voice/style as any other reply: short, natural, no markdown.",
+        "this instruction (e.g. \"added it to the cart\" is a real checkpoint even if checkout might come next). " +
+        "This does NOT close your browser session or actually end anything by itself — it reports back to the " +
+        "person (through the main agent) and waits. You'll get a reply as your next tool result: either a new " +
+        "instruction to keep going with (your session/page state is still intact — just continue), or nothing " +
+        "further, in which case call end_task again once you're truly done to report that. Only the main agent " +
+        "actually closes things out on its end, based on how the conversation goes — that's not your call to " +
+        "make. `summary` is what actually gets spoken back to the person, same voice/style as any other reply: " +
+        "short, natural, no markdown.",
       parameters: {
         type: "object",
         properties: { summary: { type: "string" } },
@@ -773,32 +1346,24 @@ const tools = [
   },
 ];
 
+// Set by server.js at startup (setLogSink(diagLog)) so every "assistant"/"tool_call"/"tool_result"
+// line from a real task also lands in diag.log, not just this process's own stdout — confirmed
+// directly as a real gap, by request: diagnosing a bad task run meant hunting down whichever
+// terminal server.js happened to be running in, since none of this ever reached diag.log at all.
+// No circular import (agent.js can't import server.js, which imports agent.js) — server.js hands
+// its own diagLog in instead. Optional/no-op until set, so the CLI direct-run path at the bottom
+// of this file (no server.js in the picture at all) is unaffected.
+let logSink = null;
+export function setLogSink(fn) {
+  logSink = fn;
+}
+
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
-  console.log(`[${ts}] ${event}: ${line.slice(0, 500)}`);
-}
-
-// Marks this task "waiting_for_user" in the registry (see tasks.js) for the duration of `fn` —
-// so a concurrent communicator turn asking "what's the update on X" can tell this task is
-// actually blocked on the user rather than still working, and forward the right kind of question
-// (an answer that unblocks it, vs. a side status check) accordingly. Flips back to "running" once
-// `fn` resolves, unless the task already finished out from under it (setFinished cleared
-// `messages`) — re-marking a dead entry "running" would resurrect it incorrectly.
-async function withWaitingForUser(userId, taskId, questionText, fn) {
-  setWaitingForUser(userId, taskId, questionText);
-  try {
-    return await fn();
-  } finally {
-    const task = getTask(userId, taskId);
-    if (task && task.status === "waiting_for_user") setRunning(userId, taskId, task.messages);
-  }
-}
-
-function describeAskUserQuestion(args) {
-  const first = args?.questions?.[0];
-  if (!first) return "a question";
-  return typeof first === "string" ? first : first.text ?? "a question";
+  const full = `[${ts}] ${event}: ${line.slice(0, 500)}`;
+  console.log(full);
+  logSink?.(`[agent] ${full}`);
 }
 
 async function dispatch(taskId, userId, name, args) {
@@ -810,29 +1375,11 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
-  if (name === "ask_user") {
-    return withWaitingForUser(userId, taskId, describeAskUserQuestion(args), () => resolveAskUser(taskId, userId, args));
-  }
-  if (name === "request_confirmation") {
-    return withWaitingForUser(userId, taskId, args.summary ?? "a confirmation", () => resolveRequestConfirmation(taskId, userId, args));
-  }
-  if (name === "end_task") return { __paused: true, summary: args.summary ?? "" };
+  if (name === "ask_user") return resolveAskUser(taskId, userId, args);
+  if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
+  if (name === "end_task") return resolveEndTaskCheckpoint(taskId, userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   return { error: `unknown tool: ${name}` };
-}
-
-// Pauses a task and awaits either a real follow-up (server.js's continue_task tool) or a decision
-// that nothing more is coming (kill_task) — see tasks.js. Nothing spins/polls while parked here;
-// this is a single await on a Promise some OTHER call resolves. Returns true if a follow-up
-// arrived (already folded onto `messages` and the task marked running again — the caller should
-// just loop back and keep going), false if it was killed instead (the caller should stop).
-async function pauseAndWait(userId, taskId, summary, messages) {
-  setPaused(userId, taskId, summary);
-  const outcome = await waitForContinuation(userId, taskId);
-  if (outcome.type === "kill") return false;
-  messages.push({ role: "user", content: outcome.message });
-  setRunning(userId, taskId, messages); // back to live — same messages array, same tab
-  return true;
 }
 
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
@@ -849,11 +1396,10 @@ async function pauseAndWait(userId, taskId, summary, messages) {
 // about it had ever reached this function. `userPrompt` is kept as a required param and used
 // standalone whenever history is empty (BroBackgroundService.swift's start_task message doesn't
 // send history yet — same fallback covers that unmodified).
-// `taskId`: for multi-task sessions, the caller (server.js) generates this and registers it via
-// tasks.js's createTask() BEFORE calling runTask, so setRunning() below has a real registry entry
-// to attach `messages` to. Defaults to a fresh id for the CLI direct-run path at the bottom of
-// this file and any other caller that hasn't adopted the task registry — setRunning/setFinished
-// silently no-op against a taskId with no registry entry, so this stays fully backward compatible.
+// `taskId`: scopes this one run's in-memory state (activeCard/activeIdentity here,
+// tools.js's pages/sensitiveRefs) — not a registry entry anywhere, just an identifier threaded
+// through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
+// bottom of this file and any other caller that doesn't need to generate its own.
 export async function runTask(userId, userPrompt, history = [], taskId = randomUUID()) {
   const messages = [
     {
@@ -866,62 +1412,93 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself. Reading a field back the same way (el.value, outerHTML, or exec_js on/near it) is redacted too and won't tell you anything — check for a validation state instead (an \"invalid\"/error class or message near it) to know whether it was accepted. " +
         "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Never assume success just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page). " +
-        "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task — you don't know or decide whether checkout is coming next, that's the communicator's call, not yours). Your tab/session stays open either way; you'll get a new message here if there's a next step. " +
-        "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets forwarded to the communicator, which is what actually talks to the user (persona: \"Bro\"), not read as text by anyone directly. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers — so it's easy for the communicator to relay as-is.",
+        "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task even if checkout might come next — that's not your call to anticipate). Your tab/session stays open either way. " +
+        "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
+        "You know everything about what's happening behind the scenes — which tools you're using, what a snapshot or grep turned up, how many turns this has taken — but none of that is for your friend to hear, that's just for you. Just tell them what they need to know, like a real person would. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph — it's fine to text like it, short lines, not full formal sentences, not too gen-z either, just normal and casual. Here's an example to follow: " +
+        "them: can you look thru target for board games / you: u more strategy or party/chaos games / them: strategy, two-player's chill too / you: got it, one sec / (later, unprompted) you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two people / you: target doesn't have 7 wonders duel though, that one's online only / you: want me to add any to cart",
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
       : [{ role: "user", content: userPrompt }]),
   ];
 
-  setRunning(userId, taskId, messages); // registers the live messages reference (see tasks.js)
-
   const MAX_TURNS = 200;
   let turn = 0;
-  // Set when the communicator ends this task early (kill_task, server.js) — never by this loop's
-  // own judgment anymore. This sub-agent has no ears of its own once it's mid-task; the
-  // communicator is the only thing actually listening to the user in real time, so it's the only
-  // thing that can hear "stop" and act on it. killTask() (tasks.js) flips the flag checked below;
-  // if this loop is currently blocked inside an ask_user/request_confirmation await instead,
-  // bridge.js's cancelTask() (called alongside killTask() by the same kill_task tool) rejects
-  // that pending request directly, which surfaces here as a tool-dispatch error — checked for in
-  // the catch block below rather than needing its own distinct error type.
+  // Set the moment this run has a real, final answer — end_task (explicit) or a bare no-tool-call
+  // reply (implicit, same meaning: nothing else to do this turn). Single-task-flow, no
+  // pause/registry/continuation machinery (that whole layer — tasks.js's registry, kill_task,
+  // continue_task — is gone; see project.md for why): a task just runs straight through to a real
+  // result and returns it, same as the CLI always did.
   let stopped = null;
+  // First turn that calls ANY tool at all, notify the client once so it can show "working on it"
+  // — a plain conversational turn (greeting, small talk, a question it already knows) never calls
+  // a tool at all, just replies with content and hits the `!msg.tool_calls` branch below; every
+  // tool that exists, including ask_user/request_confirmation/end_task/report_credential_result,
+  // only ever gets called from within genuine task work (asking something needed to finish the
+  // task counts too, not just navigate/snapshot/etc.) — so the check is just "did this turn call a
+  // tool," nothing per-tool-name to maintain.
+  let notifiedWorking = false;
 
+  // try/finally (not try/catch) — cleanup (closePage etc.) has to run whether this loop finishes
+  // normally or something throws (a real network/API error from the model call itself is the one
+  // thing here that isn't already caught per-tool-call below), but there's nothing left that needs
+  // to inspect or log the error before it propagates — no registry entry to mark "error" anymore,
+  // so it just rethrows to whichever caller is awaiting this (server.js's bridge handler turns
+  // that into task_error).
   try {
     while (turn++ < MAX_TURNS) {
-      if (getTask(userId, taskId)?.killed) {
-        stopped = "Ended by the user.";
-        break;
+      // tell_task (agent.js's main agent, above) drops messages here when this task isn't
+      // currently blocked on anything — inject them as fresh context right before the next model
+      // call, the same way a person could lean in and say something mid-task. Drained once per
+      // loop iteration so nothing is lost even if several arrived while this turn's tool calls
+      // were still running.
+      for (const m of drainTaskInbox(taskId)) {
+        messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
       }
+
+      // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
+      // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
+      const llmCallStartedAt = Date.now();
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
         tools,
       });
+      log("llm_call", { ms: Date.now() - llmCallStartedAt, turn });
       const msg = res.choices[0].message;
       messages.push(msg);
 
       if (msg.content) log("assistant", msg.content);
 
-      // Both branches below mean the same thing: done with what was JUST asked, not necessarily
-      // the whole task — e.g. "add fried chicken to the cart" finishing doesn't mean checkout
-      // won't come next. Either way, pauseAndWait() holds the exact same tab/session/message
-      // history open rather than closing anything, until the communicator either gives a real
-      // follow-up (continue_task) or decides nothing more is coming (kill_task) — see tasks.js.
-      if (!msg.tool_calls) {
-        // Defensive fallback — end_task (below) is the model's actual explicit way to signal
-        // this; a bare reply with no tool call at all still means the same thing in practice
-        // (there's nothing else for this turn to do), so it's treated the same way rather than
-        // risking a stuck loop if the model just forgets to call end_task.
-        if (!(await pauseAndWait(userId, taskId, msg.content ?? "", messages))) {
-          stopped = "Ended by the user.";
-          break;
-        }
+      if (!msg.tool_calls || msg.tool_calls.length === 0) {
+        // `!msg.tool_calls` alone isn't enough — confirmed directly as a real bug, by request: an
+        // empty array is truthy in JS, and the deepinfra-deepseek provider returns `tool_calls: []`
+        // rather than omitting the field for a plain conversational reply, so `!msg.tool_calls` was
+        // false and this fell through to the (zero-iteration) tool-dispatch loop below instead of
+        // stopping — which just called the model again with no new input, and THAT'S what drifted
+        // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
+        // actually executing it for real. Explicit `.length === 0` check catches both shapes.
+        //
+        // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
+        // bare reply with no tool call at all still means the same thing in practice (there's
+        // nothing else for this turn to do), so it's routed through the exact same checkpoint
+        // mechanism (resolveEndTaskCheckpoint) rather than ending the task outright — same reasoning
+        // as end_task itself now: this loop doesn't get to unilaterally decide the whole task is
+        // over, only that THIS turn is. If the main agent finishes it (finish_task), the loop ends
+        // for real; if it relays something else instead, that's injected as a fresh user turn and
+        // reasoning continues right here, same session, same page.
+        const reply = await resolveEndTaskCheckpoint(taskId, userId, { summary: msg.content ?? "" });
+        if (reply.__done) { stopped = reply.summary; break; }
+        messages.push({ role: "user", content: `(the user replied): ${reply.result}` });
         continue;
       }
 
-      let pausedSummary = null;
+      if (!notifiedWorking) {
+        notifiedWorking = true;
+        notify(userId, "task_working");
+      }
+
+      let doneSummary = null;
       for (const call of msg.tool_calls) {
         log("tool_call", { name: call.function.name, args: call.function.arguments });
 
@@ -931,39 +1508,23 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
           result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
-          if (getTask(userId, taskId)?.killed) stopped = "Ended by the user.";
         }
 
         log("tool_result", result);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
-        if (result?.__paused) pausedSummary = result.summary;
+        if (result?.__done) doneSummary = result.summary;
       }
 
-      if (stopped) break;
-
-      if (pausedSummary !== null) {
-        if (!(await pauseAndWait(userId, taskId, pausedSummary, messages))) {
-          stopped = "Ended by the user.";
-          break;
-        }
-        continue;
-      }
+      if (doneSummary !== null) { stopped = doneSummary; break; }
     }
     if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
-  } catch (e) {
-    setFinished(userId, taskId, "error", String(e.message ?? e));
+  } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     await closePage(taskId);
-    throw e;
   }
-  clearActiveCard(taskId);
-  activeIdentity.delete(taskId);
-  await closePage(taskId);
 
-  const finalResult = stopped ?? messages.at(-1)?.content;
-  setFinished(userId, taskId, "done", finalResult);
-  return finalResult;
+  return stopped ?? messages.at(-1)?.content;
 }
 
 // Run directly: node agent.js "your task here" — uses a fixed local dev userId since there's no

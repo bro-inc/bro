@@ -527,6 +527,15 @@ own completion handler doesn't re-announce a result the person already heard del
 checkpoint — only a task that never went through one (hit `MAX_TURNS`, or threw) still gets a fresh
 announcement, since nothing was said about that outcome yet.
 
+Confirmed live (via `test-prompt-sim.js`) that the main agent needed an explicit rule here, not just
+the architecture: without it, a checkpoint like "chickpeas added to cart" got a reply that asked a
+natural follow-up ("want anything else while I'm in there?") while calling `finish_task` in the
+same turn — self-contradictory, since that closes the tab out from under the question it just
+asked. The checkpoint's own prompt line now says so directly: default to keeping the tab open,
+ask something concrete and specific to the actual task rather than a generic "anything else," and
+never call `finish_task` in the same turn as asking that — only once there's an actual answer
+confirming nothing more's needed.
+
 Every judged, directed utterance goes to `mainAgentTurn` (`sendToMainAgent`, `{type:"user_message"}`
 over `/bridge`) — it reasons over the whole conversation and decides everything itself: reply,
 delegate, or resolve/redirect a running task. There's no more separate "is this even for me"

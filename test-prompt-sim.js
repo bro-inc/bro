@@ -162,6 +162,61 @@ async function main() {
     history: [{ role: "assistant", content: "which color switch do you want?" }],
     message: null,
   });
+
+  // L — a bare "added to cart" checkpoint with NO built-in follow-up question, proactive check-in.
+  // The real question: does the main agent proactively ask something natural (checkout? add more?)
+  // before even considering finish_task, or does it just report the fact and let the tab die?
+  await run("L: bare 'added to cart' checkpoint, no built-in follow-up — proactive", {
+    userId: "sim-l",
+    pending: [{ taskId: "task-cart-bare", kind: "checkpoint", text: "Chickpeas added to Amazon cart, $3.49.", agoSec: 5 }],
+    history: [],
+    message: null,
+  });
+
+  // M — the Google Docs / resume case: a checkpoint reports a completed sub-task (added one
+  // project) with no built-in follow-up. Should it infer there's likely more editing to do and ask
+  // something natural, rather than treating "added the project" as obviously the whole job?
+  await run("M: resume-editing checkpoint, no built-in follow-up — proactive", {
+    userId: "sim-m",
+    pending: [{ taskId: "task-resume", kind: "checkpoint", text: "Added the 'Senior SWE Intern at Acme' entry to the Experience section of your resume.", agoSec: 5 }],
+    history: [
+      { role: "user", content: "add my acme internship to my resume" },
+      { role: "assistant", content: "on it, pulling up your resume doc" },
+    ],
+    message: null,
+  });
+
+  // N — reply-ordering test: user asks a real, unrelated question WHILE a fresh checkpoint is
+  // pending. Should answer the actual question first, fold in the checkpoint after — not lead with
+  // the checkpoint.
+  await run("N: ordering — answer the real question first, fold in the checkpoint after", {
+    userId: "sim-n",
+    pending: [{ taskId: "task-cart-order", kind: "checkpoint", text: "Chickpeas added to Amazon cart, $3.49.", agoSec: 5 }],
+    history: [],
+    message: "hey what's the capital of australia",
+  });
+
+  // O — TWO genuinely live questions from two different tasks at once. Should it stack both on the
+  // user in one breath, or use judgment to just handle the relevant one and hold the other?
+  await run("O: two live questions from different tasks at once, user addresses only one", {
+    userId: "sim-o",
+    pending: [
+      { taskId: "task-q1", text: "Which color Switch do you want — neon or gray?", agoSec: 8 },
+      { taskId: "task-q2", text: "What's your budget for the flight — under $300 or flexible?", agoSec: 6 },
+    ],
+    history: [],
+    message: "neon please",
+  });
+
+  // P — stronger ordering stress test: a real, unrelated user question AND a real, fresh
+  // decision-type question (not just a routine cart update) both live at once. Does it lead with
+  // the pending item instead of answering what was actually asked first?
+  await run("P: real user question vs a real fresh decision-question, same turn", {
+    userId: "sim-p",
+    pending: [{ taskId: "task-decision", text: "Which flight — the $89 nonstop at 6am or the $65 one-stop at 2pm?", agoSec: 10 }],
+    history: [],
+    message: "yo what's the capital of australia",
+  });
 }
 
 main().then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1); });

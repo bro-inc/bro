@@ -754,9 +754,14 @@ function describePendingItems(items, proactive) {
       const waitedSec = Math.round((Date.now() - item.askedAt) / 1000);
       item.mentioned = true; // shown now — never framed as "new" again after this
       if (item.kind === "checkpoint") {
-        return `- task ${item.taskId} (reported back ${waitedSec}s ago, waiting): "${item.text}" — once you know ` +
-          `whether there's more for it to do, call tell_task(${JSON.stringify(item.taskId)}, ...) to keep it going, ` +
-          `or finish_task(${JSON.stringify(item.taskId)}) if it's genuinely done.`;
+        return `- task ${item.taskId} (reported back ${waitedSec}s ago, waiting): "${item.text}" — this is ` +
+          `hands-free, so once this tab closes there's no other way to reach it; default to keeping it open. ` +
+          `"Added to cart"/"added the entry" is rarely the whole job — ask something concrete and natural about ` +
+          `what's actually likely next for this specific task (checkout? another item? another edit?), not a ` +
+          `generic "anything else." Never call finish_task(${JSON.stringify(item.taskId)}) in the same turn you're ` +
+          `asking that — that closes the tab out from under your own question. Only call it once you actually ` +
+          `know there's nothing more (they said so, or it's unambiguous) — call tell_task(${JSON.stringify(item.taskId)}, ` +
+          `...) to keep it going with whatever comes back.`;
       }
       if (item.needsResolution) {
         return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +

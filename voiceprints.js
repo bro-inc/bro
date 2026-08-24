@@ -24,6 +24,21 @@ const SAMPLE_RATE = 16000; // TitaNet's required input rate
 // person, one session) — re-validate with more data before trusting this in anything sensitive
 // (wallet/payment gating), and this is still a discuss-with-Akshat-before-prod item.
 const MATCH_THRESHOLD = 0.35;
+
+// Looser threshold specifically for the wake-word TRIGGER check — real-device testing (2026-08-24,
+// post enrollment-averaging fix) showed a consistent, structural gap: the trigger check only has
+// the ~1s "hey jarvis" phrase itself to work with, so genuine scores there cluster right on top of
+// MATCH_THRESHOLD (0.33-0.38 across repeated genuine attempts), while the SAME enrolled user's
+// scores on the response-level check right after (a real spoken answer, more audio) sat
+// comfortably higher (0.43-0.54). That's not the trigger check being more accurate — it's a
+// structurally weaker signal, and holding it to the same bar as a full utterance was mostly
+// producing false rejects on genuine attempts, not catching more impostors.
+// Deliberately safe to loosen: this only gates whether the wake word starts a conversation
+// ("Yeah?") at all — it does NOT gate whether anything actually happens. The response-level check
+// right after (still at the full MATCH_THRESHOLD) is what has to pass before a real task runs, and
+// that one has consistently shown better genuine/impostor separation. Defense in depth, not a
+// weakened gate overall.
+const TRIGGER_MATCH_THRESHOLD = 0.3;
 const ENROLL_WINDOW_SECONDS = 5; // enrollment audio is embedded in windows this long, then averaged
 
 let sidecarUrl = null;
@@ -106,25 +121,34 @@ function loadProfileWithWeight(userId) {
   return { vector: Float32Array.from(embedding), weight: weight ?? 1 };
 }
 
-// pcm: Int16Array of utterance audio at SAMPLE_RATE (the window around a wake-word trigger).
-// Returns whether it matches this user's enrolled voice. No profile yet -> never matches, rather
-// than throwing — a user who hasn't enrolled just never passes the gate until they do.
-export async function classifySpeaker(userId, pcm) {
+// pcm: Int16Array of utterance audio at SAMPLE_RATE (the window around a wake-word trigger, or a
+// spoken response — see `context`). Returns whether it matches this user's enrolled voice. No
+// profile yet -> never matches, rather than throwing — a user who hasn't enrolled just never
+// passes the gate until they do.
+//
+// context: "trigger" (looser TRIGGER_MATCH_THRESHOLD, see that const's comment) or anything else /
+// omitted (the standard, stricter MATCH_THRESHOLD — every response-level check uses this). Kept as
+// a fixed named context rather than accepting a raw threshold from the caller on purpose: this is
+// reached over HTTP (server.js's /voiceprint/classify) behind session-token auth only, not
+// app-identity — a client-supplied numeric threshold would let anyone holding a valid token dial
+// their own bar down to 0 and always match. A named context bounds the caller to one of the two
+// values actually defined here.
+export async function classifySpeaker(userId, pcm, context) {
   const profile = loadProfile(userId);
   if (!profile || !pcm || pcm.length === 0) return { matched: false, score: 0 };
 
   const vec = await embed(pcm);
   if (!vec) return { matched: false, score: 0 };
 
+  const threshold = context === "trigger" ? TRIGGER_MATCH_THRESHOLD : MATCH_THRESHOLD;
   const score = cosineSim(vec, profile);
-  const matched = score >= MATCH_THRESHOLD;
+  const matched = score >= threshold;
   // Logged unconditionally (not just on mismatch) so we get a real distribution of both
   // genuine- and impostor-speaker scores against THIS app's actual mic/capture path, instead of
-  // tuning MATCH_THRESHOLD blind again the way it got carried over from mans-best-friend in the
-  // first place (see that const's comment above) — needed after a real false-accept (a friend's
-  // voice matched) showed 0.1 is too permissive here. Safe to leave in past this round of tuning;
-  // it's one line per classify call, not per-frame.
-  console.log(`[voiceprint] classify userId=${userId} score=${score.toFixed(4)} matched=${matched} threshold=${MATCH_THRESHOLD}`);
+  // tuning thresholds blind the way MATCH_THRESHOLD got carried over from mans-best-friend in the
+  // first place (see that const's comment above). Safe to leave in long-term; it's one line per
+  // classify call, not per-frame.
+  console.log(`[voiceprint] classify userId=${userId} context=${context ?? "default"} score=${score.toFixed(4)} matched=${matched} threshold=${threshold}`);
   return { matched, score };
 }
 

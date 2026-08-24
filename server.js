@@ -330,16 +330,21 @@ httpServer.on("request", (req, res) => {
 
   if (pathname === "/voiceprint/classify" && req.method === "POST") {
     setCorsHeaders(res);
-    const userId = verifySessionToken(new URL(req.url, "http://localhost").searchParams.get("token"));
+    const url = new URL(req.url, "http://localhost");
+    const userId = verifySessionToken(url.searchParams.get("token"));
     if (!userId) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Missing or invalid session token." }));
       return;
     }
+    // "trigger" (looser TRIGGER_MATCH_THRESHOLD) vs. omitted/anything else (standard
+    // MATCH_THRESHOLD) — see voiceprints.js's classifySpeaker for why this is a fixed named
+    // context rather than a client-supplied numeric threshold.
+    const context = url.searchParams.get("context");
     readRawBody(req)
       .then(async (body) => {
         const pcm = new Int16Array(body.buffer, body.byteOffset, body.length / 2);
-        const result = await classifySpeaker(userId, pcm);
+        const result = await classifySpeaker(userId, pcm, context);
         // `enrolled` lets the caller (WakeWordPlugin's voice gate) tell "no profile to check
         // against" apart from "profile exists, didn't match" — matched is always false in both
         // cases otherwise, and those need very different handling (let the wake word through

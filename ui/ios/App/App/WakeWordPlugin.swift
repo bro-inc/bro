@@ -118,9 +118,15 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
   ///   2. The classify call itself fails (network blip, server hiccup) — a broken gate check
   ///      should never be what silently breaks the wake word for its legitimate owner.
   /// Only genuinely blocks when a profile exists (enrolled: true) and the voice doesn't match it.
+  ///
+  /// context=trigger asks the server for its looser TRIGGER_MATCH_THRESHOLD (see voiceprints.js's
+  /// classifySpeaker) instead of the standard one — the trigger check only has the ~1s "hey
+  /// jarvis" phrase to work with, real testing showed genuine scores there land structurally lower
+  /// than a full spoken response does, and this only gates whether "Yeah?" gets spoken at all, not
+  /// whether anything real happens (the response right after still uses the standard threshold).
   private static func verifySpeaker(token: String, apiBase: String, completion: @escaping (_ matched: Bool, _ enrolled: Bool) -> Void) {
     let samples = WakeWordDetector.shared.recentAudioForVerification()
-    guard !samples.isEmpty, let url = URL(string: "\(apiBase)/voiceprint/classify?token=\(token)") else {
+    guard !samples.isEmpty, let url = URL(string: "\(apiBase)/voiceprint/classify?token=\(token)&context=trigger") else {
       completion(true, false)
       return
     }

@@ -29,13 +29,18 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * The single, always-alive owner of the /bridge websocket for the whole duration of one hands-free
- * conversation session — started by a wake-word trigger (see WakeWordPlugin.startFromWakeStatic)
- * and kept running turn after turn (speaking mainAgentTurn's replies aloud, listening for whatever
- * comes next, all through server.js's "user_message" protocol) until the answer window expires
- * with nothing new said, same lifetime rule as ui/conversation/main.js's own listenOneTurn/
- * armNextTurn loop — this IS that state machine, ported to Kotlin. See the top-level class doc on
- * each function below for how each piece maps back to its ui/conversation/main.js counterpart.
+ * The single, always-alive owner of the /bridge websocket for the WHOLE app session — started once
+ * at app launch (see startIdleStatic, called from WakeWordPlugin.start()) and never fully torn
+ * down again until wake-word listening is explicitly disarmed (shutdown()). Direct counterpart of
+ * the browser client's own always-open tab/bridge socket, not just of its per-conversation turn
+ * loop: this service spends most of its life idle (wake-word detector owns the mic, server knows
+ * via client_idle it's safe to speak up unprompted — see enterIdle()) and only actively listens
+ * for the duration of one real conversation (a wake trigger, or a proactive push arriving while
+ * idle — see enterActive()/enterActiveFromWake()), returning to idle afterward rather than
+ * stopping. `history`/`pendingQuestion` persist across that whole session, same as the browser
+ * client's own module-level state does. See each function below for how it maps back to its
+ * ui/conversation/main.js counterpart (sendToMainAgent/handleMainReplyMessage/handleCheckpoint/
+ * armGiveupTimer/setClientIdle/maybeSurfaceNow).
  *
  * This replaces the old ask_questions/confirm_action-based protocol entirely — those never
  * round-trip through bridge.js anymore (see bridge.js's own comment: ask_user/request_confirmation
@@ -71,20 +76,16 @@ class BroBackgroundService : Service() {
     // needing the wake word again after ANY reply.
     private const val ANSWER_WINDOW_MS = 20_000L
 
-    private const val ACTION_START_FROM_WAKE = "com.akshat.bro.START_FROM_WAKE"
-
     var instance: BroBackgroundService? = null
       private set
 
-    /** Called from WakeWordPlugin the instant the on-device detector fires. Starts the Android
-     *  Service fresh (it isn't necessarily running yet — the wake-word detector runs independently
-     *  of it) with a flag telling onStartCommand to run the wake-triggered flow once it's up,
-     *  rather than just idling the way a plain BroBackgroundPlugin.start() call would (that path,
-     *  from app.js's own foreground-typed/tapped flow, is unchanged and out of scope here — see
-     *  project.md). */
-    fun startFromWakeStatic(context: Context, token: String, apiBase: String) {
+    /** Called once from WakeWordPlugin.start() (app launch) — starts this service as a
+     *  session-long presence, exactly like the browser client's own bridge socket: it stays
+     *  connected and armed the whole time the app has wake-word listening on, not just for the
+     *  duration of one conversation. Idempotent (Android just re-delivers to the same running
+     *  instance via onStartCommand if it's already up). */
+    fun startIdleStatic(context: Context, token: String, apiBase: String) {
       val intent = Intent(context, BroBackgroundService::class.java)
-      intent.action = ACTION_START_FROM_WAKE
       intent.putExtra("token", token)
       intent.putExtra("apiBase", apiBase)
       context.startForegroundService(intent)
@@ -103,10 +104,19 @@ class BroBackgroundService : Service() {
   private val handler = Handler(mainLooper)
   private var shuttingDown = false
 
+  // True whenever nothing is actively being listened for — wake-word detector owns the mic, bridge
+  // socket is connected, server knows via client_idle that it's safe to interrupt unprompted.
+  // False for the whole duration of an active conversation (from a wake trigger or a proactive
+  // push through to the answer window finally closing). Starts true — the service always begins
+  // idle (see onStartCommand/onCreate), same as the browser client arming wake-word listening the
+  // instant it opens, before any conversation has happened.
+  @Volatile private var isIdle = true
+
   // --- Conversation state — direct counterparts of ui/conversation/main.js's own module-level
-  // `history`/`pendingQuestion`/`pendingQuestionAt`. One instance's worth per service lifetime
-  // (a fresh wake trigger always starts a brand new Service instance, so these never need an
-  // explicit reset — unlike the browser client, which reuses one long-lived page/module).
+  // `history`/`pendingQuestion`/`pendingQuestionAt`. This service instance now lives for the whole
+  // app session (see startIdleStatic's own comment), same lifetime as the browser client's own
+  // page/module — so, same as that client, `history` just keeps growing across every conversation
+  // for as long as the session lasts, never reset mid-session.
   private val history = JSONArray()
   private var pendingQuestion: String? = null
   private var pendingQuestionAt: Long = 0L
@@ -126,16 +136,24 @@ class BroBackgroundService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val alreadyConnected = bridgeWs != null
     intent?.getStringExtra("token")?.let { token = it }
     intent?.getStringExtra("apiBase")?.let { apiBase = it }
     shuttingDown = false
-    val fromWake = intent?.action == ACTION_START_FROM_WAKE
-    startForeground(NOTIF_ID, buildOngoingNotification(if (fromWake) "Bro is listening…" else "Bro is working on your task."))
-    // Fire-and-forget, same as BroBackgroundService.swift's start() — doesn't block on the socket
-    // actually opening before speaking/listening; by the time speakThenListen's own TTS+STT round
-    // trip finishes (a few real seconds), the socket is essentially always open by then.
-    connectBridge()
-    if (fromWake) beginFromWake()
+    startForeground(NOTIF_ID, buildOngoingNotification(idleNotificationText()))
+    if (!alreadyConnected) {
+      // Wake-word listening starts right now, independent of the socket — it's a purely local,
+      // on-device detector with no network dependency of its own, so there's no real reason for a
+      // slow/flaky connection to delay "always listening for the wake word" by even a few seconds.
+      // client_idle (the part that DOES need the socket) is sent separately, once connectBridge's
+      // own onOpen confirms it genuinely exists — see enterIdle().
+      try {
+        WakeWordDetector.get(applicationContext).start()
+      } catch (e: Exception) {
+        android.util.Log.e("BroBackground", "failed to start wake-word detector", e)
+      }
+      connectBridge() // Android can redeliver onStartCommand for an already-running instance (e.g. token/apiBase refresh) — don't open a second socket on top of a live one
+    }
     return START_STICKY
   }
 
@@ -145,6 +163,7 @@ class BroBackgroundService : Service() {
     bridgeWs = null
     stopListeningLoop()
     pendingMainAgentCallbacks.clear()
+    WakeWordDetector.get(applicationContext).stop()
     if (::tts.isInitialized) tts.shutdown()
     if (instance === this) instance = null
     super.onDestroy()
@@ -152,12 +171,25 @@ class BroBackgroundService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  /** Called from WakeWordPlugin.stop() — a real, final shutdown (app signed out, wake-word
+   *  disarmed entirely), as opposed to just going idle between conversations. Unlike every other
+   *  path in this class, this is the one place that's actually allowed to call stopSelf(). */
+  fun shutdown() {
+    stopSelf()
+  }
+
   // --- Bridge websocket -------------------------------------------------------------------------
 
   private fun connectBridge() {
     val wsBase = apiBase.replaceFirst(Regex("^http"), "ws")
     val request = Request.Builder().url("$wsBase/bridge?token=$token").build()
     bridgeWs = client.newWebSocket(request, object : WebSocketListener() {
+      override fun onOpen(webSocket: WebSocket, response: Response) {
+        // Only re-enter idle here if nothing's actively happening — a reconnect landing mid
+        // conversation (a real, if rare, drop) shouldn't yank the mic away from a live listen.
+        if (isIdle) enterIdle()
+      }
+
       override fun onMessage(webSocket: WebSocket, text: String) = handleBridgeMessage(text)
 
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -168,6 +200,53 @@ class BroBackgroundService : Service() {
     })
   }
 
+  // --- Idle <-> active conversation state ---------------------------------------------------------
+  // Direct counterpart of the browser client's own always-open bridge socket + wake-word-armed
+  // idle state + its "client_idle" ping (see agent.js's clientIdle/maybeSurfaceNow) — this service
+  // now lives exactly like that tab does: connected and idle by default, only ever actively
+  // listening for the duration of one real conversation, and always returning to idle afterward
+  // rather than shutting down.
+
+  private fun idleNotificationText() = "Bro is listening for \"hey jarvis\"…"
+
+  /** Enter (or re-enter) idle: the wake-word detector owns the mic, and the server knows via
+   *  client_idle that it's safe to speak up unprompted the moment something needs the user — same
+   *  gate agent.js's maybeSurfaceNow checks before ever sending a proactive push. Safe to call
+   *  repeatedly (a reconnect, a second "gave up" in a row) — both the detector's own start() and
+   *  the server's clientIdle Set are idempotent. */
+  private fun enterIdle() {
+    isIdle = true
+    pendingQuestion = null
+    bridgeWs?.send(JSONObject().put("type", "client_idle").toString())
+    try {
+      WakeWordDetector.get(applicationContext).start()
+    } catch (e: Exception) {
+      android.util.Log.e("BroBackground", "failed to (re)start wake-word detector", e)
+    }
+    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+      .notify(NOTIF_ID, buildOngoingNotification(idleNotificationText()))
+  }
+
+  /** Claims the mic away from the wake-word detector for an active conversation — called right
+   *  before either a fresh wake trigger (WakeWordPlugin) or an idle-time proactive push takes over
+   *  listening. Must run off the detector's own recording thread (see WakeWordPlugin's own comment
+   *  on why — stop() joins that thread, so calling this synchronously from inside an onTrigger
+   *  callback still running on it would deadlock). */
+  private fun enterActive() {
+    isIdle = false
+    WakeWordDetector.get(applicationContext).stop()
+    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+      .notify(NOTIF_ID, buildOngoingNotification("Bro is listening…"))
+  }
+
+  /** Called from WakeWordPlugin the instant the on-device detector fires — this service is always
+   *  already running by then (started once at app launch, see startIdleStatic), so this is just a
+   *  direct state-transition call, not a fresh service start. */
+  fun enterActiveFromWake() {
+    enterActive()
+    beginFromWake()
+  }
+
   private fun handleBridgeMessage(text: String) {
     val msg = try { JSONObject(text) } catch (e: Exception) { return }
     val type = msg.optString("type")
@@ -176,12 +255,19 @@ class BroBackgroundService : Service() {
 
     if (!msg.has("id")) {
       // No id -> either a proactive main_reply/main_reply_error (a background task checking in
-      // unprompted — agent.js's maybeSurfaceNow) or something else entirely unhandled here.
-      // Mirrors ui/conversation/main.js's handleMainReplyMessage for the proactive case, minus
-      // its "defer until the current turn ends" queuing — a real collision (a proactive push
-      // landing mid-listen) is rare enough for this MVP to just speak over whatever's happening
-      // rather than port that whole deferral mechanism too.
-      if (type == "main_reply" || type == "main_reply_error") handleReplyMessage(userText = null, msg)
+      // unprompted — agent.js's maybeSurfaceNow, gated server-side on the client_idle ping
+      // enterIdle() sends) or something else entirely unhandled here. Mirrors
+      // ui/conversation/main.js's handleMainReplyMessage for the proactive case, minus its "defer
+      // until the current turn ends" queuing — a real collision (this landing mid-listen, on top
+      // of an already-active conversation) is rare enough for this MVP to just speak over whatever
+      // is happening rather than port that whole deferral mechanism too.
+      if (type == "main_reply" || type == "main_reply_error") {
+        // The common case this exists for: arriving while idle, wake-word detector holding the
+        // mic. Claim it back exactly like a real wake trigger would before speaking/listening —
+        // this IS "the same live-notification behavior as the web harness" (see project.md).
+        if (isIdle) enterActive()
+        handleReplyMessage(userText = null, msg)
+      }
       return
     }
 
@@ -227,7 +313,7 @@ class BroBackgroundService : Service() {
     speakThenListen("Yeah?") { transcript ->
       val trimmed = transcript.trim()
       if (trimmed.isEmpty()) {
-        speak("Didn't catch that.") { endConversation() }
+        speak("Didn't catch that.") { enterIdle() }
         return@speakThenListen
       }
       sendUserMessage(trimmed, directednessCheckNeeded = false) { reply -> handleReplyMessage(trimmed, reply) }
@@ -273,31 +359,25 @@ class BroBackgroundService : Service() {
   }
 
   /** Re-arms listening for whatever's left of the answer window, same rule as
-   *  ui/conversation/main.js's armGiveupTimer/armNextTurn. Ends the whole conversation (stop this
-   *  service, hand back off to the on-device wake-word detector) once the window's actually up. */
+   *  ui/conversation/main.js's armGiveupTimer/armNextTurn. Returns to idle (NOT a full service
+   *  stop — see enterIdle's own comment) once the window's actually up: the wake-word detector
+   *  gets the mic back, but the bridge connection and this session's whole `history` stay alive,
+   *  exactly like the browser tab does between conversations. */
   private fun continueListening() {
     val remaining = ANSWER_WINDOW_MS - (System.currentTimeMillis() - pendingQuestionAt)
-    if (remaining <= 0) { endConversation(); return }
+    if (remaining <= 0) {
+      android.util.Log.i("BroBackground", "nothing new said — back to wake-word listening")
+      enterIdle()
+      return
+    }
     startListening(remaining.coerceAtMost(30_000L)) { transcript ->
       val trimmed = transcript.trim()
-      if (trimmed.isEmpty()) { endConversation(); return@startListening }
+      if (trimmed.isEmpty()) {
+        android.util.Log.i("BroBackground", "nothing new said — back to wake-word listening")
+        enterIdle()
+        return@startListening
+      }
       sendUserMessage(trimmed, directednessCheckNeeded = true) { reply -> handleReplyMessage(trimmed, reply) }
-    }
-  }
-
-  private fun endConversation() {
-    android.util.Log.i("BroBackground", "nothing new said — giving up, back to wake-word listening")
-    pendingQuestion = null
-    stopSelf() // triggers onDestroy -> bridge socket closes, listening loop stops
-    // Re-arm on-device wake-word listening now that this session's own mic use is done. Unlike
-    // WakeWordDetector.swift's restartWakeWordDetector (which retries on a backoff to work around
-    // AVAudioSession category-contention failures), Android's AudioRecord doesn't hit that same
-    // class of failure switching straight from one mic client to another, so a single attempt is
-    // enough here.
-    try {
-      WakeWordDetector.get(applicationContext).start()
-    } catch (e: Exception) {
-      android.util.Log.e("BroBackground", "failed to restart wake-word detector", e)
     }
   }
 

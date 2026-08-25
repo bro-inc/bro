@@ -58,21 +58,16 @@ final class SharedMicInput {
     try session.setActive(true)
 
     let inputNode = engine.inputNode
-    // .voiceChat session mode alone does NOT turn on iOS's actual voice-processing DSP chain
-    // (AEC + AGC + noise suppression) — that's a separate opt-in on the engine's input node, and
-    // this file never had it (confirmed: previously not set anywhere in this codebase). Real
-    // testing this whole session showed genuine-voice classify scores swinging surprisingly
-    // widely (as low as ~0.10, as high as ~0.62, for the SAME person) — background noise and
-    // inconsistent capture volume are a very plausible chunk of that, and this is the direct,
-    // purpose-built fix for exactly that, not another threshold/window tweak. Best-effort: caught
-    // rather than thrown, since losing noise suppression is a quality regression, not a reason to
-    // break the mic entirely (unlike every other failure in this function, which does propagate).
-    // Must happen before reading inputFormat below — enabling it can change the node's format.
-    do {
-      try inputNode.setVoiceProcessingEnabled(true)
-    } catch {
-      NSLog("[SharedMicInput] voice processing (noise suppression/AGC) unavailable, continuing without it: \(error)")
-    }
+    // Tried enabling iOS's voice-processing DSP chain here (AEC/AGC/noise suppression) via
+    // inputNode.setVoiceProcessingEnabled(true) — reverted (2026-08-24) after real-device testing
+    // showed it throws continuous "auou/vpio/appl, render err: -1" from the underlying Voice-
+    // Processing I/O unit. Root cause: VPIO needs a properly connected output/render graph to
+    // function (its echo-cancellation reference needs output frames to actually be rendered each
+    // cycle), and this engine only ever taps input — nothing is connected to engine.outputNode at
+    // all. Revisiting this needs wiring up that output side correctly (e.g. a connected, silenced
+    // mixer/output node) rather than just flipping the one flag, and that's real surface area to
+    // get right without live-device feedback at every step — reverted rather than guessed at
+    // further, since a broken mic is worse than the noise-suppression gain would be.
     let inputFormat = inputNode.outputFormat(forBus: 0)
     guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true) else {
       throw NSError(domain: "SharedMicInput", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono target audio format"])

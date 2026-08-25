@@ -1,0 +1,70 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>wakeword test harness</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+  #score { font-size: 48px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #bar { height: 24px; background: #eee; border-radius: 4px; overflow: hidden; margin: 8px 0 24px; }
+  #bar > div { height: 100%; background: #5b3fe5; width: 0%; transition: width 60ms linear; }
+  button { font-size: 16px; padding: 10px 20px; margin-right: 8px; }
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #f7f7f7;
+         padding: 12px; height: 320px; overflow-y: auto; border-radius: 6px; }
+  .stat { color: #666; }
+
+  /* --- wallet sheet: functional port of ui/src/app.js's openSheet/closeSheet + wallet_* handlers
+     (see main.js) — same payload contracts over the bridge socket as the real app, minimal styling
+     (no card-brand gradients/live preview) since this exists to let load_login/load_saved_card be
+     tested end to end on web instead of needing a phone. */
+  .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: flex-end;
+             justify-content: center; z-index: 50; }
+  .overlay.hidden { display: none; }
+  .sheet { background: #fff; width: 100%; max-width: 480px; border-radius: 16px 16px 0 0; padding: 20px 20px 28px;
+           max-height: 80vh; overflow-y: auto; box-sizing: border-box; }
+  .sheet-header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .sheet-header .title { font-weight: 700; font-size: 17px; flex: 1; }
+  .sheet-header .cancel, .sheet-header .back { color: #5b3fe5; cursor: pointer; font-size: 14px; }
+  .section-label { font-size: 12px; color: #888; margin: 10px 0 2px; }
+  .sheet-row, .add-row, .card-row { display: flex; align-items: center; gap: 12px; padding: 12px 4px;
+                                     cursor: pointer; border-bottom: 1px solid #f0f0f0; }
+  .sheet-row:hover, .add-row:hover, .card-row:hover { background: #faf9ff; }
+  .sheet-row .label, .add-row .label { flex: 1; font-size: 15px; }
+  .card-row .details { flex: 1; }
+  .card-row .masked { font-weight: 600; }
+  .card-row .expires, .provider-caption { font-size: 12px; color: #888; }
+  .field-label { font-size: 12px; color: #666; margin: 10px 0 4px; }
+  .field-input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 8px; font-size: 15px;
+                 box-sizing: border-box; }
+  .field-row { display: flex; gap: 10px; }
+  .field-row .field-group { flex: 1; }
+  .form-error { background: #fee; color: #a33; padding: 8px 10px; border-radius: 8px; font-size: 13px;
+                margin-bottom: 8px; }
+  .sheet-btn-primary { width: 100%; margin-top: 14px; padding: 12px; background: #5b3fe5; color: #fff;
+                       border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+  .sheet-btn-primary:disabled { background: #ccc; cursor: default; }
+</style>
+</head>
+<body>
+  <h2>wake word + voice pipeline test (mirrors WakeWordDetector.swift / BroBackgroundService.swift)</h2>
+
+  <div>
+    <label>API base: <input id="apiBase" value="http://localhost:8787" size="28" /></label>
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div style="margin-top:16px">wake score (threshold 0.5)</div>
+  <div id="score">0.0000</div>
+  <div id="bar"><div id="barFill"></div></div>
+  <div id="status" style="font-size:14px;color:#5b3fe5;font-weight:600;margin-bottom:8px">idle</div>
+  <div id="log"></div>
+
+  <div id="overlay" class="overlay hidden">
+    <div class="sheet"><div id="sheetBody"></div></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

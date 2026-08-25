@@ -11,6 +11,16 @@ import { registerPlugin } from "@capacitor/core";
 // foreground.
 const BroBackground = registerPlugin("BroBackground");
 
+// Native on-device wake-word detection (iOS only for now — see ui/ios/App/App/WakeWordDetector.swift).
+// Currently listens for "hey jarvis" as a stand-in for "hey bro" (that needs a real trained
+// model — see project.md). On trigger, WakeWordPlugin.swift hands off entirely natively to
+// BroBackgroundService.startFromWake() — speaks, listens, and starts the task over the bridge
+// socket itself, with no JS involved, so it works with the screen off/app backgrounded, not just
+// foregrounded. The 'wake' event below (see the addListener call further down) is only a
+// best-effort UI hook for whenever the app happens to be open when it fires. No Android
+// implementation yet, so WakeWord.start() below just silently does nothing there.
+const WakeWord = registerPlugin("WakeWord");
+
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
 // plugin's own docs, even for the native iOS/Android flows (it's used as the "server client
 // ID" so the resulting idToken is verifiable). Nothing here works until this is real. This MUST
@@ -111,6 +121,13 @@ function enterApp(sessionToken) {
   mainScreen.classList.remove("hidden");
   connectBridge(sessionToken);
   checkPendingBackgroundRequest();
+  // Arms hands-free activation for the whole session — no native impl on Android yet, so this
+  // just silently no-ops there (see the WakeWord registerPlugin comment above). token/apiBase are
+  // captured natively for reuse on every future trigger, not just this call — see
+  // WakeWordPlugin.swift.
+  WakeWord.start({ token: sessionToken, apiBase: API_BASE })
+    .then(() => remoteLog('[wakeword] detector armed'))
+    .catch((e) => remoteLog(`[wakeword] unavailable: ${e}`));
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -509,13 +526,15 @@ function startTask(prompt) {
   // stops this socket's own close handler from racing the handoff and reconnecting on top of it.
   suspendReconnect = true;
   socket.close();
-  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE }).catch((e) => {
-    // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
-    // the app still works, just without the hands-free background loop.
-    console.warn('[bro-background] unavailable, staying on direct socket', e);
-    suspendReconnect = false;
-    connectBridge(currentSessionToken);
-  });
+  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
+    .then(() => remoteLog('[bro-background] running — bridge handed off for hands-free task'))
+    .catch((e) => {
+      // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
+      // the app still works, just without the hands-free background loop.
+      remoteLog(`[bro-background] unavailable, staying on direct socket: ${e}`);
+      suspendReconnect = false;
+      connectBridge(currentSessionToken);
+    });
 }
 
 async function showTransient(text) {
@@ -1073,7 +1092,7 @@ const HANDLERS = {
 function connectBridge(sessionToken) {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   socket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
-  socket.addEventListener('open', () => console.log('[bridge] connected'));
+  socket.addEventListener('open', () => remoteLog('[bridge] connected'));
   socket.addEventListener('close', () => { if (!suspendReconnect) setTimeout(() => connectBridge(sessionToken), 2000); });
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
@@ -1118,6 +1137,16 @@ BroBackground.addListener('bridgeMessage', async (msg) => {
 BroBackground.addListener('taskFinished', (msg) => {
   if (msg.type === 'task_done') onTaskDone(msg.result);
   else if (msg.type === 'task_error') onTaskError(msg.error);
+});
+
+// --- Wake-word activation (iOS) ---------------------------------------------------------------
+// Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see
+// project.md) — but by the time this listener runs, BroBackgroundService.startFromWake() has
+// already spoken, listened, and started the task natively (see WakeWordPlugin.swift); this fires
+// purely as a best-effort UI hook for whenever the app happens to be foregrounded when it
+// happens, and nothing about the actual task depends on it running.
+WakeWord.addListener('wake', ({ score }) => {
+  remoteLog(`[wakeword] triggered (score=${score})`);
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

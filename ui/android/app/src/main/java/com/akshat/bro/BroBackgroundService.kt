@@ -269,8 +269,11 @@ class BroBackgroundService : Service() {
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = stopAndReport()
     })
 
-    // Safety net — never listen forever if endpointing never fires (e.g. total silence).
-    handler.postDelayed({ stopAndReport() }, 15_000)
+    // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
+    // clear server.js's 10s endpointing wait with real room left for actual speech before it, not
+    // just barely exceed the pause itself — 15s was fine against the old ~10ms default but would
+    // now cut someone off mid-thought right as a legitimate pause was about to finalize.
+    handler.postDelayed({ stopAndReport() }, 30_000)
   }
 
   private fun stopListeningLoop() {

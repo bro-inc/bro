@@ -112,6 +112,17 @@ class BroBackgroundService : Service() {
   // instant it opens, before any conversation has happened.
   @Volatile private var isIdle = true
 
+  // Direct counterparts of ui/conversation/main.js's own userTurnActive/assistantSpeaking/
+  // pendingProactive — see routeBridgeMessage's own comment there for why BOTH flags have to be
+  // clear before an unprompted push is allowed through: userTurnActive alone flips false the
+  // instant a turn commits, well before its reply is done being spoken, which would otherwise let
+  // a second, unrelated proactive push start talking right on top of the first reply's still-
+  // playing audio. Single slot — at most one deferred push waits at a time (checkpoints are
+  // already serialized server-side, one open at a time).
+  @Volatile private var userTurnActive = false
+  @Volatile private var assistantSpeaking = false
+  private var pendingProactive: JSONObject? = null
+
   // --- Conversation state — direct counterparts of ui/conversation/main.js's own module-level
   // `history`/`pendingQuestion`/`pendingQuestionAt`. This service instance now lives for the whole
   // app session (see startIdleStatic's own comment), same lifetime as the browser client's own
@@ -254,19 +265,23 @@ class BroBackgroundService : Service() {
     if (type == "task_working") return // purely informational status ping; nothing to do natively
 
     if (!msg.has("id")) {
-      // No id -> either a proactive main_reply/main_reply_error (a background task checking in
+      // No id -> a proactive main_reply/main_reply_error (a background task checking in
       // unprompted — agent.js's maybeSurfaceNow, gated server-side on the client_idle ping
-      // enterIdle() sends) or something else entirely unhandled here. Mirrors
-      // ui/conversation/main.js's handleMainReplyMessage for the proactive case, minus its "defer
-      // until the current turn ends" queuing — a real collision (this landing mid-listen, on top
-      // of an already-active conversation) is rare enough for this MVP to just speak over whatever
-      // is happening rather than port that whole deferral mechanism too.
+      // enterIdle() sends). Direct counterpart of ui/conversation/main.js's routeBridgeMessage:
+      // defer it if the user is actively mid-turn or the assistant is still speaking ("we don't
+      // want to cut them off"), single slot (pendingProactive), delivered later by
+      // goIdleOrDeliverPending() at exactly the same priority point armNextTurn checks it —
+      // otherwise handle it right now.
       if (type == "main_reply" || type == "main_reply_error") {
-        // The common case this exists for: arriving while idle, wake-word detector holding the
-        // mic. Claim it back exactly like a real wake trigger would before speaking/listening —
-        // this IS "the same live-notification behavior as the web harness" (see project.md).
-        if (isIdle) enterActive()
-        handleReplyMessage(userText = null, msg)
+        if (userTurnActive || assistantSpeaking) {
+          pendingProactive = msg
+          android.util.Log.i("BroBackground", "deferring proactive push — ${if (userTurnActive) "mid-turn" else "assistant speaking"} — holding until it ends")
+        } else {
+          // The common case this exists for: arriving while idle, wake-word detector holding the
+          // mic. Claim it back exactly like a real wake trigger would before speaking/listening.
+          if (isIdle) enterActive()
+          handleReplyMessage(userText = null, msg)
+        }
       }
       return
     }
@@ -313,7 +328,7 @@ class BroBackgroundService : Service() {
     speakThenListen("Yeah?") { transcript ->
       val trimmed = transcript.trim()
       if (trimmed.isEmpty()) {
-        speak("Didn't catch that.") { enterIdle() }
+        speak("Didn't catch that.") { goIdleOrDeliverPending() }
         return@speakThenListen
       }
       sendUserMessage(trimmed, directednessCheckNeeded = false) { reply -> handleReplyMessage(trimmed, reply) }
@@ -359,26 +374,43 @@ class BroBackgroundService : Service() {
   }
 
   /** Re-arms listening for whatever's left of the answer window, same rule as
-   *  ui/conversation/main.js's armGiveupTimer/armNextTurn. Returns to idle (NOT a full service
-   *  stop — see enterIdle's own comment) once the window's actually up: the wake-word detector
-   *  gets the mic back, but the bridge connection and this session's whole `history` stay alive,
-   *  exactly like the browser tab does between conversations. */
+   *  ui/conversation/main.js's armGiveupTimer/armNextTurn. Once the window's actually up, defers
+   *  to goIdleOrDeliverPending() — NOT a full service stop (see enterIdle's own comment): the
+   *  wake-word detector gets the mic back, but the bridge connection and this session's whole
+   *  `history` stay alive, exactly like the browser tab does between conversations. */
   private fun continueListening() {
     val remaining = ANSWER_WINDOW_MS - (System.currentTimeMillis() - pendingQuestionAt)
     if (remaining <= 0) {
       android.util.Log.i("BroBackground", "nothing new said — back to wake-word listening")
-      enterIdle()
+      goIdleOrDeliverPending()
       return
     }
     startListening(remaining.coerceAtMost(30_000L)) { transcript ->
       val trimmed = transcript.trim()
       if (trimmed.isEmpty()) {
         android.util.Log.i("BroBackground", "nothing new said — back to wake-word listening")
-        enterIdle()
+        goIdleOrDeliverPending()
         return@startListening
       }
       sendUserMessage(trimmed, directednessCheckNeeded = true) { reply -> handleReplyMessage(trimmed, reply) }
     }
+  }
+
+  /** Called at every point the conversation would naturally continue or wind down — direct
+   *  counterpart of ui/conversation/main.js's armNextTurn(). Same priority order: an open answer
+   *  window always wins over a queued proactive push (continueListening only ever calls this once
+   *  the window's genuinely up, so that priority is implicit here); once there's truly nothing
+   *  else pending, a deferred push gets its turn before falling back to genuine idle. */
+  private fun goIdleOrDeliverPending() {
+    val next = pendingProactive
+    if (next != null) {
+      pendingProactive = null
+      android.util.Log.i("BroBackground", "turn ended — delivering held proactive push")
+      if (isIdle) enterActive()
+      handleReplyMessage(userText = null, next)
+      return
+    }
+    enterIdle()
   }
 
   private fun sendReply(id: String, payload: JSONObject) {
@@ -420,37 +452,35 @@ class BroBackgroundService : Service() {
 
   private fun speak(text: String) = speak(text, onDone = null)
 
+  /** `assistantSpeaking` is set for the true duration of playback (onStart -> onDone/onError), not
+   *  just while this call is pending — direct counterpart of ui/conversation/main.js's own
+   *  sayAndWait-scoped flag. Tracked on EVERY speak call, even the fire-and-forget one-off (the
+   *  wallet-prompt path) — a proactive push landing mid-utterance there deserves the same "don't
+   *  cut them off" treatment as any other. */
   private fun speak(text: String, onDone: (() -> Unit)?) {
     if (!ttsReady) { onDone?.invoke(); return }
-    if (onDone == null) {
-      tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
-      return
-    }
     val utteranceId = UUID.randomUUID().toString()
     tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-      override fun onStart(id: String?) {}
-      override fun onError(id: String?) { if (id == utteranceId) onDone() }
-      override fun onDone(id: String?) { if (id == utteranceId) onDone() }
+      override fun onStart(id: String?) { if (id == utteranceId) assistantSpeaking = true }
+      override fun onError(id: String?) { if (id == utteranceId) { assistantSpeaking = false; onDone?.invoke() } }
+      override fun onDone(id: String?) { if (id == utteranceId) { assistantSpeaking = false; onDone?.invoke() } }
     })
     tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
   }
 
   private fun speakThenListen(text: String, onResult: (String) -> Unit) {
     if (!ttsReady) { startListening(30_000L, onResult); return } // degrade gracefully rather than hang forever
-    val utteranceId = UUID.randomUUID().toString()
-    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-      override fun onStart(id: String?) {}
-      override fun onError(id: String?) { if (id == utteranceId) startListening(30_000L, onResult) }
-      override fun onDone(id: String?) { if (id == utteranceId) startListening(30_000L, onResult) }
-    })
-    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    speak(text) { startListening(30_000L, onResult) }
   }
 
   /** `timeoutMs`: the safety net if endpointing never fires (e.g. total silence) — also doubles as
    *  the outer "give up on the rest of the answer window" bound when called from
    *  continueListening(), capped to 30s either way so one very-early-in-the-window call still
-   *  can't hang far longer than a normal listen would. */
+   *  can't hang far longer than a normal listen would. `userTurnActive` is set for this call's
+   *  whole lifetime — direct counterpart of ui/conversation/main.js's own listenOneTurn-scoped
+   *  flag. */
   private fun startListening(timeoutMs: Long, onResult: (String) -> Unit) {
+    userTurnActive = true
     val sampleRate = 16000
     val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
     val bufSize = if (minBuf > 0) minBuf * 4 else sampleRate * 2
@@ -473,6 +503,7 @@ class BroBackgroundService : Service() {
       try { audioRecord.stop() } catch (e: Exception) { /* already stopped */ }
       audioRecord.release()
       sttWs.close(1000, "done")
+      userTurnActive = false // this listen is over — whatever comes next (commit or give up) is a fresh decision, not still "mid-turn"
       handler.post { onResult(finalTranscript) }
     }
 

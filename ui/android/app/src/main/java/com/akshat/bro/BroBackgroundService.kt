@@ -29,21 +29,29 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * The single, always-alive owner of the /bridge websocket for the whole duration of one running
- * task (see ui/src/app.js's startTask()/onTaskDone() — that's where this gets started/stopped).
- * Speaks ask_user/request_confirmation questions aloud (TextToSpeech) and answers them by
- * recording a reply (AudioRecord -> server.js's /stt Deepgram proxy) completely hands-free,
- * screen off or on — the same "active session" justification Maps uses for turn-by-turn audio:
- * legitimate the whole time a task the user started is actively running, not a permanent
- * always-on listener.
+ * The single, always-alive owner of the /bridge websocket for the whole duration of one hands-free
+ * conversation session — started by a wake-word trigger (see WakeWordPlugin.startFromWakeStatic)
+ * and kept running turn after turn (speaking mainAgentTurn's replies aloud, listening for whatever
+ * comes next, all through server.js's "user_message" protocol) until the answer window expires
+ * with nothing new said, same lifetime rule as ui/conversation/main.js's own listenOneTurn/
+ * armNextTurn loop — this IS that state machine, ported to Kotlin. See the top-level class doc on
+ * each function below for how each piece maps back to its ui/conversation/main.js counterpart.
  *
- * Anything wallet-related (wallet_pick_card, wallet_collect_identity, unlock_phone, etc.) is
- * deliberately NOT handled here — that always needs the real app open (explicit product decision,
- * not a technical limitation). If the app is in the foreground when one arrives, it's forwarded
- * live to BroBackgroundPlugin, which hands it to app.js's existing sheet UI exactly as before. If
- * the app isn't open, this speaks a short "open the app" prompt, posts a notification, and caches
- * the request (SharedPreferences, survives the app being fully killed) so app.js can pick it back
- * up the moment it opens — see consumePendingRequestJson() / BroBackgroundPlugin#consumePendingRequest.
+ * This replaces the old ask_questions/confirm_action-based protocol entirely — those never
+ * round-trip through bridge.js anymore (see bridge.js's own comment: ask_user/request_confirmation
+ * are folded into agent.js's mainAgentTurn/pendingItems voice queue now). Only two message shapes
+ * arrive on /bridge unprompted: a wallet-type or unlock_phone request (bridge.js's request(), always
+ * needs the real app open — handleWalletMessage below, UNCHANGED from before) and a proactive
+ * main_reply/main_reply_error (a background task checking in on its own). Everything else is a
+ * direct reply to a user_message this service itself sent, matched up by id.
+ *
+ * Anything wallet-related is deliberately NOT handled hands-free here — that always needs the real
+ * app open (explicit product decision, not a technical limitation). If the app is in the
+ * foreground when one arrives, it's forwarded live to BroBackgroundPlugin, which hands it to
+ * app.js's existing sheet UI exactly as before. If the app isn't open, this speaks a short "open
+ * the app" prompt, posts a notification, and caches the request (SharedPreferences, survives the
+ * app being fully killed) so app.js can pick it back up the moment it opens — see
+ * cachePendingRequest() / BroBackgroundPlugin#consumePendingRequest.
  */
 class BroBackgroundService : Service() {
 
@@ -53,8 +61,34 @@ class BroBackgroundService : Service() {
     private const val NEEDS_ATTENTION_NOTIF_ID = 2
     const val PENDING_PREFS = "bro_background_pending"
 
+    // Same literal as agent.js's exported NOT_FOR_ME — kept as a plain string constant rather
+    // than fetched from the server, same tradeoff ui/conversation/main.js accepted (its own copy
+    // is imported straight from agent.js since they're both Node; there's no equivalent shared
+    // import across the Kotlin/JS boundary, so this just has to be kept in sync by hand).
+    private const val NOT_FOR_ME = "NOT_FOR_ME"
+
+    // Mirrors ui/conversation/main.js's ANSWER_WINDOW_MS — how long to keep listening without
+    // needing the wake word again after ANY reply.
+    private const val ANSWER_WINDOW_MS = 20_000L
+
+    private const val ACTION_START_FROM_WAKE = "com.akshat.bro.START_FROM_WAKE"
+
     var instance: BroBackgroundService? = null
       private set
+
+    /** Called from WakeWordPlugin the instant the on-device detector fires. Starts the Android
+     *  Service fresh (it isn't necessarily running yet — the wake-word detector runs independently
+     *  of it) with a flag telling onStartCommand to run the wake-triggered flow once it's up,
+     *  rather than just idling the way a plain BroBackgroundPlugin.start() call would (that path,
+     *  from app.js's own foreground-typed/tapped flow, is unchanged and out of scope here — see
+     *  project.md). */
+    fun startFromWakeStatic(context: Context, token: String, apiBase: String) {
+      val intent = Intent(context, BroBackgroundService::class.java)
+      intent.action = ACTION_START_FROM_WAKE
+      intent.putExtra("token", token)
+      intent.putExtra("apiBase", apiBase)
+      context.startForegroundService(intent)
+    }
   }
 
   private lateinit var prefs: SharedPreferences
@@ -69,6 +103,20 @@ class BroBackgroundService : Service() {
   private val handler = Handler(mainLooper)
   private var shuttingDown = false
 
+  // --- Conversation state — direct counterparts of ui/conversation/main.js's own module-level
+  // `history`/`pendingQuestion`/`pendingQuestionAt`. One instance's worth per service lifetime
+  // (a fresh wake trigger always starts a brand new Service instance, so these never need an
+  // explicit reset — unlike the browser client, which reuses one long-lived page/module).
+  private val history = JSONArray()
+  private var pendingQuestion: String? = null
+  private var pendingQuestionAt: Long = 0L
+
+  // Keyed by the id this service itself generated for an outstanding user_message — mirrors
+  // ui/conversation/main.js's pendingMainAgentCallbacks. Cleared in onDestroy so a socket drop
+  // mid-request doesn't leak a callback forever (it just never fires, same as the request being
+  // abandoned client-side would be).
+  private val pendingMainAgentCallbacks = mutableMapOf<String, (JSONObject) -> Unit>()
+
   override fun onCreate() {
     super.onCreate()
     instance = this
@@ -81,8 +129,13 @@ class BroBackgroundService : Service() {
     intent?.getStringExtra("token")?.let { token = it }
     intent?.getStringExtra("apiBase")?.let { apiBase = it }
     shuttingDown = false
-    startForeground(NOTIF_ID, buildOngoingNotification("Bro is working on your task."))
+    val fromWake = intent?.action == ACTION_START_FROM_WAKE
+    startForeground(NOTIF_ID, buildOngoingNotification(if (fromWake) "Bro is listening…" else "Bro is working on your task."))
+    // Fire-and-forget, same as BroBackgroundService.swift's start() — doesn't block on the socket
+    // actually opening before speaking/listening; by the time speakThenListen's own TTS+STT round
+    // trip finishes (a few real seconds), the socket is essentially always open by then.
     connectBridge()
+    if (fromWake) beginFromWake()
     return START_STICKY
   }
 
@@ -91,6 +144,7 @@ class BroBackgroundService : Service() {
     bridgeWs?.close(1000, "service stopped")
     bridgeWs = null
     stopListeningLoop()
+    pendingMainAgentCallbacks.clear()
     if (::tts.isInitialized) tts.shutdown()
     if (instance === this) instance = null
     super.onDestroy()
@@ -114,6 +168,139 @@ class BroBackgroundService : Service() {
     })
   }
 
+  private fun handleBridgeMessage(text: String) {
+    val msg = try { JSONObject(text) } catch (e: Exception) { return }
+    val type = msg.optString("type")
+
+    if (type == "task_working") return // purely informational status ping; nothing to do natively
+
+    if (!msg.has("id")) {
+      // No id -> either a proactive main_reply/main_reply_error (a background task checking in
+      // unprompted — agent.js's maybeSurfaceNow) or something else entirely unhandled here.
+      // Mirrors ui/conversation/main.js's handleMainReplyMessage for the proactive case, minus
+      // its "defer until the current turn ends" queuing — a real collision (a proactive push
+      // landing mid-listen) is rare enough for this MVP to just speak over whatever's happening
+      // rather than port that whole deferral mechanism too.
+      if (type == "main_reply" || type == "main_reply_error") handleReplyMessage(userText = null, msg)
+      return
+    }
+
+    val id = msg.getString("id")
+    if (type == "main_reply" || type == "main_reply_error") {
+      // A reply to a user_message THIS service sent — route to whichever handler is waiting on
+      // this exact id (see sendUserMessage; the callback itself already closes over the user text
+      // that prompted it). A callback that's already gone (id not found) means this reply arrived
+      // for a turn that's since moved on; safe to just drop.
+      pendingMainAgentCallbacks.remove(id)?.invoke(msg)
+      return
+    }
+
+    // Anything else with an id (wallet_pick_card, wallet_collect_identity, unlock_phone, etc.) is
+    // an unprompted request from bridge.js's own request() — always needs the real app open.
+    val payload = msg.optJSONObject("payload") ?: JSONObject()
+    handleWalletMessage(id, type, payload)
+  }
+
+  // --- The conversation loop: user_message in, mainAgentTurn's reply out ------------------------
+  // Direct Kotlin counterpart of ui/conversation/main.js's sendToMainAgent/handleMainReplyMessage/
+  // handleCheckpoint trio, simplified for Android's discrete-turn model (see continueListening's
+  // own comment on why the browser's speculative-checkpoint/consideredStart machinery has nothing
+  // to port here — there's no single accumulating transcript across attempts to trim in the
+  // first place).
+
+  private fun sendUserMessage(userText: String, directednessCheckNeeded: Boolean, onReply: (JSONObject) -> Unit) {
+    val id = UUID.randomUUID().toString()
+    pendingMainAgentCallbacks[id] = onReply
+    val msg = JSONObject()
+      .put("type", "user_message")
+      .put("id", id)
+      .put("text", userText)
+      .put("history", history)
+      .put("directednessCheckNeeded", directednessCheckNeeded)
+    bridgeWs?.send(msg.toString())
+  }
+
+  /** Wake word fired — direct Kotlin counterpart of BroBackgroundService.swift's startFromWake().
+   *  A wake word is already unambiguous (directednessCheckNeeded=false), same rule
+   *  ui/conversation/main.js uses for its own wake-word-triggered turns. */
+  private fun beginFromWake() {
+    speakThenListen("Yeah?") { transcript ->
+      val trimmed = transcript.trim()
+      if (trimmed.isEmpty()) {
+        speak("Didn't catch that.") { endConversation() }
+        return@speakThenListen
+      }
+      sendUserMessage(trimmed, directednessCheckNeeded = false) { reply -> handleReplyMessage(trimmed, reply) }
+    }
+  }
+
+  /** Handles ANY main_reply/main_reply_error — whether it's this turn's own reply or an unrelated
+   *  proactive push (userText == null in that case, since nothing was said to prompt it). Direct
+   *  counterpart of ui/conversation/main.js's handleMainReplyMessage. */
+  private fun handleReplyMessage(userText: String?, msg: JSONObject) {
+    if (msg.optString("type") == "main_reply_error") {
+      val err = msg.optString("error", "something went wrong")
+      speak("Something went wrong: $err") {
+        // Same "stay listening after ANY reply" rule as a normal one below — an error is still a
+        // finished exchange, no reason to require the wake word again right after it.
+        pendingQuestion = err
+        pendingQuestionAt = System.currentTimeMillis()
+        continueListening()
+      }
+      return
+    }
+
+    val replyText = msg.optString("reply")
+    if (replyText.trim() == NOT_FOR_ME) {
+      // Not directed at the assistant — stay silent, leave pendingQuestion/pendingQuestionAt
+      // exactly as they were (same as ui/conversation/main.js), and just keep listening on
+      // whatever's left of the answer window. userText is deliberately never added to `history`
+      // here — same reasoning as the browser client's own commit-only-on-a-real-reply rule.
+      android.util.Log.i("BroBackground", "main agent judged this wasn't directed at it — staying silent, still listening")
+      continueListening()
+      return
+    }
+
+    speak(replyText.ifBlank { "…" }) {
+      if (userText != null) {
+        history.put(JSONObject().put("role", "user").put("content", userText))
+      }
+      history.put(JSONObject().put("role", "assistant").put("content", replyText))
+      pendingQuestion = replyText
+      pendingQuestionAt = System.currentTimeMillis()
+      continueListening()
+    }
+  }
+
+  /** Re-arms listening for whatever's left of the answer window, same rule as
+   *  ui/conversation/main.js's armGiveupTimer/armNextTurn. Ends the whole conversation (stop this
+   *  service, hand back off to the on-device wake-word detector) once the window's actually up. */
+  private fun continueListening() {
+    val remaining = ANSWER_WINDOW_MS - (System.currentTimeMillis() - pendingQuestionAt)
+    if (remaining <= 0) { endConversation(); return }
+    startListening(remaining.coerceAtMost(30_000L)) { transcript ->
+      val trimmed = transcript.trim()
+      if (trimmed.isEmpty()) { endConversation(); return@startListening }
+      sendUserMessage(trimmed, directednessCheckNeeded = true) { reply -> handleReplyMessage(trimmed, reply) }
+    }
+  }
+
+  private fun endConversation() {
+    android.util.Log.i("BroBackground", "nothing new said — giving up, back to wake-word listening")
+    pendingQuestion = null
+    stopSelf() // triggers onDestroy -> bridge socket closes, listening loop stops
+    // Re-arm on-device wake-word listening now that this session's own mic use is done. Unlike
+    // WakeWordDetector.swift's restartWakeWordDetector (which retries on a backoff to work around
+    // AVAudioSession category-contention failures), Android's AudioRecord doesn't hit that same
+    // class of failure switching straight from one mic client to another, so a single attempt is
+    // enough here.
+    try {
+      WakeWordDetector.get(applicationContext).start()
+    } catch (e: Exception) {
+      android.util.Log.e("BroBackground", "failed to restart wake-word detector", e)
+    }
+  }
+
   private fun sendReply(id: String, payload: JSONObject) {
     bridgeWs?.send(JSONObject().put("id", id).put("payload", payload).toString())
   }
@@ -124,55 +311,7 @@ class BroBackgroundService : Service() {
     sendReply(id, payload)
   }
 
-  private fun handleBridgeMessage(text: String) {
-    val msg = try { JSONObject(text) } catch (e: Exception) { return }
-
-    if (!msg.has("id")) {
-      val type = msg.optString("type")
-      if (type == "task_done" || type == "task_error") {
-        BroBackgroundPlugin.forwardRaw("taskFinished", msg.toString())
-        stopSelf()
-      }
-      return
-    }
-
-    val id = msg.getString("id")
-    val type = msg.optString("type")
-    val payload = msg.optJSONObject("payload") ?: JSONObject()
-
-    when (type) {
-      "ask_questions" -> handleAskQuestions(id, payload)
-      "confirm_action" -> handleConfirmAction(id, payload)
-      else -> handleWalletMessage(id, type, payload) // wallet_*, unlock_phone — always needs the app
-    }
-  }
-
-  // --- Voice loop: ask_user / request_confirmation ----------------------------------------------
-
-  private fun handleAskQuestions(id: String, payload: JSONObject) {
-    val questions = payload.optJSONArray("questions") ?: JSONArray()
-    val spoken = (0 until questions.length()).joinToString(". ") { questions.optString(it) }
-    speakThenListen(spoken.ifBlank { "I have a question for you." }) { transcript ->
-      val answers = JSONArray()
-      // Simplification: a hands-free reply is one utterance. If the agent batched multiple
-      // questions in one call (rare — see agent.js's system prompt, it asks one at a time in
-      // practice) the same transcript is used for every slot rather than trying to split it.
-      for (i in 0 until questions.length()) answers.put(transcript)
-      sendReply(id, JSONObject().put("answers", answers))
-    }
-  }
-
-  private fun handleConfirmAction(id: String, payload: JSONObject) {
-    val summary = payload.optString("summary")
-    speakThenListen("$summary. Say yes or no.") { transcript ->
-      val normalized = transcript.lowercase()
-      val yes = Regex("\\b(yes|yeah|yep|sure|confirm|go ahead|do it|okay)\\b").containsMatchIn(normalized)
-      val no = Regex("\\b(no|nope|cancel|don't|stop)\\b").containsMatchIn(normalized)
-      sendReply(id, JSONObject().put("value", yes && !no))
-    }
-  }
-
-  // --- Wallet handoff: always needs the real app ------------------------------------------------
+  // --- Wallet handoff: always needs the real app — unchanged from before ------------------------
 
   private fun handleWalletMessage(id: String, type: String, payload: JSONObject) {
     val prompt = walletPrompt(type)
@@ -199,23 +338,39 @@ class BroBackgroundService : Service() {
 
   // --- Speak (TTS) + listen (AudioRecord -> /stt) ------------------------------------------------
 
-  private fun speak(text: String) {
-    if (!ttsReady) return
-    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
-  }
+  private fun speak(text: String) = speak(text, onDone = null)
 
-  private fun speakThenListen(text: String, onResult: (String) -> Unit) {
-    if (!ttsReady) { startListening(onResult); return } // degrade gracefully rather than hang forever
+  private fun speak(text: String, onDone: (() -> Unit)?) {
+    if (!ttsReady) { onDone?.invoke(); return }
+    if (onDone == null) {
+      tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+      return
+    }
     val utteranceId = UUID.randomUUID().toString()
     tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
       override fun onStart(id: String?) {}
-      override fun onError(id: String?) { if (id == utteranceId) startListening(onResult) }
-      override fun onDone(id: String?) { if (id == utteranceId) startListening(onResult) }
+      override fun onError(id: String?) { if (id == utteranceId) onDone() }
+      override fun onDone(id: String?) { if (id == utteranceId) onDone() }
     })
     tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
   }
 
-  private fun startListening(onResult: (String) -> Unit) {
+  private fun speakThenListen(text: String, onResult: (String) -> Unit) {
+    if (!ttsReady) { startListening(30_000L, onResult); return } // degrade gracefully rather than hang forever
+    val utteranceId = UUID.randomUUID().toString()
+    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+      override fun onStart(id: String?) {}
+      override fun onError(id: String?) { if (id == utteranceId) startListening(30_000L, onResult) }
+      override fun onDone(id: String?) { if (id == utteranceId) startListening(30_000L, onResult) }
+    })
+    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+  }
+
+  /** `timeoutMs`: the safety net if endpointing never fires (e.g. total silence) — also doubles as
+   *  the outer "give up on the rest of the answer window" bound when called from
+   *  continueListening(), capped to 30s either way so one very-early-in-the-window call still
+   *  can't hang far longer than a normal listen would. */
+  private fun startListening(timeoutMs: Long, onResult: (String) -> Unit) {
     val sampleRate = 16000
     val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
     val bufSize = if (minBuf > 0) minBuf * 4 else sampleRate * 2
@@ -269,11 +424,7 @@ class BroBackgroundService : Service() {
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = stopAndReport()
     })
 
-    // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
-    // clear server.js's 10s endpointing wait with real room left for actual speech before it, not
-    // just barely exceed the pause itself — 15s was fine against the old ~10ms default but would
-    // now cut someone off mid-thought right as a legitimate pause was about to finalize.
-    handler.postDelayed({ stopAndReport() }, 30_000)
+    handler.postDelayed({ stopAndReport() }, timeoutMs)
   }
 
   private fun stopListeningLoop() {

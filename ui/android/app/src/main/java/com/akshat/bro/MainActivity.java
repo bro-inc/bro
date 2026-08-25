@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
     // Must run before super.onCreate() — that's when Capacitor's Bridge finishes wiring up
     // plugins and the webview.
     registerPlugin(BroBackgroundPlugin.class);
+    registerPlugin(WakeWordPlugin.class);
     super.onCreate(savedInstanceState);
 
     // RECORD_AUDIO backs both the webview's getUserMedia() mic (app.js) and

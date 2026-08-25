@@ -45,6 +45,10 @@ dependencies {
     // /stt endpoints while the app is backgrounded — see that file for the full flow.
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    // WakeWordDetector: same openWakeWord ONNX models/version as the iOS app
+    // (OnnxRuntimeBindings) and ui/conversation's onnxruntime-web harness — kept in lockstep so
+    // all three run the identical pipeline.
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.19.2"
 }
 
 apply from: 'capacitor.build.gradle'

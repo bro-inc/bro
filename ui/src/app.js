@@ -11,14 +11,15 @@ import { registerPlugin } from "@capacitor/core";
 // foreground.
 const BroBackground = registerPlugin("BroBackground");
 
-// Native on-device wake-word detection (iOS only for now — see ui/ios/App/App/WakeWordDetector.swift).
-// Currently listens for "hey jarvis" as a stand-in for "hey bro" (that needs a real trained
-// model — see project.md). On trigger, WakeWordPlugin.swift hands off entirely natively to
-// BroBackgroundService.startFromWake() — speaks, listens, and starts the task over the bridge
-// socket itself, with no JS involved, so it works with the screen off/app backgrounded, not just
-// foregrounded. The 'wake' event below (see the addListener call further down) is only a
-// best-effort UI hook for whenever the app happens to be open when it fires. No Android
-// implementation yet, so WakeWord.start() below just silently does nothing there.
+// Native on-device wake-word detection — same JS call site on both platforms, real
+// implementations on both (ui/ios/App/App/WakeWordDetector.swift, ui/android's
+// WakeWordDetector.kt). Currently listens for "hey jarvis" as a stand-in for "hey bro" (that
+// needs a real trained model — see project.md). On trigger, WakeWordPlugin hands off entirely
+// natively to BroBackgroundService's own wake-triggered flow — speaks, listens, and sends the
+// command over the bridge socket itself via mainAgentTurn's user_message protocol, with no JS
+// involved, so it works with the screen off/app backgrounded, not just foregrounded. The 'wake'
+// event below (see the addListener call further down) is only a best-effort UI hook for whenever
+// the app happens to be open when it fires.
 const WakeWord = registerPlugin("WakeWord");
 
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
@@ -529,8 +530,9 @@ function startTask(prompt) {
   BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
     .then(() => remoteLog('[bro-background] running — bridge handed off for hands-free task'))
     .catch((e) => {
-      // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
-      // the app still works, just without the hands-free background loop.
+      // Both platforms have a real native impl now — this is a genuine runtime failure (e.g. the
+      // foreground-service start itself got rejected), not a missing-platform no-op. Fall back to
+      // the direct-socket path so the app still works, just without the hands-free background loop.
       remoteLog(`[bro-background] unavailable, staying on direct socket: ${e}`);
       suspendReconnect = false;
       connectBridge(currentSessionToken);

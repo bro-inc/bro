@@ -58,16 +58,25 @@ final class SharedMicInput {
     try session.setActive(true)
 
     let inputNode = engine.inputNode
-    // Tried enabling iOS's voice-processing DSP chain here (AEC/AGC/noise suppression) via
-    // inputNode.setVoiceProcessingEnabled(true) — reverted (2026-08-24) after real-device testing
-    // showed it throws continuous "auou/vpio/appl, render err: -1" from the underlying Voice-
-    // Processing I/O unit. Root cause: VPIO needs a properly connected output/render graph to
-    // function (its echo-cancellation reference needs output frames to actually be rendered each
-    // cycle), and this engine only ever taps input — nothing is connected to engine.outputNode at
-    // all. Revisiting this needs wiring up that output side correctly (e.g. a connected, silenced
-    // mixer/output node) rather than just flipping the one flag, and that's real surface area to
-    // get right without live-device feedback at every step — reverted rather than guessed at
-    // further, since a broken mic is worse than the noise-suppression gain would be.
+    // Round 2 on iOS's voice-processing DSP chain (AEC/AGC/noise suppression). Round 1
+    // (2026-08-24) just flipped inputNode.setVoiceProcessingEnabled(true) and broke real capture —
+    // continuous "auou/vpio/appl, render err: -1" from the underlying Voice-Processing I/O unit.
+    // Root cause: VPIO needs a genuinely complete render graph to function — its echo-cancellation
+    // reference needs output frames actually being rendered each cycle, and this engine never
+    // connected anything to engine.outputNode at all (it only ever taps input; TTS plays through a
+    // completely separate AVSpeechSynthesizer path). This round completes that graph: input ->
+    // mainMixerNode -> output, with the mixer's volume floored to 0. Nothing becomes audible (nor
+    // is that the point) — this exists purely so the engine actually pulls an output render each
+    // cycle, giving VPIO a valid (silent) reference to run against instead of erroring.
+    // voiceProcessingEnabled gates the connect below: no point wiring up a render graph for VPIO's
+    // benefit if VPIO itself never actually turned on.
+    var voiceProcessingEnabled = false
+    do {
+      try inputNode.setVoiceProcessingEnabled(true)
+      voiceProcessingEnabled = true
+    } catch {
+      NSLog("[SharedMicInput] voice processing (noise suppression/AGC) unavailable, continuing without it: \(error)")
+    }
     let inputFormat = inputNode.outputFormat(forBus: 0)
     guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true) else {
       throw NSError(domain: "SharedMicInput", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono target audio format"])
@@ -111,6 +120,16 @@ final class SharedMicInput {
       case .wakeWord: self.wakeWordSink?(samples)
       case .capture: self.captureSink?(samples)
       }
+    }
+
+    if voiceProcessingEnabled {
+      // See the comment on voiceProcessingEnabled above — this completes the render graph VPIO
+      // needs. Muted, not disconnected: engine.connect (unlike setVoiceProcessingEnabled) doesn't
+      // throw, so a format mismatch here would be a hard runtime failure rather than a catchable
+      // error — inputFormat is the node's own real output format, so this connection uses exactly
+      // what the hardware is already producing, not a guessed/hardcoded format.
+      engine.connect(inputNode, to: engine.mainMixerNode, format: inputFormat)
+      engine.mainMixerNode.outputVolume = 0
     }
 
     engine.prepare()

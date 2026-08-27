@@ -6,3 +6,5 @@ chrome-profile-copy/
 data/wallet/
 data/browserbase/
 data/phone-keystore/
+data/files/
+data/local-storage-state.json

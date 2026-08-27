@@ -1,6 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
+import { listFiles } from "./files.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
   siteKeyFromUrl,
@@ -315,6 +316,22 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 async function resolveAskUser(userId, { questions = [] } = {}) {
   const answers = await askQuestions(userId, questions.map((q) => (typeof q === "string" ? q : q.text)));
   return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
+}
+
+// --- file workspace: list / upload / shell (see files.js + tools.js). ---
+// The three model-facing halves of the "apply to jobs" capability. list_files is also the
+// discovery entry point — nothing about the workspace is in the system prompt beyond one
+// sentence, so a file task starts by calling this to see what's already saved.
+function resolveListFiles(taskId, userId) {
+  const files = listFiles(userId);
+  // Fold in whatever downloaded during this task so a turn that just clicked "Download" sees
+  // the filename immediately, without diffing the listing itself.
+  const justDownloaded = drainRecentDownloads(taskId);
+  return {
+    files,
+    ...(justDownloaded.length ? { just_downloaded_this_task: justDownloaded } : {}),
+    ...(files.length ? {} : { note: "Workspace is empty. Browser downloads land here automatically; shell can write files here too." }),
+  };
 }
 
 // Declining does NOT end the task — see stop_task below. A "no" here means "not that specific
@@ -698,6 +715,69 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description:
+        "List every file in your file workspace — a small per-user store that persists across tasks. Anything " +
+        "you download in the browser (clicking a \"Download résumé\" link, exporting a doc) is saved here " +
+        "automatically under its own name; files you write with `shell` land here too. Call this on any task " +
+        "that involves attaching, downloading, or editing a document (job applications especially) to see what " +
+        "you already have before doing anything else. Returns each file's name, size, mime, when it was saved, " +
+        "and where it was downloaded from. No args.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "upload_file",
+      description:
+        "Attach a file from your workspace to a file input on the current page. `name` is the exact file name " +
+        "from list_files. Point at the input with EITHER `ref` (an <input type=file> that appeared in a " +
+        "snapshot) OR `selector` (a CSS selector). Use `selector` for résumé/CV upload fields on job " +
+        "applications — those inputs are almost always hidden (opacity:0, behind an \"Attach résumé\" button) " +
+        "and hidden inputs don't show up in snapshots at all, so there's no ref. Find it with one exec_js — " +
+        "`[...document.querySelectorAll('input[type=file]')].map(i=>({id:i.id,name:i.name}))` — and pass e.g. " +
+        "\"#resume-upload-input\" or \"input[name=resume]\". You do NOT need to click the button or un-hide " +
+        "anything first; this drives a hidden input directly. If you don't have the file yet, download it first " +
+        "(navigating straight to its download URL works — it saves to the workspace automatically) or build it " +
+        "with shell.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the <input type=file> from a snapshot (only if it's actually visible in one)" },
+          selector: { type: "string", description: "CSS selector for the file input, e.g. \"#resume-upload-input\" or \"input[name=resume]\" — preferred for hidden job-form inputs" },
+          name: { type: "string", description: "File name as shown by list_files" },
+          frame: { type: "number", description: "Iframe index (0-based), matching a snapshot's frame index, if the input is inside one" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell",
+      description:
+        "Run a shell command (bash -c) inside your file workspace — this is how you EDIT documents, not just " +
+        "move them. Use it to install whatever you need and transform files: e.g. `pip install --user pdfplumber " +
+        "python-docx`, then run a python script that rewrites a résumé's text and writes resume_v2.pdf back into " +
+        "the workspace. cwd is always the workspace and the command can ONLY read/write files there — it cannot " +
+        "see the rest of the machine, the browser, or any credentials, so don't try to use it for anything " +
+        "outside file work. Network is available (for package installs). Output and runtime are capped; redirect " +
+        "big output to a file and read it back in pieces. Non-zero exit codes come back to you with stdout/stderr " +
+        "so you can adjust and retry.",
+      parameters: {
+        type: "object",
+        properties: {
+          cmd: { type: "string", description: "The command line to run, e.g. \"pip install --user python-docx && python fix_resume.py\"" },
+        },
+        required: ["cmd"],
+      },
+    },
+  },
 ];
 
 // Everything except grep, always available — plus grep itself, only once needsGrep says this
@@ -735,6 +815,9 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
+  if (name === "list_files") return resolveListFiles(taskId, userId);
+  if (name === "upload_file") return fileUpload(taskId, userId, args);
+  if (name === "shell") return runShell(taskId, userId, args);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -789,6 +872,7 @@ export async function runTask(userId, userPrompt) {
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
+        "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. Reading a value back out the same way (el.value, outerHTML, or any exec_js on/near a field type_saved just filled) is redacted too and won't tell you anything — if you need to know whether a type_saved field is accepted, check for a validation state (an \"invalid\"/error class or message near it), not its contents. " +
         "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
         "A freshly-added login or card (load_login/load_saved_card's \"add new\" branch) is NOT saved to the wallet yet — it only becomes trusted after you actually attempt to use it (sign in, or pay) and call report_credential_result with the real outcome. Never skip this step, and never assume it worked just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page) before deciding success or failure. " +

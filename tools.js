@@ -17,7 +17,7 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
-const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
@@ -257,17 +257,30 @@ const sessionIds = new Map();
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
-  // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
-  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session —
-  // this path is inherently single-user (this Mac's own local Chrome), so userId isn't used
-  // here at all; it only matters for selecting which Browserbase Context to attach.
-  // Otherwise, every Browserbase session is created against THIS USER's own persistent Context
-  // (see getOrCreateContextId above) — persist: true is what makes it durable past this single
-  // session, not just shared within it, and getOrCreateContextId(userId) is what keeps it from
-  // ever being a different user's context.
-  let browser;
-  if (process.env.LOCAL_CDP_URL) {
+  // Three ways to get a browser, in priority order:
+  //  1. LOCAL_STORAGE_STATE_FILE -> launch a fresh, disposable real-Chrome process with a
+  //     brand-new profile seeded only from that cookies/localStorage JSON (see
+  //     export-storage-state.js). No extensions, no other tabs, no shared state — the right
+  //     choice for a clean, reproducible run against real logins (e.g. testing a job-apply
+  //     flow without a browser autofill extension racing the agent). `chromium.launch()` with
+  //     an explicit executablePath uses the installed Chrome, so it doesn't need Playwright's
+  //     bundled Chromium fetched separately.
+  //  2. LOCAL_CDP_URL -> attach to an already-running Chrome (a real profile, dozens of tabs);
+  //     single-user, shares that one process.
+  //  3. otherwise -> a fresh Browserbase session against THIS USER's own persistent Context
+  //     (getOrCreateContextId) — persist: true makes it durable past this one session.
+  // Local paths (1, 2) are inherently single-user (this Mac's own Chrome), so userId isn't
+  // used by them — it only picks which Browserbase Context to attach in (3).
+  let browser, context;
+  if (process.env.LOCAL_STORAGE_STATE_FILE) {
+    browser = await chromium.launch({
+      headless: false,
+      executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    });
+    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
+  } else if (process.env.LOCAL_CDP_URL) {
     browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+    context = browser.contexts()[0];
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
@@ -276,16 +289,17 @@ async function resolvePage(taskId, userId) {
     });
     sessionIds.set(taskId, session.id);
     browser = await chromium.connectOverCDP(session.connectUrl);
+    context = browser.contexts()[0];
   }
 
-  const context = browser.contexts()[0];
-  // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
-  // a real personal profile can have dozens of unrelated tabs already open (confirmed
-  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended
-  // checkout tab), and reusing whichever happened to be first would silently hijack
-  // whatever that tab was showing. Browserbase sessions start from a single blank page
-  // already, so pages()[0] there is unambiguous and left as-is.
-  const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
+  // Local paths: always a fresh, dedicated tab, never context.pages()[0] — a real personal
+  // profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed directly:
+  // pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout tab), and
+  // a freshly-seeded context (LOCAL_STORAGE_STATE_FILE) just has its own blank page so opening
+  // one is harmless. Browserbase sessions start from a single blank page, so pages()[0] there
+  // is unambiguous and left as-is.
+  const freshTab = process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE;
+  const page = freshTab ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);
   return page;
 }

@@ -944,11 +944,19 @@ export async function fileUpload(taskId, userId, { ref, name, selector, frame, t
 //   - the child env is rebuilt from scratch — only PATH/LANG/LC_ALL survive from the parent,
 //     plus HOME and TMPDIR pointed back inside the workspace. WALLET_MASTER_KEY, every *_API_KEY,
 //     SESSION_SECRET, the Browserbase creds — none of it is visible to the child.
-//   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies all
-//     filesystem reads and writes under the user's home directory EXCEPT the workspace subtree
-//     (last-match-wins in SBPL). That blocks .env, data/wallet/, data/browserbase/, the source
-//     tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable so python
-//     actually runs. Network is allowed (pip needs it).
+//   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies reading file
+//     *contents* and all writes under the user's home directory EXCEPT the workspace subtree
+//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browserbase/,
+//     the source tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable
+//     so python/node/java actually run. Network is allowed (pip needs it).
+//   - the deny is `file-read-data`, NOT `file-read*`: path metadata / `realpath()` stays allowed
+//     everywhere. Confirmed directly (a live CSE 331 homework run): denying `file-read*` broke
+//     `java` outright — the JVM classloader `realpath()`s each classpath entry, and the
+//     workspace's own ancestor dirs (`~/projects/...`, `data/files/`) sit under $HOME but outside
+//     the re-allowed workspace subpath, so the stat was denied and no app class would load
+//     (`javac` writes without canonicalizing, so it worked, which made it look like a classpath
+//     bug). `file-read-data` still blocks every `cat`/`open()` of a secret's contents; being able
+//     to `stat` a path you already know isn't a meaningful leak.
 //   - output is capped (1MB) and the call is killed after `timeout` ms, same as runGrep.
 // Not covered: Linux has no sandbox-exec, so on a Linux host (Railway) only the cwd + stripped
 // env apply and a determined injection could still read world-readable paths outside the
@@ -958,12 +966,14 @@ const SHELL_MAX_BUFFER = 1024 * 1024;
 
 function buildSandboxProfile(workspace) {
   const home = process.env.HOME || "/Users";
-  // allow-default, then carve the home dir out, then carve the workspace back in.
+  // allow-default, then deny reading file contents (+ all writes) under $HOME, then carve the
+  // workspace back in. `file-read-data` not `file-read*`, so `realpath()` and other metadata
+  // lookups still work everywhere (the JVM classloader needs them — see the note above).
   return [
     "(version 1)",
     "(allow default)",
-    `(deny file-read* file-write* (subpath ${JSON.stringify(home)}))`,
-    `(allow file-read* file-write* (subpath ${JSON.stringify(workspace)}))`,
+    `(deny file-read-data file-write* (subpath ${JSON.stringify(home)}))`,
+    `(allow file-read-data file-write* (subpath ${JSON.stringify(workspace)}))`,
   ].join("\n");
 }
 

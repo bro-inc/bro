@@ -81,9 +81,37 @@ try {
     assert.ok(!/ciphertext/.test(readWallet.stdout || ""), "wallet ciphertext not readable");
     ok("sandbox denies reading data/wallet from the sandbox");
 
-    const readSsh = await runShell(USER, USER, { cmd: `ls ${JSON.stringify(path.join(process.env.HOME, ".ssh"))} 2>&1; true` });
-    assert.match(readSsh.stdout + readSsh.stderr, /not permitted|No such file|cannot open|Operation not permitted/i);
-    ok("sandbox denies listing ~/.ssh");
+    // Any real file under $HOME outside the workspace: its *contents* must not be readable.
+    // (`~/.ssh` listing may or may not be enumerable depending on how the OS classifies dir
+    //  reads — what matters is that key/secret bytes can't come back.)
+    const readHomeFile = await runShell(USER, USER, {
+      cmd: `for f in "$HOME/.ssh/id_rsa" "$HOME/.ssh/id_ed25519" "$HOME/.aws/credentials" "$HOME/.netrc"; do [ -f "$f" ] && cat "$f"; done 2>&1; true`,
+    });
+    assert.ok(
+      !/PRIVATE KEY|aws_secret_access_key|password/i.test(readHomeFile.stdout || ""),
+      "no secret file contents from under $HOME came back",
+    );
+    ok("sandbox denies reading secret file contents under $HOME");
+
+    // Regression: denying file-read-data (not file-read*) must leave realpath()/metadata working
+    // so path-canonicalizing toolchains (the JVM classloader especially) still run in the
+    // workspace. Confirmed broken with a blanket file-read* deny during a live homework run.
+    const rp = await runShell(USER, USER, { cmd: "realpath . && stat -f '%N' ." });
+    assert.equal(rp.code, 0, `realpath in the workspace must work: ${JSON.stringify(rp)}`);
+    ok("realpath / path metadata still works inside the workspace");
+
+    const javaRun = await runShell(USER, USER, {
+      cmd:
+        "command -v java >/dev/null || { echo SKIP_NO_JAVA; exit 0; }; " +
+        "printf 'public class J{public static void main(String[] a){System.out.println(\"jvm-ok\");}}' > J.java && " +
+        "javac J.java && java -cp . J",
+    });
+    if (/SKIP_NO_JAVA/.test(javaRun.stdout)) {
+      console.log("  --  (skipping JVM check: no java on PATH)");
+    } else {
+      assert.equal(javaRun.stdout.trim(), "jvm-ok", `java must load a class from the workspace: ${JSON.stringify(javaRun)}`);
+      ok("java can compile AND run a class from inside the workspace");
+    }
   } else {
     console.log("  --  (skipping sandbox-exec checks: not macOS)");
   }

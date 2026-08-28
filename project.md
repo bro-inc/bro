@@ -316,17 +316,31 @@ The blast radius is contained, not avoided: cwd is the workspace; the child env 
 from scratch (only PATH/LANG survive, plus HOME/TMPDIR pointed back inside the workspace — no
 `WALLET_MASTER_KEY`, no `*_API_KEY`, no Browserbase creds); output is capped at 1MB and the
 call is killed after 120s (same as `runGrep`); and on macOS the whole thing runs under
-`sandbox-exec` with an allow-default profile that then denies all filesystem reads/writes under
-`$HOME` **except** the workspace subtree (last-match-wins in SBPL) — blocking `.env`,
-`data/wallet/`, the source tree, `~/.ssh`, `~/.aws`, while leaving `/usr`, `/System`,
-`/opt/homebrew` readable so python runs. Network is allowed (pip needs it). Verified directly
-(`test-files.js`): the child can't echo `WALLET_MASTER_KEY`, `env` shows no key/secret vars,
-and `cat`-ing the repo `.env` / wallet files / `~/.ssh` all fail from inside the sandbox. Not
-covered: Linux has no `sandbox-exec`, so on Railway only the cwd + stripped env apply — a real
-Linux jail is a container/nsjail boundary, not attempted here (same posture as the ephemeral-FS
-note above). `test-file-tools.js` covers the browser side: a real download is captured into the
-workspace, and `upload_file` attaches it both by ref and by CSS selector to a hidden
-(`opacity:0; tabindex=-1`) input shaped like a job form's.
+`sandbox-exec` with an allow-default profile that then denies reading file *contents*
+(`file-read-data`) and all writes under `$HOME` **except** the workspace subtree
+(last-match-wins in SBPL) — blocking the bytes of `.env`, `data/wallet/`, the source tree,
+`~/.ssh`, `~/.aws`, while leaving `/usr`, `/System`, `/opt/homebrew` readable so python/node/java
+run. The deny is `file-read-data`, not `file-read*`, on purpose: `realpath()` and other path
+metadata must stay allowed everywhere. A live CSE 331 homework run proved why — a blanket
+`file-read*` deny broke `java` outright (the JVM classloader `realpath()`s each classpath entry,
+and the workspace's own ancestor dirs sit under `$HOME` outside the re-allowed subpath, so the
+stat was denied and no app class loaded; `javac` doesn't canonicalize, so it worked, hiding the
+cause). Blocking `open()` of a secret's contents is the point; being able to `stat` a path you
+already know isn't a leak. Network is allowed (pip needs it). Verified directly (`test-files.js`):
+the child can't echo `WALLET_MASTER_KEY`, `env` shows no key/secret vars, `cat`-ing the repo
+`.env` / wallet files / any `$HOME` key file all fail — and `java` can now compile *and run* a
+class from inside the workspace. Not covered: Linux has no `sandbox-exec`, so on Railway only the
+cwd + stripped env apply — a real Linux jail is a container/nsjail boundary, not attempted here
+(same posture as the ephemeral-FS note above). `test-file-tools.js` covers the browser side: a
+real download is captured into the workspace, and `upload_file` attaches it both by ref and by
+CSS selector to a hidden (`opacity:0; tabindex=-1`) input shaped like a job form's.
+
+A full end-to-end run confirmed the shell path holds up under real load: given the CSE 331 26sp
+"topics" page, the agent found HW1's coding part, captured its `hw01_code.zip` download, `unzip`ed
+it, `pip install`ed `pdfplumber` (into the workspace) to read the 9-page PDF spec, wrote both
+required Java implementations plus 18 JUnit tests, downloaded the JUnit jars with `curl`, and —
+after hitting and diagnosing the `realpath` sandbox issue itself and routing the build through
+`/tmp` — got 18/18 passing, then produced the submission `.zip`. ~6 min, no human input.
 
 ## Architecture
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,

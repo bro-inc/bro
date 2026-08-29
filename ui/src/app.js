@@ -1151,6 +1151,38 @@ WakeWord.addListener('wake', ({ score }) => {
   remoteLog(`[wakeword] triggered (score=${score})`);
 });
 
+// TEMP — live readout of ProximityGate.kt's near/far verdict. Proximity IS the real trigger now
+// (BroBackgroundService.kt's onStartCommand wires ProximityGate.onStateChanged straight into
+// starting/ending a conversation) — this badge is just a visible dial for hand-tuning
+// NEAR_THRESHOLD_DB/FAR_THRESHOLD_DB against how the phone's actually held, not load-bearing
+// logic itself. Android only — the event just never fires on iOS, same silent-no-op-if-no-
+// listener contract every BroBackground event already has. Safe to rip out, along with
+// #proximityBadge in index.html/styles.css, once thresholds are settled.
+const proximityBadge = document.getElementById('proximityBadge');
+const proximityState = document.getElementById('proximityState');
+const proximityDb = document.getElementById('proximityDb');
+BroBackground.addListener('proximity', ({ near, ildDb }) => {
+  if (!proximityBadge) return;
+  proximityBadge.classList.toggle('proximity-near', near);
+  proximityBadge.classList.toggle('proximity-far', !near);
+  proximityState.textContent = near ? 'NEAR' : 'FAR';
+  proximityDb.textContent = `${ildDb >= 0 ? '+' : ''}${ildDb.toFixed(1)}dB`;
+});
+
+// Live transcript for the proximity-gated conversation loop (BroBackgroundService.kt's own
+// dispatchCheckpoint/handleSttMessage — see that file) — renders through the exact same
+// live-transcript chip the manual mic button already uses (enterLiveTranscriptMode/
+// exitLiveTranscriptMode, both defined above), one rendering surface regardless of which input
+// path is actually driving it right now.
+BroBackground.addListener('transcript', ({ active, text }) => {
+  if (active) {
+    if (suggestionChip.classList.contains('hidden')) enterLiveTranscriptMode();
+    suggestionText.textContent = text;
+  } else {
+    exitLiveTranscriptMode();
+  }
+});
+
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to
 // disk by BroBackgroundService — see consumePendingRequest there). Checked once after sign-in;
 // good enough for a personal prototype without a full app-resume listener.

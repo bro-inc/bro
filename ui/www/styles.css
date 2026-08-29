@@ -198,6 +198,34 @@ button, input {
   flex-shrink: 0;
 }
 
+/* TEMP — see index.html's own comment on #proximityBadge. */
+.proximity-badge {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 24px) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  transition: background-color 120ms ease-out;
+}
+.proximity-badge.proximity-far {
+  background: #6b7280; /* neutral gray — far/idle */
+}
+.proximity-badge.proximity-near {
+  background: #16a34a; /* green — near, gate open */
+}
+#proximityDb {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
 .stage {
   position: relative;
   flex: 1;

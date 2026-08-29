@@ -1,0 +1,248 @@
+package com.akshat.bro
+
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.util.Log
+import org.json.JSONObject
+import kotlin.math.log10
+import kotlin.math.sqrt
+
+/**
+ * The single owner of the app's microphone for its entire lifetime — one AudioRecord, opened once
+ * and never released during normal operation, with samples routed to whichever consumer (wake-word
+ * detection, or an active command/answer-window capture) is currently selected via `mode`. Direct
+ * Kotlin counterpart of SharedMicInput.swift (the `voicereg` branch's iOS app) — see that file's
+ * header for the full story of why this exists: repeatedly tearing down and recreating real audio
+ * hardware on every wake-word <-> active-listen handoff was confirmed there, directly and
+ * repeatedly on real hardware, to be genuinely non-deterministic (the exact same stop-then-start
+ * call sequence sometimes just fails, no code-level difference between the successful and failing
+ * case). No amount of retry tuning fixes a coin flip; the fix is to stop flipping it — open the
+ * hardware once, and switch what happens to its audio in software (an enum + a couple of
+ * closures) instead. Switching `mode` can't fail the way opening/starting a fresh AudioRecord can.
+ *
+ * Captures real CHANNEL_IN_STEREO now, not mono — confirmed directly (StereoProximityTest, see
+ * git history/project notes) that this device hands back two genuinely distinct physical mics,
+ * not a duplicated fake stereo: sustained, directionally-consistent inter-channel level
+ * differences up to 24dB during close/loud events, vs. small noisy near-zero differences during
+ * quiet stretches. That raw stereo feeds ProximityGate (see that file) on every chunk, always,
+ * regardless of `mode` — proximity sensing runs continuously, independent of whether wake-word or
+ * an active capture currently owns the mono-downmixed audio. Existing consumers (WakeWordDetector,
+ * BroBackgroundService's command capture) still get plain mono ShortArray, unchanged — each stereo
+ * chunk is downmixed (L+R averaged) before reaching wakeWordSink/captureSink, so neither of them
+ * has to know stereo capture exists underneath.
+ */
+object SharedMicInput {
+  private const val TAG = "SharedMicInput"
+  private const val SAMPLE_RATE = 16000
+  private const val READ_CHUNK_FRAMES = 1280 // 80ms @ 16kHz, per channel — matches WakeWordDetector's native frame size
+
+  enum class Mode { IDLE, WAKE_WORD, CAPTURE }
+
+  @Volatile var mode: Mode = Mode.IDLE
+    private set
+
+  @Volatile private var isRunning = false
+  private var audioRecord: AudioRecord? = null
+  private var recordingThread: Thread? = null
+  @Volatile private var recording = false
+
+  private var wakeWordSink: ((ShortArray) -> Unit)? = null
+  private var captureSink: ((ShortArray) -> Unit)? = null
+
+  /** Starts the mic once, for the app's whole lifetime — a no-op past the first successful call.
+   *  Safe to call from multiple places (WakeWordDetector and BroBackgroundService both do, since
+   *  either could plausibly be the first thing that needs the mic) without any coordination
+   *  between them. */
+  @Synchronized
+  fun startIfNeeded() {
+    if (isRunning) return
+    val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+    val bufSize = if (minBuf > 0) minBuf * 4 else SAMPLE_RATE * 2 * 2
+    val record = AudioRecord(
+      MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, bufSize,
+    )
+    if (record.state != AudioRecord.STATE_INITIALIZED) {
+      Log.e(TAG, "AudioRecord failed to initialize (state=${record.state}) — mic unavailable this session")
+      record.release()
+      return
+    }
+    audioRecord = record
+    recording = true
+    record.startRecording()
+    recordingThread = Thread {
+      // Interleaved L/R, so a READ_CHUNK_FRAMES-frame chunk is 2x that many shorts.
+      val interleaved = ShortArray(READ_CHUNK_FRAMES * 2)
+      val mono = ShortArray(READ_CHUNK_FRAMES)
+      while (recording) {
+        val read = record.read(interleaved, 0, interleaved.size)
+        if (read <= 0) continue
+        val frames = read / 2
+        for (i in 0 until frames) {
+          val l = interleaved[i * 2]
+          val r = interleaved[i * 2 + 1]
+          mono[i] = ((l + r) / 2).toShort()
+        }
+        ProximityGate.onChunk(interleaved, frames)
+        val monoChunk = if (frames == mono.size) mono else mono.copyOfRange(0, frames)
+        when (mode) {
+          Mode.IDLE -> {} // samples arrive and are simply dropped
+          Mode.WAKE_WORD -> wakeWordSink?.invoke(monoChunk)
+          Mode.CAPTURE -> captureSink?.invoke(monoChunk)
+        }
+      }
+    }.also { it.start() }
+    isRunning = true
+    Log.i(TAG, "started — persists for the app's lifetime, never restarted")
+  }
+
+  /** Registered once by WakeWordDetector. Doesn't change `mode` itself — call setMode(WAKE_WORD)
+   *  (or WakeWordDetector.start(), which does both) to actually route samples here. */
+  fun setWakeWordSink(sink: ((ShortArray) -> Unit)?) {
+    wakeWordSink = sink
+  }
+
+  fun setMode(newMode: Mode) {
+    mode = newMode
+  }
+
+  /** Registers a capture sink and switches to CAPTURE mode in one call — used by
+   *  BroBackgroundService's command/answer-window listening. */
+  fun startCapture(sink: (ShortArray) -> Unit) {
+    captureSink = sink
+    mode = Mode.CAPTURE
+  }
+
+  /** Clears the capture sink and drops back to idle — callers that want wake-word listening
+   *  resumed immediately after should call setMode(WAKE_WORD) (or WakeWordDetector.start())
+   *  themselves right after, same as before. */
+  fun stopCapture() {
+    captureSink = null
+    mode = Mode.IDLE
+  }
+}
+
+/**
+ * Real-time proximity sensing off SharedMicInput's raw stereo feed — turns the confirmed
+ * inter-channel level difference (ILD) signal from StereoProximityTest into a live, continuously
+ * updated near/far verdict. Runs unconditionally, every chunk, independent of SharedMicInput's
+ * `mode`. BroBackgroundService's onStartCommand wires onStateChanged straight into starting a
+ * conversation turn — this IS the trigger now, replacing the wake word (see that file's own
+ * comments on the swap).
+ *
+ * All the tunable knobs live at the top on purpose — the whole point of this file for now is
+ * iterating these against how @Akshat actually holds/talks to the phone, not the algorithm.
+ */
+object ProximityGate {
+  private const val TAG = "ProximityGate"
+
+  // |ILD| at/above this counts as NEAR. Chosen off one real close/far test (StereoProximityTest,
+  // see git history): close-talking averaged ~5dB, peaking 10-11dB; far-talking sat much tighter
+  // around 2-3dB. 4dB sits between those, closer to the far side, so it should catch a decent
+  // range of "near" — the exact right value is a live-tuning question, that's what this constant
+  // is for.
+  private const val NEAR_THRESHOLD_DB = 4.0
+  // Hysteresis — once NEAR, only drop back to FAR when |ILD| falls below this LOWER bar. Without
+  // a gap between the near/far thresholds, a value hovering right at the boundary would flap
+  // state on every single window, which is worse than useless for anything downstream that reacts
+  // to the transition (e.g. "gate just opened").
+  private const val FAR_THRESHOLD_DB = 2.5
+  // Rolling average window (in chunks — each chunk is READ_CHUNK_FRAMES=1280 frames, 80ms @
+  // 16kHz) — smooths out the real per-chunk jitter StereoProximityTest showed even within one
+  // "phase" (e.g. bouncing between +2dB and +11dB while still clearly in the close phase).
+  private const val SMOOTHING_WINDOW = 6 // ~480ms
+  // Confirmed directly as a real bug, live: the moment SharedMicInput's AudioRecord actually
+  // starts, the first ~1s of chunks can carry handling noise (picking the phone up, a screen
+  // tap) or just buffer-priming artifacts, easily reading as a false NEAR — which, wired straight
+  // into starting a conversation turn, silently ate the mic for a full ~20-30s answer window
+  // before the person had said anything at all. No transitions are reported at all until this
+  // much real time has passed since the very first chunk.
+  private const val WARMUP_MS = 2_000L
+  // Confirmed directly as a real bug, live: BroBackgroundService checks ProximityGate.isNear at
+  // the moment each Deepgram STT message ARRIVES, not when the words it contains were actually
+  // SPOKEN — Deepgram's own finalization lag means a message for something said while genuinely
+  // near can land after the phone's already been pulled away, reading as far and getting the
+  // words dropped even though they were near when they happened. isNearOrRecent (below) is the
+  // fix: a trailing grace window off the last moment isNear was actually true, not the
+  // instantaneous reading — long enough to cover ordinary STT latency without being so long it
+  // starts letting genuinely-far speech through.
+  private const val NEAR_GRACE_MS = 1_000L
+
+  @Volatile var isNear: Boolean = false
+    private set
+  @Volatile var smoothedIldDb: Double = 0.0
+    private set
+  @Volatile private var lastNearAtMs: Long = 0L
+
+  /** True if actually near right now, OR was near within the last NEAR_GRACE_MS — see that
+   *  constant's own comment for why "right now" alone isn't the right check for gating whether a
+   *  just-arrived transcript piece counts. */
+  val isNearOrRecent: Boolean
+    get() = System.currentTimeMillis() - lastNearAtMs <= NEAR_GRACE_MS
+
+  private val recentIld = ArrayDeque<Double>()
+  var onStateChanged: ((near: Boolean, ildDb: Double) -> Unit)? = null
+  private var startedAtMs: Long = 0L
+
+  // Heartbeat so "is this actually reading something sane" is answerable from logcat without
+  // waiting on a state transition — every ~1s (12 chunks * 80ms), same reasoning as
+  // WakeWordDetector's own heartbeat.
+  private var chunksProcessed = 0
+
+  /** Called from SharedMicInput's recording thread — `interleaved` is raw L/R PCM16, `frames` is
+   *  how many stereo frames are actually valid in it (may be less than the buffer's full size on
+   *  a short read). */
+  fun onChunk(interleaved: ShortArray, frames: Int) {
+    if (frames <= 0) return
+    if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
+    var sumSqL = 0.0
+    var sumSqR = 0.0
+    for (i in 0 until frames) {
+      val l = interleaved[i * 2].toDouble()
+      val r = interleaved[i * 2 + 1].toDouble()
+      sumSqL += l * l
+      sumSqR += r * r
+    }
+    val rmsL = sqrt(sumSqL / frames)
+    val rmsR = sqrt(sumSqR / frames)
+    val dbL = if (rmsL > 0) 20 * log10(rmsL / 32767.0) else -96.0
+    val dbR = if (rmsR > 0) 20 * log10(rmsR / 32767.0) else -96.0
+    val ild = dbL - dbR
+
+    recentIld.addLast(ild)
+    while (recentIld.size > SMOOTHING_WINDOW) recentIld.removeFirst()
+    val smoothed = recentIld.average()
+    smoothedIldDb = smoothed
+
+    val magnitude = kotlin.math.abs(smoothed)
+    val wasNear = isNear
+    val nowNear = if (isNear) magnitude >= FAR_THRESHOLD_DB else magnitude >= NEAR_THRESHOLD_DB
+    isNear = nowNear
+    if (nowNear) lastNearAtMs = System.currentTimeMillis()
+    val warmedUp = System.currentTimeMillis() - startedAtMs >= WARMUP_MS
+    if (nowNear != wasNear) {
+      if (warmedUp) {
+        Log.i(TAG, "${if (nowNear) "NEAR" else "FAR"} — smoothedILD=${"%.1f".format(smoothed)}dB")
+        onStateChanged?.invoke(nowNear, smoothed)
+      } else {
+        Log.d(TAG, "(warming up, ignoring) ${if (nowNear) "NEAR" else "FAR"} — smoothedILD=${"%.1f".format(smoothed)}dB")
+      }
+    }
+
+    chunksProcessed++
+    if (chunksProcessed % 12 == 0) {
+      Log.d(TAG, "heartbeat: ${if (isNear) "NEAR" else "far "} smoothedILD=${"%.1f".format(smoothed)}dB rawILD=${"%.1f".format(ild)}dB L=${"%.1f".format(dbL)}dBFS R=${"%.1f".format(dbR)}dBFS")
+    }
+
+    // TEMP — pushes to app.js's #proximityBadge for hand-tuning the thresholds above against
+    // real behavior, visibly, instead of reading logcat. Throttled to every 2nd chunk (~160ms,
+    // ~6/sec) — plenty responsive for a human eye, no reason to push all ~12.5/sec chunks over
+    // the JS bridge. Silently a no-op whenever the app isn't foregrounded (forwardRaw returns
+    // false when there's no live JS listener) — never queued/cached the way a real wallet
+    // request is, this is just a live dial, not something that needs to survive being missed.
+    if (chunksProcessed % 2 == 0) {
+      val payload = JSONObject().put("near", nowNear).put("ildDb", smoothed)
+      BroBackgroundPlugin.forwardRaw("proximity", payload.toString())
+    }
+  }
+}

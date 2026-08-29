@@ -43,6 +43,14 @@
     <div class="phone hidden" id="main-screen">
       <div class="topbar"></div>
 
+      <!-- TEMP — live proximity-gate readout for tuning ProximityGate.kt's thresholds by hand
+           (see BroBackground's 'proximity' event in app.js). Not a real product surface, just a
+           visible dial while iterating; safe to rip out once thresholds are settled. -->
+      <div id="proximityBadge" class="proximity-badge proximity-far">
+        <span id="proximityState">FAR</span>
+        <span id="proximityDb">—</span>
+      </div>
+
       <div class="stage">
         <div id="speechBubble" class="speech-bubble hidden">
           <p id="speechBubbleText"></p>

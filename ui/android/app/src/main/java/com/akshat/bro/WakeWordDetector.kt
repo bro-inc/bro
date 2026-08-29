@@ -4,18 +4,16 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.util.Log
 import java.nio.FloatBuffer
 
 /**
  * Ports openWakeWord's streaming inference pipeline (melspectrogram -> embedding -> wakeword
- * classifier, three chained ONNX models) to run natively on-device via AudioRecord + ONNX
- * Runtime — direct Kotlin counterpart of WakeWordDetector.swift (see that file for the fuller
- * design notes; buffer windowing/hop sizes/transform were verified there directly against
- * openWakeWord's own model.py/utils.py, not guessed — kept byte-for-byte identical here).
+ * classifier, three chained ONNX models) to run natively on-device via ONNX Runtime, fed by
+ * SharedMicInput rather than owning any audio hardware itself — direct Kotlin counterpart of
+ * WakeWordDetector.swift (see that file for the fuller design notes; buffer windowing/hop
+ * sizes/transform were verified there directly against openWakeWord's own model.py/utils.py, not
+ * guessed — kept byte-for-byte identical here).
  *
  * Pipeline per 80ms (1280-sample) audio chunk:
  *   1. melspectrogram.onnx on the last 1760 raw samples (1280 new + 480 samples of lookback
@@ -25,10 +23,11 @@ import java.nio.FloatBuffer
  * hey_jarvis is a stand-in for "hey bro" until that's actually trained (see project.md) — same
  * pipeline, only the final classifier .onnx file changes once a real "hey bro" model exists.
  *
- * Unlike iOS's AVAudioEngine (which taps the mic at the hardware's native rate and needs an
- * explicit AVAudioConverter down to 16kHz first — a real, previously-buggy step, see that file's
- * comment on it), Android's AudioRecord can be opened at 16kHz mono PCM16 directly. No separate
- * resampling stage exists here because none is needed.
+ * No AudioRecord of its own anymore — see SharedMicInput's header for why: start()/stop() here
+ * just register a sink and flip SharedMicInput's mode, they don't open/close real audio hardware.
+ * Android's AudioRecord can be (and, in SharedMicInput, is) opened at 16kHz mono PCM16 directly —
+ * unlike iOS's AVAudioEngine, which taps the mic at the hardware's native rate and needs an
+ * explicit AVAudioConverter down to 16kHz first, no separate resampling stage is needed here.
  */
 class WakeWordDetector private constructor(private val appContext: Context) {
 
@@ -43,8 +42,7 @@ class WakeWordDetector private constructor(private val appContext: Context) {
       }
   }
 
-  private val sampleRate = 16000
-  private val chunkSize = 1280 // 80ms @ 16kHz — openWakeWord's native frame size
+  private val chunkSize = 1280 // 80ms @ 16kHz — openWakeWord's native frame size, SharedMicInput's own sample rate
   private val melLookback = 480 // 3 extra hops of context the melspec model needs
   private val melWindow = 76 // rows of melspectrogram the embedding model consumes
   private val embedWindow = 16 // rows of embedding the wakeword model consumes
@@ -73,12 +71,7 @@ class WakeWordDetector private constructor(private val appContext: Context) {
   // start(), so the very next start()/stop() cycle re-arms it.
   private var hasTriggered = false
 
-  private var audioRecord: AudioRecord? = null
-  private var recordingThread: Thread? = null
-
-  @Volatile private var recording = false
-
-  /** Called on the calling thread's own background recording thread, NOT the main thread —
+  /** Called on SharedMicInput's own background recording thread, NOT the main thread —
    *  callers that touch UI/other native audio (e.g. handing off to BroBackgroundService) must
    *  post back to the main thread themselves, same contract as WakeWordPlugin does. */
   var onTrigger: ((Float) -> Unit)? = null
@@ -104,21 +97,13 @@ class WakeWordDetector private constructor(private val appContext: Context) {
     pending = ShortArray(0)
     hasTriggered = false
 
-    val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-    val bufSize = if (minBuf > 0) minBuf * 4 else sampleRate * 2
-    val record = AudioRecord(
-      MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize,
-    )
-    audioRecord = record
-    recording = true
-    record.startRecording()
-    recordingThread = Thread {
-      val buf = ShortArray(chunkSize)
-      while (recording) {
-        val read = record.read(buf, 0, buf.size)
-        if (read > 0) feed(buf.copyOfRange(0, read))
-      }
-    }.also { it.start() }
+    // Real mic hardware is SharedMicInput's own — this just registers the sink and switches its
+    // mode, no AudioRecord open/start of our own anymore (see SharedMicInput's header for why:
+    // tearing down and recreating real audio hardware on every wake-word <-> active-listen handoff
+    // was confirmed, on the iOS side this was ported from, to be genuinely non-deterministic).
+    SharedMicInput.setWakeWordSink { chunk -> feed(chunk) }
+    SharedMicInput.startIfNeeded()
+    SharedMicInput.setMode(SharedMicInput.Mode.WAKE_WORD)
 
     isRunning = true
     Log.i(TAG, "started — listening for wake word")
@@ -127,20 +112,10 @@ class WakeWordDetector private constructor(private val appContext: Context) {
   @Synchronized
   fun stop() {
     if (!isRunning) return
-    recording = false
-    try {
-      recordingThread?.join(500)
-    } catch (e: InterruptedException) {
-      /* fine — we're tearing down anyway */
-    }
-    recordingThread = null
-    try {
-      audioRecord?.stop()
-    } catch (e: Exception) {
-      /* already stopped */
-    }
-    audioRecord?.release()
-    audioRecord = null
+    // Only switches SharedMicInput's mode back to idle — the mic hardware itself keeps running,
+    // owned by SharedMicInput for the app's whole lifetime. Nothing here can fail the way a real
+    // AudioRecord stop/release could.
+    SharedMicInput.setMode(SharedMicInput.Mode.IDLE)
     melspecSession?.close(); melspecSession = null
     embeddingSession?.close(); embeddingSession = null
     wakewordSession?.close(); wakewordSession = null

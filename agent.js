@@ -15,7 +15,7 @@ import {
 } from "./wallet.js";
 import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
 import { llm, provider } from "./llm.js";
-import { readMemory, updateFromQA } from "./memory.js";
+import { readMemory, updateFromQA, foldTaskIntoMemory } from "./memory.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -761,6 +761,17 @@ function benchReport(totalMs) {
   console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
+// One trace line per meaningful action, for the end-of-task memory fold. request_confirmation
+// is the richest: order contents, application submissions and bookings all pass through it
+// with a concrete summary. ask_user is deliberately skipped (resolveAskUser folds it already).
+function recordTrace(trace, name, args, result) {
+  if (name === "navigate" && args?.url) trace.push(`navigated to ${args.url}`);
+  else if (name === "request_confirmation") {
+    const ok = typeof result?.result === "string" && result.result.startsWith("approved");
+    trace.push(`${ok ? "CONFIRMED" : "DECLINED"}: ${args?.summary ?? ""}`);
+  } else if (name === "stop_task") trace.push(`stopped: ${args?.reason ?? ""}`);
+}
+
 // Second system message at task start: current date/time plus this user's whole memory file
 // (small enough to inline wholesale). Memory is maintained automatically — every ask_user
 // answer is folded back into it — so there's nothing for the agent to save by hand.
@@ -806,6 +817,11 @@ export async function runTask(userId, userPrompt) {
   let turn = 0;
   let stopped = null; // set by stop_task — breaks the outer loop after this turn's results are recorded
 
+  // Compact record of what the agent actually did this task — folded into long-term memory
+  // once it finishes (foldTaskIntoMemory). ask_user answers are left out on purpose:
+  // resolveAskUser already folds those in the moment they come back.
+  const trace = [];
+
   const runStartedAt = Date.now();
   try {
     while (turn++ < MAX_TURNS) {
@@ -819,7 +835,7 @@ export async function runTask(userId, userPrompt) {
       const msg = res.choices[0].message;
       messages.push(msg);
 
-      if (msg.content) log("assistant", msg.content);
+      if (msg.content) { log("assistant", msg.content); trace.push(`agent: ${msg.content}`); }
       if (!msg.tool_calls) break;
 
       for (const call of msg.tool_calls) {
@@ -830,6 +846,7 @@ export async function runTask(userId, userPrompt) {
         try {
           const args = JSON.parse(call.function.arguments);
           result = await dispatch(taskId, userId, call.function.name, args);
+          recordTrace(trace, call.function.name, args, result);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
@@ -849,6 +866,14 @@ export async function runTask(userId, userPrompt) {
     needsGrep.delete(taskId);
     await closePage(taskId);
     benchReport(Date.now() - runStartedAt);
+  }
+
+  // Fold what the agent did this task into long-term memory — orders placed, applications
+  // submitted, events registered, sites used for what. Best-effort, never blocks the return.
+  try {
+    log("memory_task_fold", await foldTaskIntoMemory(userId, { task: userPrompt, trace }));
+  } catch (e) {
+    log("memory_task_fold_error", String(e.message ?? e));
   }
 
   // stop_task's result lives in a tool-role message (raw JSON), not a readable assistant

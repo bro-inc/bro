@@ -1,4 +1,3 @@
-import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
 import {
@@ -15,7 +14,8 @@ import {
   saveCard,
 } from "./wallet.js";
 import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
-import { readMemory, writeMemory } from "./memory.js";
+import { llm, provider } from "./llm.js";
+import { readMemory, updateFromQA } from "./memory.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -315,7 +315,18 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 // see askQuestions (bridge.js) / askQuestion (app.js).
 async function resolveAskUser(userId, { questions = [] } = {}) {
   const answers = await askQuestions(userId, questions.map((q) => (typeof q === "string" ? q : q.text)));
-  return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
+  const qa = questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] }));
+
+  // Fold anything durable from these answers straight into long-term memory (name, email,
+  // job-app answers, which site for a task, site-specific facts). Best-effort — a failure
+  // here never blocks the task, it just gets logged.
+  try {
+    log("memory_update", await updateFromQA(userId, qa));
+  } catch (e) {
+    log("memory_update_error", String(e.message ?? e));
+  }
+
+  return { result: qa };
 }
 
 // Declining does NOT end the task — see stop_task below. A "no" here means "not that specific
@@ -392,32 +403,8 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
   return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
 }
 
-const PROVIDERS = {
-  grok: {
-    apiKey: process.env.XAI_API_KEY,
-    baseURL: "https://api.x.ai/v1",
-    model: "grok-4.5",
-  },
-  deepseek: {
-    apiKey: process.env.DEEPSEEK_API_KEY,
-    baseURL: "https://api.deepseek.com/v1",
-    model: "deepseek-v4-flash",
-  },
-};
-
-const providerName = process.env.MODEL_PROVIDER || "deepseek";
-const provider = PROVIDERS[providerName];
-if (!provider) {
-  throw new Error(`Unknown MODEL_PROVIDER "${providerName}" — expected one of: ${Object.keys(PROVIDERS).join(", ")}`);
-}
-if (!provider.apiKey) {
-  throw new Error(`MODEL_PROVIDER=${providerName} but its API key is missing from .env`);
-}
-
-const llm = new OpenAI({
-  apiKey: provider.apiKey,
-  baseURL: provider.baseURL,
-});
+// The LLM client and DeepSeek/Grok provider config live in llm.js (shared with memory.js's
+// per-answer memory update), imported at the top of this file.
 
 // grep is a guardrail, not a default tool: measured directly, with it always available the model
 // spent 26 calls grepping on one real task and 18 of them (69%) came back empty-handed,
@@ -699,26 +686,6 @@ const tools = [
       },
     },
   },
-  {
-    type: "function",
-    function: {
-      name: "update_memory",
-      description:
-        "Update this user's long-term memory file (its current contents are in the system prompt). Call it once, " +
-        "right before you finish, if anything from this task is worth remembering next time — which site or app they " +
-        "use for a kind of task, or a site-specific fact (their usual or last order on a site, which doc holds what, " +
-        "an event they signed up for, a repo they work on and what they're building). Pass the COMPLETE updated " +
-        "markdown: keep everything already there that's still true, add what's new, correct what changed. Keep the " +
-        "two headings \"## Sites & tools\" (bullets, \"intent → site\") and \"## Site notes\" (site facts under " +
-        "\"### <domain>\" subsections). Don't store secrets or one-off task details. Skip the call entirely if " +
-        "nothing new came up.",
-      parameters: {
-        type: "object",
-        properties: { markdown: { type: "string", description: "The full updated memory file" } },
-        required: ["markdown"],
-      },
-    },
-  },
 ];
 
 // Everything except grep, always available — plus grep itself, only once needsGrep says this
@@ -756,7 +723,6 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
-  if (name === "update_memory") return writeMemory(userId, args.markdown);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -795,16 +761,17 @@ function benchReport(totalMs) {
   console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
-// Second system message at task start: current date/time (so the agent can anchor a fact it
-// stores — "signed up for the Sept 30 event") plus this user's whole memory file (small
-// enough to inline wholesale). The agent edits it via update_memory right before finishing.
+// Second system message at task start: current date/time plus this user's whole memory file
+// (small enough to inline wholesale). Memory is maintained automatically — every ask_user
+// answer is folded back into it — so there's nothing for the agent to save by hand.
 function buildMemoryBlock(userId) {
   return (
     `The current date and time is ${new Date().toString()}.\n\n` +
-    "Below is your long-term memory for this user. Use it to skip questions you can already " +
-    "answer — which site they use for a kind of task, their usual order on a site, which doc " +
-    "holds what. Before you finish this task, if you learned anything durable worth keeping, " +
-    "call update_memory with the full updated file.\n\n" +
+    "Below is your long-term memory for this user. Use it to avoid asking things you can " +
+    "already answer from it — their name, which email to use, which site they use for a kind " +
+    "of task, their usual order on a site, which doc holds what. If a task needs a detail " +
+    "about the user (their name for an assignment, an answer on an application form) and it " +
+    "isn't here, ask for it with ask_user — it gets saved automatically for next time.\n\n" +
     readMemory(userId)
   );
 }

@@ -15,6 +15,7 @@ import {
   saveCard,
 } from "./wallet.js";
 import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
+import { readMemory, writeMemory } from "./memory.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -698,6 +699,26 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "update_memory",
+      description:
+        "Update this user's long-term memory file (its current contents are in the system prompt). Call it once, " +
+        "right before you finish, if anything from this task is worth remembering next time — which site or app they " +
+        "use for a kind of task, or a site-specific fact (their usual or last order on a site, which doc holds what, " +
+        "an event they signed up for, a repo they work on and what they're building). Pass the COMPLETE updated " +
+        "markdown: keep everything already there that's still true, add what's new, correct what changed. Keep the " +
+        "two headings \"## Sites & tools\" (bullets, \"intent → site\") and \"## Site notes\" (site facts under " +
+        "\"### <domain>\" subsections). Don't store secrets or one-off task details. Skip the call entirely if " +
+        "nothing new came up.",
+      parameters: {
+        type: "object",
+        properties: { markdown: { type: "string", description: "The full updated memory file" } },
+        required: ["markdown"],
+      },
+    },
+  },
 ];
 
 // Everything except grep, always available — plus grep itself, only once needsGrep says this
@@ -735,6 +756,7 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
+  if (name === "update_memory") return writeMemory(userId, args.markdown);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -773,6 +795,20 @@ function benchReport(totalMs) {
   console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
+// Second system message at task start: current date/time (so the agent can anchor a fact it
+// stores — "signed up for the Sept 30 event") plus this user's whole memory file (small
+// enough to inline wholesale). The agent edits it via update_memory right before finishing.
+function buildMemoryBlock(userId) {
+  return (
+    `The current date and time is ${new Date().toString()}.\n\n` +
+    "Below is your long-term memory for this user. Use it to skip questions you can already " +
+    "answer — which site they use for a kind of task, their usual order on a site, which doc " +
+    "holds what. Before you finish this task, if you learned anything durable worth keeping, " +
+    "call update_memory with the full updated file.\n\n" +
+    readMemory(userId)
+  );
+}
+
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
 // wallet.js/phone.js/tools.js. taskId (below) is still what scopes in-memory task state
 // (activeCard/activeIdentity, tools.js's pages/sensitiveRefs/etc.) — the two ids answer
@@ -795,6 +831,7 @@ export async function runTask(userId, userPrompt) {
         "Call request_confirmation exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/Confirm/Send) — a concrete summary from the page, not boilerplate. A decline means don't do THAT action, not that the task is over — stay in the task and ask_user what they'd like instead. " +
         "Only call stop_task when the user has explicitly said to stop/cancel/never mind — never on your own judgment, and never just because request_confirmation was declined.",
     },
+    { role: "system", content: buildMemoryBlock(userId) },
     { role: "user", content: userPrompt },
   ];
 

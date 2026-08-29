@@ -37,6 +37,8 @@ questions in the terminal — quantities, dates, which linked account, a one-tim
 anything else that isn't a login/payment method (those go through `load_login`/
 `load_saved_card` instead). `request_confirmation({summary})` is a general pre-commit gate
 (Book/Pay/Submit/Confirm/Send, not just payments) — declining stops the task.
+`update_memory({markdown})` rewrites the user's long-term memory file at the end of a task —
+see the Memory section.
 
 ## Current State
 Card/payment flow: working, run repeatedly against real sites (Fandango showtime/seat
@@ -326,8 +328,33 @@ payment/login page.
   sign-in identity are active per task (`load_saved_card`/`load_login` set them,
   `type_saved`'s card-field/identity-field branches consume them). Imports wallet's
   `PROVIDERS` as `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS`
-  const for the DeepSeek/Grok model config.
+  const for the DeepSeek/Grok model config. At task start it adds a second system message
+  (`buildMemoryBlock`) — current date/time plus this user's whole `memory.js` file.
+- `memory.js` — long-term per-user memory (see the Memory section).
 - Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk).
+
+## Memory (`memory.js`)
+What sites the user uses for what, plus site-specific facts. One markdown file per user,
+`data/memory/<safe userId>.md` (gitignored) — same local-disk, per-user-by-construction
+posture as `wallet.js` (`safeUserId` first, no cross-user path). The file *is* the store:
+no db, no embeddings, no separate summarization model.
+
+Two sections:
+- `## Sites & tools` — task intent → the site/app they do it on (`resume → Overleaf`,
+  `pizza → order on DoorDash`, `CS homework → edstem.org`). Lets the agent skip "which
+  site?".
+- `## Site notes` — one `### <domain>` block per site: usual/last orders, which doc holds
+  what, events signed up for, a repo they work on and what they're building.
+
+Read path: `readMemory(userId)` returns the whole file (or an empty template if none yet);
+`agent.js` inlines it in a second system message with the current date/time.
+
+Write path: the task agent updates memory itself. It already has the full context of what
+happened in the task, so there's no separate curation/summarization LLM call — right before
+finishing it calls `update_memory({markdown})` with the COMPLETE rewritten file.
+`writeMemory` checks both headings are still present (a truncation guard) and saves; on any
+problem the existing file is left untouched and the agent gets an error to retry. The agent
+is told to skip the call entirely when nothing new came up.
 
 ## Mobile app (`ui/`)
 A separate Capacitor project in the same repo (not a standalone project) — one codebase

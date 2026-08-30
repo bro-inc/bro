@@ -15,7 +15,7 @@ import {
 } from "./wallet.js";
 import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, askQuestions, confirmAction } from "./bridge.js";
 import { llm, provider } from "./llm.js";
-import { readMemory, updateFromQA, foldTaskIntoMemory } from "./memory.js";
+import { readMemory, foldNote, drainMemory } from "./memory.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -253,7 +253,10 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
     const entry = getIdentity(userId, siteLogin.default);
     if (entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }))) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
-      return { result: loginResultMessage(entry, labelFor(entry.type)) };
+      return {
+        result: loginResultMessage(entry, labelFor(entry.type)),
+        chosen: { site, provider: entry.type, identifier: describeIdentity(entry), source: "user_confirmed_default" },
+      };
     }
   }
 
@@ -282,7 +285,10 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
     const picked = candidates.find((c) => c.key === pick.pick);
     linkIdentityToSite(userId, site, picked.key);
     activeIdentity.set(taskId, { key: picked.key, identity: picked.entry });
-    return { result: loginResultMessage(picked.entry, labelFor(picked.entry.type)) };
+    return {
+      result: loginResultMessage(picked.entry, labelFor(picked.entry.type)),
+      chosen: { site, provider: picked.entry.type, identifier: describeIdentity(picked.entry), source: "user_picked" },
+    };
   }
 
   const providerPicked = known.find((p) => p.type === pick.addNew);
@@ -305,6 +311,33 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
   return { result: `Collected new ${provider.label} login (not yet saved). ${loginResultMessage(entry, providerPicked.label)} Once you know whether sign-in actually succeeded, call report_credential_result({ kind: "login", success, reason }) — success saves it to the wallet for next time; failure reopens this form with your reason shown and lets you retry.` };
 }
 
+// Non-interactive counterpart to load_login: resolve a sign-in identity that's already linked
+// to the current site (by load_login on a previous visit) without a wallet-sheet tap. No app
+// round trip, so it works with nobody present and adds no latency. `key` optionally forces a
+// specific already-linked identity (a site can have more than one — school vs personal); with
+// no key it uses the site's saved default. If nothing's linked, it errors and the agent falls
+// back to load_login. Secrets never surface — type_saved still does the typing. Returns the
+// same `chosen` shape as load_login so the agent can note the reuse in memory if it wants.
+async function resolveLoadLoginSaved(taskId, userId, { key } = {}) {
+  const site = siteKeyFromUrl(await currentUrl(taskId, userId));
+  const siteLogin = getSiteLogin(userId, site);
+  const linked = new Set([...(siteLogin?.used ?? []), ...(siteLogin?.default ? [siteLogin.default] : [])]);
+  if (!linked.size) {
+    return { error: `No saved login is linked to ${site} yet — call load_login so the user can pick one.` };
+  }
+  if (key && !linked.has(key)) {
+    return { error: `Identity "${key}" isn't linked to ${site}. Linked here: ${[...linked].join(", ")}. Call load_login to add it.` };
+  }
+  const chosenKey = key || siteLogin.default || [...linked][0];
+  const entry = getIdentity(userId, chosenKey);
+  if (!entry) return { error: `Saved login "${chosenKey}" is missing from the wallet — call load_login.` };
+  activeIdentity.set(taskId, { key: chosenKey, identity: entry });
+  return {
+    result: loginResultMessage(entry, null),
+    chosen: { site, provider: entry.type, identifier: describeIdentity(entry), source: "reused_saved" },
+  };
+}
+
 // Deciding HOW to sign in and collecting a missing credential both live in load_login (the
 // picker IS the discovery/add-new mechanism, same as load_saved_card) — this is for everything
 // else: quantities, dates, which linked account, one-time codes (email_otp has no secretFields
@@ -315,18 +348,9 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 // see askQuestions (bridge.js) / askQuestion (app.js).
 async function resolveAskUser(userId, { questions = [] } = {}) {
   const answers = await askQuestions(userId, questions.map((q) => (typeof q === "string" ? q : q.text)));
-  const qa = questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] }));
-
-  // Fold anything durable from these answers straight into long-term memory (name, email,
-  // job-app answers, which site for a task, site-specific facts). Best-effort — a failure
-  // here never blocks the task, it just gets logged.
-  try {
-    log("memory_update", await updateFromQA(userId, qa));
-  } catch (e) {
-    log("memory_update_error", String(e.message ?? e));
-  }
-
-  return { result: qa };
+  // Memory isn't touched here — if an answer reveals something durable, the agent writes it
+  // via update_memory in its own words, with the task context it has.
+  return { result: questions.map((q, i) => ({ question: typeof q === "string" ? q : q.text, answer: answers[i] })) };
 }
 
 // Declining does NOT end the task — see stop_task below. A "no" here means "not that specific
@@ -365,8 +389,12 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
     if (success) {
       const key = saveIdentity(userId, pending.type, active.identity);
       linkIdentityToSite(userId, pending.site, key);
-      activeIdentity.set(taskId, { key, identity: getIdentity(userId, key) });
-      return { result: "Saved — this login is now in the wallet for next time." };
+      const saved = getIdentity(userId, key);
+      activeIdentity.set(taskId, { key, identity: saved });
+      return {
+        result: "Saved — this login is now in the wallet for next time.",
+        chosen: { site: pending.site, provider: pending.type, identifier: describeIdentity(saved), source: "user_added_new" },
+      };
     }
 
     const values = await collectIdentity(userId, {
@@ -601,6 +629,28 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "load_login_saved",
+      description:
+        "Sign in using a login the user has ALREADY chosen for this site on a past visit — no wallet sheet, no tap. " +
+        "Check your memory first: if it says which account/login to use for this site (or for this purpose on it), " +
+        "call this instead of load_login. Leave `key` empty to use the site's saved default; pass a `key` only if " +
+        "memory names a specific one (a site can have two — e.g. a school email for coursework, a personal email " +
+        "otherwise). If it returns an error that nothing's linked, fall back to load_login. If you're unsure the " +
+        "remembered login still applies, either call load_login or ask_user (\"Still want to use <account> here?\") " +
+        "and then call update_memory with what you learn. Secrets never reach you — use type_saved to fill fields " +
+        "exactly as with load_login. The result includes a `chosen` block (which account, provider, site); if it " +
+        "reflects something not yet in memory, note it with update_memory.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Optional wallet identity key, only when memory names a specific one for this site" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "report_credential_result",
       description:
         "Call this right after actually attempting to use a login or card that load_login/load_saved_card's " +
@@ -686,6 +736,27 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "update_memory",
+      description:
+        "Record something durable about this user for next time — write it as one plain sentence in your own words, " +
+        "with the context you have. Call it whenever you learn something worth keeping: a preference or standing " +
+        "detail (name, an email and what it's for, work-authorization answers), which site/app they use for a kind " +
+        "of task, a site-specific fact (their last or usual order with the actual items, which doc holds what, an " +
+        "event they signed up for, a repo and what they're building), or which login they just picked/added for a " +
+        "site and for what purpose. Prefer the specific framing your task context gives you (\"uses their school " +
+        "email for the Overleaf resume\") over a generic one (\"has a school email\"). Fine to call several times " +
+        "in a task. Returns immediately — the file is updated in the background, so this never slows you down. Not " +
+        "for one-off task details or secrets.",
+      parameters: {
+        type: "object",
+        properties: { note: { type: "string", description: "One sentence, your own words, with context" } },
+        required: ["note"],
+      },
+    },
+  },
 ];
 
 // Everything except grep, always available — plus grep itself, only once needsGrep says this
@@ -719,10 +790,20 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
+  if (name === "load_login_saved") return resolveLoadLoginSaved(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "stop_task") return { result: "stopped", __stop: true, reason: args.reason };
+  if (name === "update_memory") {
+    // Fire-and-forget — the fold runs in the background (drained at the end of runTask), so
+    // the agent's turn never waits on it.
+    foldNote(userId, args.note).then(
+      (r) => log("memory_fold", r),
+      (e) => log("memory_fold_error", String(e?.message ?? e)),
+    );
+    return { result: "noted — memory is updating in the background" };
+  }
   return { error: `unknown tool: ${name}` };
 }
 
@@ -761,28 +842,18 @@ function benchReport(totalMs) {
   console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
-// One trace line per meaningful action, for the end-of-task memory fold. request_confirmation
-// is the richest: order contents, application submissions and bookings all pass through it
-// with a concrete summary. ask_user is deliberately skipped (resolveAskUser folds it already).
-function recordTrace(trace, name, args, result) {
-  if (name === "navigate" && args?.url) trace.push(`navigated to ${args.url}`);
-  else if (name === "request_confirmation") {
-    const ok = typeof result?.result === "string" && result.result.startsWith("approved");
-    trace.push(`${ok ? "CONFIRMED" : "DECLINED"}: ${args?.summary ?? ""}`);
-  } else if (name === "stop_task") trace.push(`stopped: ${args?.reason ?? ""}`);
-}
-
 // Second system message at task start: current date/time plus this user's whole memory file
-// (small enough to inline wholesale). Memory is maintained automatically — every ask_user
-// answer is folded back into it — so there's nothing for the agent to save by hand.
+// (small enough to inline wholesale). The agent keeps it current itself via update_memory.
 function buildMemoryBlock(userId) {
   return (
     `The current date and time is ${new Date().toString()}.\n\n` +
     "Below is your long-term memory for this user. Use it to avoid asking things you can " +
-    "already answer from it — their name, which email to use, which site they use for a kind " +
-    "of task, their usual order on a site, which doc holds what. If a task needs a detail " +
-    "about the user (their name for an assignment, an answer on an application form) and it " +
-    "isn't here, ask for it with ask_user — it gets saved automatically for next time.\n\n" +
+    "already answer from it — their name, which email to use, which site (and which login) " +
+    "they use for a kind of task, their usual order on a site, which doc holds what. When you " +
+    "learn something durable during the task — a preference, which login they picked for a " +
+    "site, an order they placed, an application they submitted, a detail they gave you — call " +
+    "update_memory with it, in your own words, with the context you have. If a task needs a " +
+    "detail about the user that isn't here, ask with ask_user, then update_memory.\n\n" +
     readMemory(userId)
   );
 }
@@ -817,11 +888,6 @@ export async function runTask(userId, userPrompt) {
   let turn = 0;
   let stopped = null; // set by stop_task — breaks the outer loop after this turn's results are recorded
 
-  // Compact record of what the agent actually did this task — folded into long-term memory
-  // once it finishes (foldTaskIntoMemory). ask_user answers are left out on purpose:
-  // resolveAskUser already folds those in the moment they come back.
-  const trace = [];
-
   const runStartedAt = Date.now();
   try {
     while (turn++ < MAX_TURNS) {
@@ -835,7 +901,7 @@ export async function runTask(userId, userPrompt) {
       const msg = res.choices[0].message;
       messages.push(msg);
 
-      if (msg.content) { log("assistant", msg.content); trace.push(`agent: ${msg.content}`); }
+      if (msg.content) log("assistant", msg.content);
       if (!msg.tool_calls) break;
 
       for (const call of msg.tool_calls) {
@@ -846,7 +912,6 @@ export async function runTask(userId, userPrompt) {
         try {
           const args = JSON.parse(call.function.arguments);
           result = await dispatch(taskId, userId, call.function.name, args);
-          recordTrace(trace, call.function.name, args, result);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
@@ -868,13 +933,9 @@ export async function runTask(userId, userPrompt) {
     benchReport(Date.now() - runStartedAt);
   }
 
-  // Fold what the agent did this task into long-term memory — orders placed, applications
-  // submitted, events registered, sites used for what. Best-effort, never blocks the return.
-  try {
-    log("memory_task_fold", await foldTaskIntoMemory(userId, { task: userPrompt, trace }));
-  } catch (e) {
-    log("memory_task_fold_error", String(e.message ?? e));
-  }
+  // Let any background update_memory folds finish before the process can exit. In the common
+  // case they're already done, so this doesn't wait.
+  await drainMemory(userId);
 
   // stop_task's result lives in a tool-role message (raw JSON), not a readable assistant
   // message — return the human-readable reason directly in that case instead of the JSON blob.

@@ -136,16 +136,19 @@ object SharedMicInput {
 object ProximityGate {
   private const val TAG = "ProximityGate"
 
-  // |ILD| at/above this counts as NEAR. Chosen off one real close/far test (StereoProximityTest,
-  // see git history): close-talking averaged ~5dB, peaking 10-11dB; far-talking sat much tighter
-  // around 2-3dB. 4dB sits between those, closer to the far side, so it should catch a decent
-  // range of "near" — the exact right value is a live-tuning question, that's what this constant
-  // is for.
+  // Signed ILD at/above this counts as NEAR — NOT abs(ILD). Confirmed live: talking to the phone
+  // normally reliably produces positive ILD (channel 0 louder), while ambient/room noise here
+  // lands mostly negative (channel 1 louder) — that's just this device's mic layout for how the
+  // phone is actually held, not a proximity signal in that direction. Using abs() was catching
+  // negative-signed room noise as false NEARs; signed-only rejects that whole class for free.
+  // Chosen off one real close/far test (StereoProximityTest, see git history): close-talking
+  // averaged ~5dB, peaking 10-11dB; far-talking sat much tighter around 2-3dB. 4dB sits between
+  // those — the exact right value is a live-tuning question, that's what this constant is for.
   private const val NEAR_THRESHOLD_DB = 4.0
-  // Hysteresis — once NEAR, only drop back to FAR when |ILD| falls below this LOWER bar. Without
-  // a gap between the near/far thresholds, a value hovering right at the boundary would flap
-  // state on every single window, which is worse than useless for anything downstream that reacts
-  // to the transition (e.g. "gate just opened").
+  // Hysteresis — once NEAR, only drop back to FAR when signed ILD falls below this LOWER bar.
+  // Without a gap between the near/far thresholds, a value hovering right at the boundary would
+  // flap state on every single window, which is worse than useless for anything downstream that
+  // reacts to the transition (e.g. "gate just opened").
   private const val FAR_THRESHOLD_DB = 2.5
   // Rolling average window (in chunks — each chunk is READ_CHUNK_FRAMES=1280 frames, 80ms @
   // 16kHz) — smooths out the real per-chunk jitter StereoProximityTest showed even within one
@@ -167,6 +170,15 @@ object ProximityGate {
   // instantaneous reading — long enough to cover ordinary STT latency without being so long it
   // starts letting genuinely-far speech through.
   private const val NEAR_GRACE_MS = 1_000L
+  // Confirmed directly, live: the ILD-based check above (magnitude of dbL - dbR) gets unstable,
+  // not just noisy, when both channels are near the noise floor — two near-silent channels can
+  // easily swing a *relative* dB difference past NEAR_THRESHOLD_DB on sample noise alone, with
+  // neither channel carrying any real signal. That reads as a false NEAR at low volume, distinct
+  // from the far-talking case (which is quieter than close-talking, but still a real voice signal
+  // well above this floor). Gate: at least one channel's raw dBFS must clear this bar before ILD
+  // is trusted at all; below it, force FAR regardless of what the ILD math says. -40dBFS is a
+  // starting point — same hand-tuning-in-progress status as the two thresholds above.
+  private const val MIN_SIGNAL_DBFS = -40.0
 
   @Volatile var isNear: Boolean = false
     private set
@@ -214,9 +226,9 @@ object ProximityGate {
     val smoothed = recentIld.average()
     smoothedIldDb = smoothed
 
-    val magnitude = kotlin.math.abs(smoothed)
+    val hasSignal = maxOf(dbL, dbR) >= MIN_SIGNAL_DBFS
     val wasNear = isNear
-    val nowNear = if (isNear) magnitude >= FAR_THRESHOLD_DB else magnitude >= NEAR_THRESHOLD_DB
+    val nowNear = hasSignal && (if (isNear) smoothed >= FAR_THRESHOLD_DB else smoothed >= NEAR_THRESHOLD_DB)
     isNear = nowNear
     if (nowNear) lastNearAtMs = System.currentTimeMillis()
     val warmedUp = System.currentTimeMillis() - startedAtMs >= WARMUP_MS

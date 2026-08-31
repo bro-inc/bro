@@ -38,12 +38,16 @@ import kotlin.math.sqrt
  * 2. FFT both channels' windowed samples.
  * 3. Group bins into NUM_BANDS log-spaced bands (low-frequency detail matters more for speech
  *    than high, same reasoning as a mel/bark scale).
- * 4. Per band: compare this instant's energy in the near mic vs the far mic (in dB) — this IS
- *    the same ILD ProximityGate computes, just per-band instead of broadband, and per ~16ms hop
- *    instead of per 80ms chunk.
- * 5. Map that per-band ILD through a smooth sigmoid into a 0..1 gain (near-mic-dominant band ->
- *    gain near 1, passed through; far/even band -> gain near 0, turned down) — smooth, not the
- *    hard NEAR/FAR binary ProximityGate used, so there's no audible on/off snap.
+ * 4. Per band: compare this instant's energy across the two mics (in dB) — this IS the same ILD
+ *    ProximityGate computes, just per-band instead of broadband, per ~16ms hop instead of per
+ *    80ms chunk, AND unsigned (see the abs() at the gain computation below) — whichever mic is
+ *    louder is treated as "near," not a fixed "bottom mic must be the loud one." Someone speaking
+ *    closer to the top mic gets isolated exactly the same as someone speaking closer to the
+ *    bottom one; only a roughly-equal reading (neither mic meaningfully closer) means "far."
+ * 5. Map that per-band |ILD| through a smooth sigmoid into a 0..1 gain (either mic clearly
+ *    dominant -> gain near 1, passed through; roughly-equal-loudness band -> gain near 0, turned
+ *    down) — smooth, not the hard NEAR/FAR binary ProximityGate used, so there's no audible
+ *    on/off snap.
  * 6. Apply that gain to the MONO DOWNMIX's spectrum for this window (not just the near channel
  *    alone — keeps the same tonal balance existing consumers already expect), inverse-FFT, and
  *    overlap-add into the output stream.
@@ -185,7 +189,15 @@ object SpatialVoiceMask {
       val gain = if (max(dbL, dbR) < MIN_BAND_DBFS) {
         1.0 // no reliable signal either side — pass through rather than guess, see class header
       } else {
-        val ild = dbL - dbR // signed, same convention as ProximityGate: positive = near-mic louder
+        // abs(), NOT signed like ProximityGate's ILD — deliberately. ProximityGate only ever
+        // needs to recognize ONE fixed direction (bottom mic near mouth, confirmed live for that
+        // one held-phone orientation) because it's a single global trigger. This mask has to work
+        // whichever mic ends up closer to @Akshat's mouth (worn/held differently, or capturing
+        // his voice off the top mic instead of the bottom one) — the physics is symmetric: the
+        // NEAR mic is whichever one reads louder, not "L specifically." Using abs() means a big
+        // gap in EITHER direction reads as near/pass; only a small gap (roughly-equal-loudness,
+        // meaning neither mic is meaningfully closer to the source) reads as far/suppress.
+        val ild = kotlin.math.abs(dbL - dbR)
         sigmoid((ild - SIGMOID_CENTER_DB) / SIGMOID_SLOPE_DB)
       }
       for (bin in band.loBin until band.hiBinExclusive) {

@@ -869,15 +869,19 @@ trigger — the same raw ingredient Apple's Voice Isolation actually uses (mic-a
 a per-speaker ML model, per its own patents). `SpatialVoiceMask` extends that into continuous,
 per-frequency-band suppression instead of a binary gate: a small in-place FFT (self-contained, no
 new dependency — 512-sample window, 256-sample hop, sqrt-Hann/COLA overlap-add) splits each ~16ms
-hop into ~24 log-spaced bands, and for each band independently maps that instant's L/R level
-difference through a sigmoid into a 0-1 gain (near-mic-dominant → passed through; symmetric/far →
+hop into ~24 log-spaced bands, and for each band independently maps that instant's |L-R| level
+difference (unsigned — deliberately: whichever mic reads louder counts as near, so it isolates
+@Akshat's voice whether he's speaking closer to the bottom mic or the top one, not just one fixed
+orientation the way ProximityGate's own signed ILD does for its single global trigger) through a
+sigmoid into a 0-1 gain (clearly-one-mic-dominant → passed through; roughly-equal-loudness →
 turned down) applied to the mono downmix's spectrum before inverse-FFT. No model, no enrollment, no
 training, no per-speaker identity — it can't distinguish two voices arriving from the same direction
 (e.g. someone right at @Akshat's ear), a known accepted gap, but otherwise adds zero inference
 latency (pure arithmetic on channels already being captured). Verified directly, not just compiled:
-a standalone JVM harness (same `.kt` file, run outside the Android build) confirms near-mic-dominant
-signal passes at ~98% of its original amplitude, symmetric/far signal is suppressed to ~8%, and a
-signal placed exactly at the sigmoid's center threshold comes out at exactly 50% — the gain curve
+a standalone JVM harness (same `.kt` file, run outside the Android build) confirms dominant-mic
+signal passes at ~98% of its original amplitude regardless of which channel dominates, symmetric/far
+signal is suppressed to ~8%, and a signal placed exactly at the sigmoid's center threshold comes out
+at exactly 50% — the gain curve
 behaves as designed, not just "compiles." Compute cost measured at ~0.21ms of desktop-JVM time per
 80ms audio chunk (~0.3% of the real-time budget), leaving comfortable headroom even accounting for a
 much slower on-device ARM CPU. Wired into `SharedMicInput`'s single recording thread in place of the

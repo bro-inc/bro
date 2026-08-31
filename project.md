@@ -818,11 +818,15 @@ the batch finishes (children are usually short; acceptable). Children are regist
 **Tab lifecycle — the parent owns it.** A child (`depth > 0`) deliberately does NOT `closePage`
 when its loop ends — its tab stays open and tracked in `childTabs` (parentTaskId → `[{childId,
 label}]`), the same way a top-level task's tab stays alive across a conversational checkpoint. The
-parent task agent then decides: `close_sub_tabs({ labels | all })` closes named branches once it's
-taken what it needs and won't revisit their pages (its analogue of the main agent's `finish_task`),
-and whatever's still open is swept in the parent's own `finally` when the whole task ends. Depends
-on `closePage` now doing an explicit `page.close()` (see the `LOCAL_CDP_URL` note in Architecture).
-`close_sub_tabs` is parent-only, alongside `spawn_parallel` (`PARENT_ONLY` set).
+parent task agent then decides with **`close_tab({ label | labels | all })`** — the depth-0
+analogue of the main agent's `finish_task`, and it carries the same judgement in its description: a
+branch *reporting back* isn't the same as being *done* ("form filled, ready to submit" still has a
+submit to go), so close a branch only once its actual goal is complete. Browsers/tabs are framed
+as a limited resource (a real per-user cap belongs here later — cloud desktop = finite browsers ×
+tabs; for now `spawn_parallel`'s `MAX_PARALLEL` batch size is the only limit). Whatever's still
+open is swept in the parent's own `finally` when the whole task ends. Depends on `closePage` now
+doing an explicit `page.close()` (see the `LOCAL_CDP_URL` note in Architecture). `close_tab` is
+parent-only, alongside `spawn_parallel` (`PARENT_ONLY` set).
 
 Live-verified end to end (`LOCAL_CDP_URL` against the user's signed-in Chrome): 3-branch showtime
 fan-out ran 3 concurrent tabs, 0 errors, parent synthesised the combined answer. A real 3-company

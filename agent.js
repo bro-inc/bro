@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
 import { listFiles } from "./files.js";
+import { webSearch } from "./search.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
   siteKeyFromUrl,
@@ -434,6 +435,18 @@ async function resolveEndTaskCheckpoint(taskId, userId, { summary } = {}) {
   return { result: reply };
 }
 
+// end_task / bare-reply from a TOP-LEVEL task (depth 0) goes through the checkpoint above — the
+// person can't reach into the browser, so "added to cart" is never self-evidently the end. A CHILD
+// task (spawn_parallel, depth > 0) reports to its PARENT task agent instead, which is itself an
+// LLM perfectly able to decide whether the child's done — so a child's end_task just ends it and
+// hands the summary straight back, no checkpoint, no waiting on a human. ask_user/
+// request_confirmation from a child still surface to the person normally (a child can't invent a
+// salary or approve a charge) — only the "am I finished" judgment is delegated to the parent.
+async function endOrCheckpoint(taskId, userId, summary, depth) {
+  if (depth > 0) return { __done: true, summary: summary ?? "" };
+  return resolveEndTaskCheckpoint(taskId, userId, { summary });
+}
+
 const PROVIDERS = {
   grok: {
     apiKey: process.env.XAI_API_KEY,
@@ -581,6 +594,63 @@ function spawnTask(userId, taskId, prompt) {
     });
 }
 
+// --- spawn_parallel: a task agent fans its work out across several child agents that run at the
+// SAME time, each in its own browser tab, then collects their results. "check these 5 theaters",
+// "fill these 3 job applications" — genuinely independent chunks, not one linear flow split up.
+//
+// A child is just another runTask with its own fresh taskId at depth+1. tools.js already keys the
+// live Page (and every per-task map: snapshots, sensitive refs, cleanups, ...) by taskId, so a
+// distinct taskId is a distinct tab with zero extra plumbing — N children = N real concurrent
+// browsers (own Chrome each under LOCAL_STORAGE_STATE_FILE; own Browserbase session otherwise).
+// activeCard/activeIdentity/taskInboxes/pendingItems are all taskId-keyed too, so children don't
+// step on each other or on the parent.
+//
+// This call BLOCKS until every child has finished (each child's own end_task / bare reply ends it
+// immediately at depth > 0 — see endOrCheckpoint), then returns one entry per child. A child that
+// needs the user (ask_user / request_confirmation) parks a pending item under its OWN taskId; the
+// main agent sees it, answers with tell_task(<that childId>, ...) — the childId is right there in
+// the pending-item text — and the child unblocks and continues. Nesting is capped at one level:
+// a child has no spawn_parallel tool.
+const MAX_PARALLEL = 6;
+
+// taskId -> short human label for a child, so a child's checkpoint/question reads
+// "[Regal LA Live] which showtime?" instead of a bare UUID when the user hears it.
+const taskLabels = new Map();
+
+async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, depth = 0) {
+  if (depth > 0) return { error: "spawn_parallel can't be nested — a child task has no spawn_parallel tool." };
+  const specs = (Array.isArray(tasks) ? tasks : [])
+    .map((t) => (typeof t === "string" ? { task: t } : t))
+    .filter((s) => s && typeof s.task === "string" && s.task.trim())
+    .slice(0, MAX_PARALLEL);
+  if (!specs.length) return { error: "spawn_parallel needs a non-empty `tasks` array of task strings (or {task,label} objects)." };
+
+  const children = specs.map((s, i) => {
+    const childId = randomUUID();
+    const label = (s.label && String(s.label).trim()) || `sub-task ${i + 1}`;
+    trackTask(userId, childId, `[${label}] ${s.task}`);
+    return { childId, label, task: s.task };
+  });
+  log("spawn_parallel", { parentTaskId, children: children.map((c) => ({ childId: c.childId, label: c.label })) });
+
+  // runTask owns taskLabels for each child (set on entry, cleared in its finally).
+  const settled = await Promise.allSettled(
+    children.map((c) => runTask(userId, c.task, [], c.childId, depth + 1, c.label)),
+  );
+
+  for (const c of children) untrackTask(userId, c.childId);
+
+  return {
+    results: children.map((c, i) => ({
+      label: c.label,
+      task: c.task,
+      ...(settled[i].status === "fulfilled"
+        ? { result: String(settled[i].value ?? "(no result)") }
+        : { error: String(settled[i].reason?.message ?? settled[i].reason) }),
+    })),
+  };
+}
+
 // --- Task inbox: lets tell_task steer a task that's still running on its own (hasn't hit any
 // ask_user/confirm/login checkpoint yet, so there's no open bridge request to resolve). A message
 // just gets dropped here and picked up at the very top of the sub-agent's own next loop iteration
@@ -706,6 +776,10 @@ function finishTask(userId, taskId) {
 // off a proactive check the instant something new comes in, in case the client's already idle.
 function enqueueVoiceItem(userId, item) {
   if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  // A child of a spawn_parallel task has a human label — fold it into the text so the user hears
+  // which parallel branch this question/checkpoint is about, not just an opaque id.
+  const label = taskLabels.get(item.taskId);
+  if (label && !item.text?.startsWith(`[${label}]`)) item.text = `[${label}] ${item.text ?? ""}`.trimEnd();
   item.askedAt = Date.now(); // stamped here, not by the caller — every item is live in context immediately, nothing waits to be "promoted"
   item.mentioned = false; // flips true the first time describePendingItems actually shows this to the model — see its own comment
   pendingItems.get(userId).push(item);
@@ -943,6 +1017,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "is even happening. (\"ooh you're vegetarian, I'll find good spots\" passes; \"updating the search now, " +
       "hoping it can grab your location\" fails — that only makes sense to someone who knows about the task and " +
       "its fallback plan.)",
+    "When a task is blocked waiting on a question (a pending item below), first check whether this conversation " +
+      "already answers it — the user told you earlier, or already answered the same thing for another task or " +
+      "another parallel branch. If it does, don't ask them again: call tell_task with that task's id and the " +
+      "answer you already have, and just carry on in your reply. Only actually put the question to the user when " +
+      "the answer genuinely isn't established yet. Several parallel branches often ask the same thing (three job " +
+      "applications all wanting work authorization, expected salary, notice period) — the user answers once and " +
+      "you forward it to the rest.",
   ];
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1116,6 +1197,21 @@ const tools = [
           url: { type: "string" },
         },
         required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search",
+      description: "Search the web and get a list of results (title, url, snippet) straight back — no page to load or read. Use this when you DON'T already know the URL, or need to find/compare options or look a fact up, instead of navigating to Google/Bing and reading the results page. Then `navigate` to whichever result url is worth opening for real.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "What to search for, phrased as you would in a search box" },
+          numResults: { type: "number", description: "How many results to return (default 5, max 10)" },
+        },
+        required: ["query"],
       },
     },
   },
@@ -1376,6 +1472,41 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "spawn_parallel",
+      description:
+        "Run several INDEPENDENT sub-tasks at the same time, each in its own browser tab, and get all their " +
+        "results back together. Use it when the work genuinely splits into parallel chunks — checking 5 theaters " +
+        "for showtimes, filling 3 separate job applications, comparing prices across 4 sites. Do NOT use it to " +
+        "split one linear flow (search, then open a result, then fill a form is one task, not three). Each entry " +
+        "in `tasks` is a full self-contained instruction, in the user's own words plus anything already " +
+        "clarified — the child agent starts fresh with no other context. This call BLOCKS until every child is " +
+        "done, then returns { results: [{ label, task, result | error }] } — read them and do whatever synthesis " +
+        "the user actually wanted. If a child needs the user (a missing detail, a login, a card), that reaches " +
+        "the user on its own and the answer is relayed back into that child — you don't need to handle it. " +
+        "Children can't themselves call spawn_parallel.",
+      parameters: {
+        type: "object",
+        properties: {
+          tasks: {
+            type: "array",
+            description: "2-6 independent task instructions. Each item is { task, label }: task is the full self-contained instruction, label is a 2-4 word name for that branch (e.g. \"Regal LA Live\") that the user will hear if the child needs to ask them something.",
+            items: {
+              type: "object",
+              properties: {
+                task: { type: "string" },
+                label: { type: "string" },
+              },
+              required: ["task"],
+            },
+          },
+        },
+        required: ["tasks"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "list_files",
       description:
         "List every file in your file workspace — a small per-user store that persists across tasks. Anything " +
@@ -1454,6 +1585,11 @@ export function setLogSink(fn) {
 // task has actually earned it (see dispatch below). Built once and reused per task rather than
 // re-filtering the full list every turn.
 const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
+// spawn_parallel is a top-level-only tool — a child agent (depth > 0) never sees it, so nesting is
+// capped at one level. Pre-filtered variants so the loop just picks one rather than filtering every
+// turn.
+const toolsChild = tools.filter((t) => t.function.name !== "spawn_parallel");
+const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => t.function.name !== "spawn_parallel");
 
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
@@ -1474,18 +1610,20 @@ function maybeUnlockGrep(taskId, result) {
   if (result && result.inline === false) needsGrep.add(taskId);
 }
 
-async function dispatch(taskId, userId, name, args) {
+async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "navigate") return navigateTo(taskId, userId, args);
   if (name === "snapshot") { const r = await takeSnapshot(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "diff") { const r = await diffSnapshots(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "grep") return runGrep(args);
+  if (name === "search") return webSearch(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
-  if (name === "end_task") return resolveEndTaskCheckpoint(taskId, userId, args);
+  if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);
+  if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "list_files") return resolveListFiles(taskId, userId);
   if (name === "upload_file") return fileUpload(taskId, userId, args);
@@ -1546,13 +1684,20 @@ function benchReport(totalMs) {
 // tools.js's pages/sensitiveRefs) — not a registry entry anywhere, just an identifier threaded
 // through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
 // bottom of this file and any other caller that doesn't need to generate its own.
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID()) {
+// `depth`: 0 for a normal top-level task (spawned by the main agent), > 0 for a child of a
+// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and end_task
+// / a bare reply ends the run immediately and hands the summary to the parent instead of parking a
+// human checkpoint — see endOrCheckpoint. `taskLabel`: a short branch name for a child, only used
+// to make its checkpoints/questions readable when the user hears them (see taskLabels).
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), depth = 0, taskLabel = null) {
+  if (taskLabel) taskLabels.set(taskId, taskLabel);
   const messages = [
     {
       role: "system",
       content:
-        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
-        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
+        "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications), use spawn_parallel to run them at the same time, each in its own tab, rather than doing them one after another. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
@@ -1608,10 +1753,13 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
       const llmStartedAt = Date.now();
+      const grepAvailable = !GREP_NEVER && needsGrep.has(taskId);
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
-        tools: !GREP_NEVER && needsGrep.has(taskId) ? tools : toolsWithoutGrep,
+        tools: depth > 0
+          ? (grepAvailable ? toolsChild : toolsChildWithoutGrep)
+          : (grepAvailable ? tools : toolsWithoutGrep),
       });
       log("llm_call", { ms: Date.now() - llmStartedAt, turn });
       benchRecordLlm(Date.now() - llmStartedAt);
@@ -1631,13 +1779,12 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         //
         // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
         // bare reply with no tool call at all still means the same thing in practice (there's
-        // nothing else for this turn to do), so it's routed through the exact same checkpoint
-        // mechanism (resolveEndTaskCheckpoint) rather than ending the task outright — same reasoning
-        // as end_task itself now: this loop doesn't get to unilaterally decide the whole task is
-        // over, only that THIS turn is. If the main agent finishes it (finish_task), the loop ends
-        // for real; if it relays something else instead, that's injected as a fresh user turn and
-        // reasoning continues right here, same session, same page.
-        const reply = await resolveEndTaskCheckpoint(taskId, userId, { summary: msg.content ?? "" });
+        // nothing else for this turn to do), so it's routed through the exact same path as end_task
+        // (endOrCheckpoint): a top-level task parks a human checkpoint, a child (depth > 0) just
+        // ends and hands its summary to the parent. This loop doesn't get to unilaterally decide a
+        // top-level task is over — only that THIS turn is; if the main agent relays something back
+        // instead of finishing, it's injected as a fresh user turn and reasoning continues here.
+        const reply = await endOrCheckpoint(taskId, userId, msg.content ?? "", depth);
         if (reply.__done) { stopped = reply.summary; break; }
         messages.push({ role: "user", content: `(the user replied): ${reply.result}` });
         continue;
@@ -1656,7 +1803,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         const toolStartedAt = Date.now();
         try {
           const args = JSON.parse(call.function.arguments);
-          result = await dispatch(taskId, userId, call.function.name, args);
+          result = await dispatch(taskId, userId, call.function.name, args, depth);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
@@ -1674,6 +1821,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     needsGrep.delete(taskId);
+    taskLabels.delete(taskId);
     await closePage(taskId);
     benchReport(Date.now() - runStartedAt);
   }

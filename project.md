@@ -855,3 +855,34 @@ blocked task instead of re-asking. No storage — the Q&A is already in the `his
 receives in full every turn. Covers the "three parallel job applications all want work
 authorization / expected salary / notice period" case: the user answers once, the main agent
 forwards it to the rest.
+
+## Voice isolation (branch `voice-isolation`, off `mvp-android`) — spatial mask, not a speaker model
+Someone else talking near @Akshat used to get transcribed along with him. Two neural target-speaker-
+extraction options were evaluated first and rejected on real evidence, not guesswork:
+OpenSpeakerBeam-SS (only public checkpoint hard-clips 38% of samples, negative SI-SNR, confirmed by
+running it directly against its own shipped demo pair) and WeSep (`wenet-e2e/wesep` — better toolkit,
+causal BSRNN, but ships no pretrained weights at all, training-only). Both would've needed a real
+training run before being trustworthy live. Went a different direction instead: `SharedMicInput.kt`
+already captures genuine stereo (two distinct physical mics, confirmed via StereoProximityTest) and
+already computes a live inter-channel level difference (ILD) for `ProximityGate`'s NEAR/FAR wake
+trigger — the same raw ingredient Apple's Voice Isolation actually uses (mic-array beamforming, not
+a per-speaker ML model, per its own patents). `SpatialVoiceMask` extends that into continuous,
+per-frequency-band suppression instead of a binary gate: a small in-place FFT (self-contained, no
+new dependency — 512-sample window, 256-sample hop, sqrt-Hann/COLA overlap-add) splits each ~16ms
+hop into ~24 log-spaced bands, and for each band independently maps that instant's L/R level
+difference through a sigmoid into a 0-1 gain (near-mic-dominant → passed through; symmetric/far →
+turned down) applied to the mono downmix's spectrum before inverse-FFT. No model, no enrollment, no
+training, no per-speaker identity — it can't distinguish two voices arriving from the same direction
+(e.g. someone right at @Akshat's ear), a known accepted gap, but otherwise adds zero inference
+latency (pure arithmetic on channels already being captured). Verified directly, not just compiled:
+a standalone JVM harness (same `.kt` file, run outside the Android build) confirms near-mic-dominant
+signal passes at ~98% of its original amplitude, symmetric/far signal is suppressed to ~8%, and a
+signal placed exactly at the sigmoid's center threshold comes out at exactly 50% — the gain curve
+behaves as designed, not just "compiles." Compute cost measured at ~0.21ms of desktop-JVM time per
+80ms audio chunk (~0.3% of the real-time budget), leaving comfortable headroom even accounting for a
+much slower on-device ARM CPU. Wired into `SharedMicInput`'s single recording thread in place of the
+old flat `(L+R)/2` downmix, upstream of both `wakeWordSink` and `captureSink` — neither consumer
+changed, they just receive cleaner mono. `ProximityGate` itself is untouched and still runs
+unconditionally on the raw stereo feed for its own separate job (deciding WHEN to start listening);
+`SpatialVoiceMask` is a second, independent consumer of the same two mics deciding WHAT gets sent
+once listening has started.

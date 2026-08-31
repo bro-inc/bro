@@ -28,9 +28,13 @@ import kotlin.math.sqrt
  * quiet stretches. That raw stereo feeds ProximityGate (see that file) on every chunk, always,
  * regardless of `mode` — proximity sensing runs continuously, independent of whether wake-word or
  * an active capture currently owns the mono-downmixed audio. Existing consumers (WakeWordDetector,
- * BroBackgroundService's command capture) still get plain mono ShortArray, unchanged — each stereo
- * chunk is downmixed (L+R averaged) before reaching wakeWordSink/captureSink, so neither of them
- * has to know stereo capture exists underneath.
+ * BroBackgroundService's command capture) still get plain mono ShortArray — but it's no longer a
+ * flat L+R average. SpatialVoiceMask (see that file for the full mechanism) turns each stereo
+ * chunk into a continuously isolated mono signal instead: per frequency band, per ~16ms, whichever
+ * mic that band is louder in right now decides how much of it passes through — someone else
+ * talking nearby gets turned down live, without ever needing to know whose voice it is. Neither
+ * consumer has to know stereo capture (or the masking) exists underneath; they just get cleaner
+ * mono than a flat downmix would give them.
  */
 object SharedMicInput {
   private const val TAG = "SharedMicInput"
@@ -73,18 +77,19 @@ object SharedMicInput {
     recordingThread = Thread {
       // Interleaved L/R, so a READ_CHUNK_FRAMES-frame chunk is 2x that many shorts.
       val interleaved = ShortArray(READ_CHUNK_FRAMES * 2)
-      val mono = ShortArray(READ_CHUNK_FRAMES)
       while (recording) {
         val read = record.read(interleaved, 0, interleaved.size)
         if (read <= 0) continue
         val frames = read / 2
-        for (i in 0 until frames) {
-          val l = interleaved[i * 2]
-          val r = interleaved[i * 2 + 1]
-          mono[i] = ((l + r) / 2).toShort()
-        }
         ProximityGate.onChunk(interleaved, frames)
-        val monoChunk = if (frames == mono.size) mono else mono.copyOfRange(0, frames)
+        // SpatialVoiceMask.process needs a HOP(256)-aligned frame count — true for every real
+        // read here (READ_CHUNK_FRAMES=1280 is 5 full hops) except a short last read right before
+        // the stream stops, which just falls back to the old flat downmix rather than crash.
+        val monoChunk = if (frames % 256 == 0) {
+          SpatialVoiceMask.process(interleaved, frames)
+        } else {
+          ShortArray(frames) { i -> ((interleaved[i * 2] + interleaved[i * 2 + 1]) / 2).toShort() }
+        }
         when (mode) {
           Mode.IDLE -> {} // samples arrive and are simply dropped
           Mode.WAKE_WORD -> wakeWordSink?.invoke(monoChunk)

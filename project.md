@@ -14,7 +14,9 @@ a grep match, or page-level; supports `frame` for iframe content). Content never
 round-trips through the model's context except what grep or exec_js explicitly return. The
 one place general command execution does exist — `shell`, for editing résumés/documents — is
 jailed to the per-user file workspace and can't read anything else (see the File workspace
-section).
+section). Two more sub-agent tools: `search` (web results straight into context, pluggable
+provider — see Search) and `spawn_parallel` (fan work out to concurrent child agents, each with
+its own tab — see Parallel child agents).
 
 `typeText`/`clickRef` (real CDP-level keystrokes/clicks, indistinguishable from a human)
 exist in `tools.js` but are intentionally not wired into `agent.js` as model-facing tools
@@ -189,7 +191,8 @@ bugs, all fixed since — none re-verified live yet, that's the next real test:
 Needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER=grok`),
 `WALLET_MASTER_KEY` (any long random string — encrypts the wallet), plus either
 `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or `LOCAL_CDP_URL` (see below), in `.env`
-(gitignored), plus `npm install`.
+(gitignored), plus `npm install`. Optional: `EXA_API_KEY` for the `search` tool (see Search
+below — without it `search` just returns an error the agent routes around).
 
 Three ways to get a browser, tried in this order (`resolvePage` in `tools.js`): `LOCAL_CHROME_PROFILE_DIR`
 (local testing, the default now for running multiple tasks at once — see below), `LOCAL_CDP_URL`
@@ -771,3 +774,68 @@ every call regardless of whether it was really superseded) `"close"` event, guar
 `!res.writableEnded` so normal completions aren't affected. Earlier guesses in this session that
 diag.log itself disproved: MediaRecorder/WebM container lag, and wake-word ONNX inference
 contending for the main thread.
+
+## Parallel child agents (`spawn_parallel`)
+
+A sub-agent (task agent) can fan its work out across several **child agents** that run at the same
+time, each in its own browser tab, then collect their results — "check these 5 theatres for
+showtimes", "fill these 3 job applications", "compare this across 4 sites". The tool is
+`spawn_parallel({ tasks: [{ task, label }, ...] })` (2-6 entries, capped at `MAX_PARALLEL` = 6).
+
+The whole thing rides on the fact that `tools.js` already keys the live `Page` — and every
+per-task map (snapshots, sensitive refs, `cleanups`, downloads) — by `taskId`. So a child is just
+another `runTask` call with a fresh `taskId` at `depth + 1`; a distinct id is a distinct tab with
+zero extra plumbing. `activeCard`/`activeIdentity`/`taskInboxes`/`pendingItems` are all taskId-keyed
+too, so children don't step on each other or on the parent. Under `LOCAL_STORAGE_STATE_FILE` each
+child is its own real disposable Chrome process (genuinely concurrent locally); otherwise each is
+its own Browserbase session against the same persistent Context — fine for read/browse-heavy
+fan-out, but N concurrent sessions flushing into one Context can race on write, so parallel logins
+to the *same* site is the case to avoid.
+
+**Depth-gating** in `runTask` (`depth` param, 0 for a top-level task, >0 for a child):
+- `depth === 0`: `end_task` / a bare reply → human checkpoint (unchanged); `spawn_parallel`
+  available.
+- `depth > 0`: `end_task` / a bare reply → `endOrCheckpoint` returns `{ __done, summary }`
+  immediately, ending the child and handing its summary to the parent — no checkpoint, no waiting
+  on a human, because the parent is itself an LLM that can judge "is this child done". No
+  `spawn_parallel` tool, so nesting is capped at one level (`toolsChild` / `toolsChildWithoutGrep`
+  are the pre-filtered tool lists).
+
+A child's `ask_user` / `request_confirmation` still surface to the person — a child can't invent a
+salary or approve a charge. They park as pending items under the **child's own** `taskId`; the
+main agent sees them like any other, and the item text already tells it to call
+`tell_task(<childId>, ...)`, which `deliverToTask` routes to the child's blocked promise with no
+special-casing. `taskLabels` (taskId → short branch name, set on `runTask` entry, cleared in its
+`finally`) prefixes the pending-item text (`[Regal LA Live] which showtime?`) so the person hears
+which branch is asking.
+
+`spawn_parallel` BLOCKS the parent's loop until `Promise.allSettled` over all children resolves,
+then returns `{ results: [{ label, task, result | error }] }`. While the parent is blocked it
+can't drain its own inbox, so a `tell_task` redirect aimed at the *parent* mid-batch waits until
+the batch finishes (children are usually short; acceptable). Children are registered in
+`runningTasks` via `trackTask` so the main agent's "Currently running" list stays accurate.
+
+Not yet exercised against a live browser (Browserbase free minutes were exhausted during this
+work) — the wiring is verified statically and via the offline `mainAgentTurn` harness (a sub-agent
+in `test-one-at-a-time.js` invoked the new tools and degraded correctly).
+
+## Search (`search.js`)
+
+`search({ query, numResults })` — a plain sub-agent tool that returns web results (title, url,
+snippet) straight into context, so the agent skips driving a search-engine page: `search` to find,
+then `navigate` to the result worth opening. Pluggable behind `SEARCH_PROVIDER` (default `"exa"`,
+Exa's `/search` REST endpoint, `EXA_API_KEY`) — add an entry to `PROVIDERS` in `search.js` with the
+same `{query, numResults} → {results: [{title, url, published, snippet}]}` shape to swap backends.
+A missing key isn't a crash: `search` returns `{ error: "EXA_API_KEY is not set ..." }` and the
+model routes around it (navigate directly, ask the user). Not exposed to the main agent, not
+grep-gated, available to children.
+
+## Answer reuse across parallel branches
+
+`mainAgentTurn`'s prompt carries one rule for this: before putting a pending question to the user,
+check whether the conversation already answers it (the user stated it earlier, or answered the
+same thing for another task / parallel branch) and, if so, `tell_task` that answer straight to the
+blocked task instead of re-asking. No storage — the Q&A is already in the `history` the main agent
+receives in full every turn. Covers the "three parallel job applications all want work
+authorization / expected salary / notice period" case: the user answers once, the main agent
+forwards it to the rest.

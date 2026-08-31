@@ -775,64 +775,61 @@ every call regardless of whether it was really superseded) `"close"` event, guar
 diag.log itself disproved: MediaRecorder/WebM container lag, and wake-word ONNX inference
 contending for the main thread.
 
-## Parallel child agents (`spawn_parallel`)
+## Parallel workers (`spawn_parallel` / `tell_worker` / `close_tab`)
 
-A sub-agent (task agent) can fan its work out across several **child agents** that run at the same
-time, each in its own browser tab, then collect their results — "check these 5 theatres for
-showtimes", "fill these 3 job applications", "compare this across 4 sites". The tool is
-`spawn_parallel({ tasks: [{ task, label }, ...] })` (2-6 entries, capped at `MAX_PARALLEL` = 6).
+A task agent (`runTask` at `depth 0`) is to its parallel **workers** exactly what the
+conversational main agent is to tasks. `spawn_parallel({ tasks: [{ task, label }, ...] })` (up to
+`MAX_PARALLEL` = 6 per call, callable repeatedly to add more) starts a worker per chunk, each a
+`runTask` at `depth + 1` with its own `taskId` — and since `tools.js` already keys the live `Page`
+and every per-task map (snapshots, sensitive refs, `cleanups`, downloads) by `taskId`, a distinct
+id is a distinct tab with zero extra plumbing. `activeCard`/`activeIdentity`/`taskInboxes` are
+taskId-keyed too, so workers don't step on each other.
 
-The whole thing rides on the fact that `tools.js` already keys the live `Page` — and every
-per-task map (snapshots, sensitive refs, `cleanups`, downloads) — by `taskId`. So a child is just
-another `runTask` call with a fresh `taskId` at `depth + 1`; a distinct id is a distinct tab with
-zero extra plumbing. `activeCard`/`activeIdentity`/`taskInboxes`/`pendingItems` are all taskId-keyed
-too, so children don't step on each other or on the parent. Under `LOCAL_STORAGE_STATE_FILE` each
-child is its own real disposable Chrome process (genuinely concurrent locally); otherwise each is
-its own Browserbase session against the same persistent Context — fine for read/browse-heavy
-fan-out, but N concurrent sessions flushing into one Context can race on write, so parallel logins
-to the *same* site is the case to avoid.
+**Non-blocking.** `spawn_parallel` fires the workers and returns immediately (`{ started, workers }`).
+The task agent keeps looping and can spawn more, do its own browsing, or wait. State
+(`agent.js`): `workers` (parentTaskId → Map(childId → `{label, status, report, resolve}`)),
+`workerReports` (a queue drained at the top of the parent's loop), `parentWaiters` (a parked
+parent, woken by `wakeParent`), `workerParent`, `workerPromises` (for a clean shutdown await),
+`workerKilled` (a running worker breaks on its next turn).
 
-**Depth-gating** in `runTask` (`depth` param, 0 for a top-level task, >0 for a child):
-- `depth === 0`: `end_task` / a bare reply → human checkpoint (unchanged); `spawn_parallel`
-  available.
-- `depth > 0`: `end_task` / a bare reply → `endOrCheckpoint` returns `{ __done, summary }`
-  immediately, ending the child and handing its summary to the parent — no checkpoint, no waiting
-  on a human, because the parent is itself an LLM that can judge "is this child done". No
-  `spawn_parallel` tool, so nesting is capped at one level (`toolsChild` / `toolsChildWithoutGrep`
-  are the pre-filtered tool lists).
+**Workers checkpoint, they don't die.** A worker's `end_task` / bare reply routes through
+`endOrCheckpoint` → `reportToParent`: the summary goes on the parent's report queue, the worker is
+marked `paused`, and its loop blocks on a promise — tab and full context intact. The parent sees
+`(your worker [Regal] reported back and is now paused): …  Workers now: [Regal] paused, [AMC]
+running` on its next turn, then resolves it:
+- **`tell_worker({ label, message })`** — the task agent's own `tell_task`. Resolves a paused
+  worker's promise with `message` as its next instruction (it resumes right where it left off:
+  "that's the best option — book it"); if the worker is still running, the message goes to its
+  inbox for its next step.
+- **`close_tab({ label | labels | all })`** — the depth-0 analogue of the main agent's
+  `finish_task`, same judgement (a worker *reporting back* isn't *done* — "form filled, ready to
+  submit" still has a submit to go). Resolves a paused worker with `{ __finish: true }` (its loop
+  breaks, its `finally` calls `closePage`); flags a still-running one to break on its next turn.
 
-A child's `ask_user` / `request_confirmation` still surface to the person — a child can't invent a
-salary or approve a charge. They park as pending items under the **child's own** `taskId`; the
-main agent sees them like any other, and the item text already tells it to call
-`tell_task(<childId>, ...)`, which `deliverToTask` routes to the child's blocked promise with no
-special-casing. `taskLabels` (taskId → short branch name, set on `runTask` entry, cleared in its
-`finally`) prefixes the pending-item text (`[Regal LA Live] which showtime?`) so the person hears
-which branch is asking.
+**Idle = a bare reply.** When the task agent has nothing to do but wait, it gives a short reply
+with no tool call; `depth === 0 && hasOutstandingWorkers` → the loop discards that text and parks
+on `waitForWorkerEvent` until the next report or worker exit. No `wait_for_workers` tool needed —
+this mirrors the main agent's loop sitting idle between user turns. Cheap insurance on top: an
+*explicit* `end_task` while workers are still outstanding is deflected with a note rather than
+checkpointing up (which would kill live workers via the finally sweep).
 
-`spawn_parallel` BLOCKS the parent's loop until `Promise.allSettled` over all children resolves,
-then returns `{ results: [{ label, task, result | error }] }`. While the parent is blocked it
-can't drain its own inbox, so a `tell_task` redirect aimed at the *parent* mid-batch waits until
-the batch finishes (children are usually short; acceptable). Children are registered in
-`runningTasks` via `trackTask` so the main agent's "Currently running" list stays accurate.
+**Still to the person, not the task agent:** a worker's `ask_user` / `request_confirmation` — it
+can't invent a salary or approve a charge. Those park as `pendingItems` under the worker's own
+`taskId`, `[label]`-prefixed, and the main agent answers with `tell_task(<childId>, …)` exactly as
+before.
 
-**Tab lifecycle — the parent owns it.** A child (`depth > 0`) deliberately does NOT `closePage`
-when its loop ends — its tab stays open and tracked in `childTabs` (parentTaskId → `[{childId,
-label}]`), the same way a top-level task's tab stays alive across a conversational checkpoint. The
-parent task agent then decides with **`close_tab({ label | labels | all })`** — the depth-0
-analogue of the main agent's `finish_task`, and it carries the same judgement in its description: a
-branch *reporting back* isn't the same as being *done* ("form filled, ready to submit" still has a
-submit to go), so close a branch only once its actual goal is complete. Browsers/tabs are framed
-as a limited resource (a real per-user cap belongs here later — cloud desktop = finite browsers ×
-tabs; for now `spawn_parallel`'s `MAX_PARALLEL` batch size is the only limit). Whatever's still
-open is swept in the parent's own `finally` when the whole task ends. Depends on `closePage` now
-doing an explicit `page.close()` (see the `LOCAL_CDP_URL` note in Architecture). `close_tab` is
-parent-only, alongside `spawn_parallel` (`PARENT_ONLY` set).
+`spawn_parallel`, `tell_worker`, `close_tab` are all parent-only (`PARENT_ONLY` set → filtered out
+of `toolsChild`), so nesting is capped at one level. The parent's `finally` `__finish`es any
+stragglers, `await Promise.allSettled(workerPromises)` for a clean teardown, then clears all the
+maps. `closePage` now does an explicit `page.close()` before disconnecting (see the `LOCAL_CDP_URL`
+note in Architecture) — under CDP that's the only thing that actually removes a worker's tab.
 
-Live-verified end to end (`LOCAL_CDP_URL` against the user's signed-in Chrome): 3-branch showtime
-fan-out ran 3 concurrent tabs, 0 errors, parent synthesised the combined answer. A real 3-company
-SWE-intern application run (resume downloaded from Google Docs, then `spawn_parallel` across Third
-Layer / Junior / Phoebe) also ran — surfaced the known "parallel children interleave terminal
-output so a CLI question is hard to answer" UX gap (not yet addressed, by request).
+Live-verified end to end (`LOCAL_CDP_URL`, user's signed-in Chrome): non-blocking spawn of 2
+workers, both reported and paused, `tell_worker` resumed one for a follow-up leg, `close_tab` ended
+the other, task agent ended cleanly once all were closed — 0 errors, tabs net-zero. Earlier: a
+3-branch showtime fan-out and a real 3-company SWE-intern application run (resume from Google Docs).
+Known unaddressed UX gap (by request): parallel workers interleave terminal output so a CLI
+question mid-run is hard to answer.
 
 ## Search (`search.js`)
 

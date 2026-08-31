@@ -444,7 +444,20 @@ async function resolveEndTaskCheckpoint(taskId, userId, { summary } = {}) {
 // request_confirmation from a child still surface to the person normally (a child can't invent a
 // salary or approve a charge) — only the "am I finished" judgment is delegated to the parent.
 async function endOrCheckpoint(taskId, userId, summary, depth) {
-  if (depth > 0) return { __done: true, summary: summary ?? "" };
+  if (depth > 0) {
+    // A spawn_parallel worker: report to the parent task agent and pause (tab + context intact).
+    // The parent resumes it with a next step (a string) or ends it (close_tab / parent-task-end
+    // -> { __finish: true }).
+    const reply = await reportToParent(taskId, summary);
+    if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: summary ?? "" };
+    return { result: typeof reply === "string" ? reply : String(reply ?? "") };
+  }
+  // Cheap insurance: an explicit end_task while spawn_parallel workers are still outstanding would
+  // checkpoint up and then the finally would kill those workers mid-work. A bare reply already
+  // parks instead of ending (see runTask's loop); this covers the explicit-tool-call path too.
+  if (hasOutstandingWorkers(taskId)) {
+    return { result: `Not done yet — workers still active: ${workerRoster(taskId).join(", ")}. Wait for them to report (a plain reply with no tool call parks you until the next one), or close_tab each once it's genuinely finished, then end.` };
+  }
   return resolveEndTaskCheckpoint(taskId, userId, { summary });
 }
 
@@ -618,78 +631,154 @@ const MAX_PARALLEL = 6;
 // "[Regal LA Live] which showtime?" instead of a bare UUID when the user hears it.
 const taskLabels = new Map();
 
-// parentTaskId -> [{ childId, label }] for the tabs spawn_parallel opened. A child (depth > 0)
-// deliberately does NOT closePage when its loop ends (see runTask's finally) — its tab stays open
-// and tracked so the parent task agent decides its lifecycle, the same way the conversational main
-// agent decides a top-level task's with finish_task: `close_tab` closes named branches once the
-// agent judges that branch's work is actually finished (not just "reported back"), and whatever's
-// left is swept when the parent task itself ends. Also where a real per-user browser/tab resource
-// cap would be enforced later (cloud desktop = finite browsers × tabs); for now the only limit is
-// spawn_parallel's own MAX_PARALLEL batch size.
-const childTabs = new Map();
+// --- spawn_parallel workers: the task agent (depth 0) is to its parallel workers exactly what the
+// conversational main agent is to tasks. spawn_parallel returns immediately; each worker runs in
+// its own tab, and when it calls end_task it REPORTS to the parent and pauses (tab + context
+// intact) instead of dying. The parent sees the report on its next loop turn, then either
+// tell_worker(label, "<next step>") to resume it, or close_tab(label) to end it. A bare reply from
+// the parent while any worker is still outstanding just parks its loop until the next worker event.
+// Everything still open is force-ended when the parent task itself ends.
+//
+//   workers:        parentTaskId -> Map(childId -> { label, status:"running"|"paused"|"done", report, resolve })
+//   workerReports:  parentTaskId -> [{ label, summary }]  — drained at the top of the parent's loop
+//   parentWaiters:  parentTaskId -> [resolveFn]           — a parked parent loop, woken by wakeParent
+//   workerParent:   childId -> parentTaskId
+//   workerPromises: parentTaskId -> [Promise]             — so the parent can await a clean shutdown
+//   workerKilled:   Set(childId)                          — a running worker breaks its loop on next turn
+// A real per-user browser/tab resource cap would slot in here later (cloud desktop = finite
+// browsers × tabs); for now MAX_PARALLEL is the only limit, per spawn_parallel call.
+const workers = new Map();
+const workerReports = new Map();
+const parentWaiters = new Map();
+const workerParent = new Map();
+const workerPromises = new Map();
+const workerKilled = new Set();
+
+function workerRoster(parentTaskId) {
+  return [...(workers.get(parentTaskId)?.values() ?? [])]
+    .filter((w) => w.status !== "done")
+    .map((w) => `[${w.label}] ${w.status}`);
+}
+function hasOutstandingWorkers(parentTaskId) {
+  return [...(workers.get(parentTaskId)?.values() ?? [])].some((w) => w.status !== "done");
+}
+function wakeParent(parentTaskId) {
+  const ws = parentWaiters.get(parentTaskId);
+  if (ws?.length) { parentWaiters.set(parentTaskId, []); for (const r of ws) r(); }
+}
+// Resolves when the next worker event (a report, or a worker exiting) happens for this parent —
+// or immediately if nothing is outstanding.
+function waitForWorkerEvent(parentTaskId) {
+  if (!hasOutstandingWorkers(parentTaskId)) return Promise.resolve();
+  return new Promise((res) => {
+    if (!parentWaiters.has(parentTaskId)) parentWaiters.set(parentTaskId, []);
+    parentWaiters.get(parentTaskId).push(res);
+  });
+}
+function drainWorkerReports(parentTaskId) {
+  const r = workerReports.get(parentTaskId) ?? [];
+  workerReports.delete(parentTaskId);
+  return r;
+}
+
+// A worker calls this from endOrCheckpoint (depth > 0): queue the report for the parent, mark the
+// worker paused, and block until the parent resumes it (tell_worker -> a string) or ends it
+// (close_tab / parent-task-end -> { __finish: true }).
+function reportToParent(childId, summary) {
+  const parentTaskId = workerParent.get(childId);
+  const w = workers.get(parentTaskId)?.get(childId);
+  const label = w?.label ?? taskLabels.get(childId) ?? "worker";
+  if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
+  workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
+  return new Promise((resolve) => {
+    if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
+    wakeParent(parentTaskId);
+  });
+}
 
 async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, depth = 0) {
-  if (depth > 0) return { error: "spawn_parallel can't be nested — a child task has no spawn_parallel tool." };
+  if (depth > 0) return { error: "spawn_parallel can't be nested — a worker has no spawn_parallel tool." };
   const specs = (Array.isArray(tasks) ? tasks : [])
     .map((t) => (typeof t === "string" ? { task: t } : t))
     .filter((s) => s && typeof s.task === "string" && s.task.trim())
     .slice(0, MAX_PARALLEL);
-  if (!specs.length) return { error: "spawn_parallel needs a non-empty `tasks` array of task strings (or {task,label} objects)." };
+  if (!specs.length) return { error: "spawn_parallel needs a non-empty `tasks` array of { task, label } (or task strings)." };
 
-  const children = specs.map((s, i) => {
+  const reg = workers.get(parentTaskId) ?? new Map();
+  workers.set(parentTaskId, reg);
+  if (!workerPromises.has(parentTaskId)) workerPromises.set(parentTaskId, []);
+  const taken = new Set([...reg.values()].map((w) => w.label.toLowerCase()));
+
+  specs.forEach((s, i) => {
     const childId = randomUUID();
-    const label = (s.label && String(s.label).trim()) || `sub-task ${i + 1}`;
+    let label = (s.label && String(s.label).trim()) || `worker ${reg.size + i + 1}`;
+    while (taken.has(label.toLowerCase())) label = `${label} (2)`;
+    taken.add(label.toLowerCase());
+    reg.set(childId, { label, status: "running", report: null, resolve: null });
+    workerParent.set(childId, parentTaskId);
     trackTask(userId, childId, `[${label}] ${s.task}`);
-    return { childId, label, task: s.task };
+    // Fire and forget — the worker talks back via reportToParent, not this promise. Kept only so
+    // the parent's finally can await a clean shutdown.
+    const p = runTask(userId, s.task, [], childId, depth + 1, label).catch((e) => {
+      log("worker_crashed", { childId, label, error: String(e?.message ?? e) });
+    });
+    workerPromises.get(parentTaskId).push(p);
   });
-  log("spawn_parallel", { parentTaskId, children: children.map((c) => ({ childId: c.childId, label: c.label })) });
-
-  // Register the tabs before running, and keep them registered after — the children leave their
-  // tabs open on purpose (see runTask's finally), so the parent can close_tab them when done or
-  // let its own finally sweep them. Append rather than overwrite in case spawn_parallel is called
-  // more than once in a task.
-  childTabs.set(parentTaskId, [
-    ...(childTabs.get(parentTaskId) ?? []),
-    ...children.map((c) => ({ childId: c.childId, label: c.label })),
-  ]);
-
-  // runTask owns taskLabels for each child (set on entry, cleared in its finally).
-  const settled = await Promise.allSettled(
-    children.map((c) => runTask(userId, c.task, [], c.childId, depth + 1, c.label)),
-  );
-
-  for (const c of children) untrackTask(userId, c.childId);
+  log("spawn_parallel", { parentTaskId, started: workerRoster(parentTaskId) });
 
   return {
-    results: children.map((c, i) => ({
-      label: c.label,
-      task: c.task,
-      ...(settled[i].status === "fulfilled"
-        ? { result: String(settled[i].value ?? "(no result)") }
-        : { error: String(settled[i].reason?.message ?? settled[i].reason) }),
-    })),
-    note: "Each branch's tab is still open. Call close_tab on a branch once its work is genuinely finished; anything left open is closed when this task ends.",
+    started: [...reg.values()].filter((w) => w.status === "running").map((w) => w.label),
+    workers: workerRoster(parentTaskId),
+    note: "Workers are running, each in its own tab. Their reports arrive as messages as they finish — a bare reply from you now just waits for the next one. Use tell_worker(label, ...) to give a paused worker its next step, close_tab(label) when a branch is done. You can call spawn_parallel again to add more.",
   };
 }
 
-// The task agent's own "this branch is done" call — the depth-0 analogue of the conversational
-// main agent's finish_task, and it applies the same judgement: don't close a branch just because
-// it reported back, only once that branch's work is actually complete. Closes the tab(s)
-// spawn_parallel opened, by label(s) or all. Safe any time after spawn_parallel returns (every
-// child has already ended by then).
+// tell_worker — the task agent's own tell_task, for its spawn_parallel workers. Resolves a paused
+// worker's checkpoint so it continues with the given next step (its page + context intact); if the
+// worker is still running, drops the message in its inbox for its next loop iteration.
+async function resolveTellWorker(parentTaskId, { label, message } = {}) {
+  const reg = workers.get(parentTaskId);
+  const hit = [...(reg?.entries() ?? [])].find(
+    ([, w]) => w.status !== "done" && w.label.toLowerCase() === String(label ?? "").toLowerCase(),
+  );
+  if (!hit) return { error: `No active worker "${label}". Open: ${workerRoster(parentTaskId).join(", ") || "none"}` };
+  const [childId, w] = hit;
+  const msg = String(message ?? "");
+  if (w.status === "paused" && w.resolve) {
+    const r = w.resolve;
+    w.resolve = null; w.status = "running"; w.report = null;
+    r(msg);
+    return { status: "resumed", label: w.label, workers: workerRoster(parentTaskId) };
+  }
+  sendToTaskInbox(childId, msg);
+  return { status: "queued", label: w.label, workers: workerRoster(parentTaskId) };
+}
+
+// close_tab — the depth-0 analogue of the main agent's finish_task, same judgement: don't close a
+// branch just because it reported back, only once its work is actually complete. Ends the named
+// worker(s) (paused -> resolve with __finish so its loop breaks and its tab closes; still running
+// -> flag it to break on its next turn), by label(s) or all.
 async function resolveCloseTab(parentTaskId, { label, labels, all } = {}) {
-  const reg = childTabs.get(parentTaskId) ?? [];
-  if (!reg.length) return { error: "No open branch tabs — nothing from a spawn_parallel to close." };
+  const reg = workers.get(parentTaskId);
+  if (!reg || ![...reg.values()].some((w) => w.status !== "done")) {
+    return { error: "No open worker tabs — nothing from a spawn_parallel to close." };
+  }
   const want = [label, ...(Array.isArray(labels) ? labels : [])].filter(Boolean).map((l) => String(l).toLowerCase());
-  const wanted = all ? reg : reg.filter((c) => want.includes(c.label.toLowerCase()));
-  if (!wanted.length) return { error: `No branch matched. Currently open: ${reg.map((c) => c.label).join(", ")}` };
-  for (const c of wanted) await closePage(c.childId).catch(() => {});
-  const closedIds = new Set(wanted.map((c) => c.childId));
-  childTabs.set(parentTaskId, reg.filter((c) => !closedIds.has(c.childId)));
-  return {
-    closed: wanted.map((c) => c.label),
-    still_open: (childTabs.get(parentTaskId) ?? []).map((c) => c.label),
-  };
+  const targets = [...reg.entries()].filter(([, w]) => w.status !== "done" && (all || want.includes(w.label.toLowerCase())));
+  if (!targets.length) return { error: `No worker matched. Open: ${workerRoster(parentTaskId).join(", ") || "none"}` };
+
+  const closed = [];
+  for (const [childId, w] of targets) {
+    if (w.status === "paused" && w.resolve) {
+      const r = w.resolve;
+      w.resolve = null; w.status = "done";
+      r({ __finish: true });
+    } else {
+      workerKilled.add(childId); // running — its loop breaks on the next turn, then its finally closes the tab
+    }
+    closed.push(w.label);
+  }
+  return { closed, still_open: workerRoster(parentTaskId) };
 }
 
 // --- Task inbox: lets tell_task steer a task that's still running on its own (hasn't hit any
@@ -1515,22 +1604,24 @@ const tools = [
     function: {
       name: "spawn_parallel",
       description:
-        "Run several INDEPENDENT sub-tasks at the same time, each in its own browser tab, and get all their " +
-        "results back together. Use it when the work genuinely splits into parallel chunks — checking 5 theaters " +
-        "for showtimes, filling 3 separate job applications, comparing prices across 4 sites. Do NOT use it to " +
-        "split one linear flow (search, then open a result, then fill a form is one task, not three). Each entry " +
-        "in `tasks` is a full self-contained instruction, in the user's own words plus anything already " +
-        "clarified — the child agent starts fresh with no other context. This call BLOCKS until every child is " +
-        "done, then returns { results: [{ label, task, result | error }] } — read them and do whatever synthesis " +
-        "the user actually wanted. If a child needs the user (a missing detail, a login, a card), that reaches " +
-        "the user on its own and the answer is relayed back into that child — you don't need to handle it. " +
-        "Children can't themselves call spawn_parallel.",
+        "Kick off several INDEPENDENT workers at the same time, each in its own browser tab. Use it when the work " +
+        "genuinely splits into parallel chunks — check 5 theatres for showtimes, fill 3 separate job " +
+        "applications, compare prices across 4 sites. NOT for splitting one linear flow (search, then open a " +
+        "result, then fill a form is one task). Each `tasks` entry is { task, label }: a full self-contained " +
+        "instruction (the worker starts fresh, no other context) and a 2-4 word name you'll use to address it. " +
+        "This RETURNS IMMEDIATELY with { started, workers }. Each worker runs on its own; when it finishes a leg " +
+        "it REPORTS back to you (arrives as a message) and PAUSES with its tab and context intact. You then " +
+        "either tell_worker(label, \"<next step>\") to resume it (e.g. 'that's the best option — book it') or " +
+        "close_tab(label) when that branch is truly done. If you've nothing to do but wait, just give a short " +
+        "reply with no tool call — that parks you until the next worker reports. You can call spawn_parallel " +
+        "again any time to add more workers. Workers can't themselves call spawn_parallel. A worker that needs " +
+        "the user (a missing detail, a login, a card) reaches the user directly — you don't handle that.",
       parameters: {
         type: "object",
         properties: {
           tasks: {
             type: "array",
-            description: "2-6 independent task instructions. Each item is { task, label }: task is the full self-contained instruction, label is a 2-4 word name for that branch (e.g. \"Regal LA Live\") that the user will hear if the child needs to ask them something.",
+            description: "Up to 6 independent workers. Each is { task, label }: task is the full self-contained instruction, label is a 2-4 word name (e.g. \"Regal LA Live\") used to address the worker and shown to the user if it asks them something.",
             items: {
               type: "object",
               properties: {
@@ -1548,22 +1639,41 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "close_tab",
+      name: "tell_worker",
       description:
-        "Close the browser tab for a spawn_parallel branch, by its label (or `all: true`). spawn_parallel " +
-        "leaves each branch's tab open on purpose so YOU decide when it's done — and you decide it the same way " +
-        "you'd decide any piece of work is finished versus still needs a step: a branch reporting back is NOT the " +
-        "same as being done (\"form filled, ready to submit\" still has a submit to go; \"found 3 options\" might " +
-        "still need one picked and acted on). Close a branch's tab once its actual goal is complete and you have " +
-        "nothing left to do on that page. Browsers/tabs are a limited resource, so close finished branches rather " +
-        "than leaving them — but don't close one you might still act on. Anything still open is closed " +
-        "automatically when the whole task ends, so skip this if you're about to finish anyway.",
+        "Give a spawn_parallel worker its next step, by label. If the worker is paused (it reported back and is " +
+        "waiting on you), this resumes it right where it left off — same tab, same context — with your `message` " +
+        "as the instruction (e.g. 'this is the one, go ahead and book 2 seats for the 9:30'). If it's still " +
+        "working, the message is queued for it to see on its next step. Use this to act on ONE worker's page " +
+        "after comparing what several of them found.",
       parameters: {
         type: "object",
         properties: {
-          label: { type: "string", description: "The branch label to close" },
-          labels: { type: "array", items: { type: "string" }, description: "Several branch labels to close" },
-          all: { type: "boolean", description: "Close every remaining branch tab" },
+          label: { type: "string", description: "The worker's label" },
+          message: { type: "string", description: "The next step / instruction for that worker" },
+        },
+        required: ["label", "message"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "close_tab",
+      description:
+        "End a spawn_parallel worker and close its tab, by label (or `all: true`). This is your version of the " +
+        "way the main agent decides to finish a task: a worker REPORTING BACK is not the same as being DONE " +
+        "(\"form filled, ready to submit\" still has a submit to go; \"found 3 options\" still needs one picked and " +
+        "acted on). Close a worker only once its actual goal is complete and you won't act on its page again — " +
+        "otherwise resume it with tell_worker. Browsers/tabs are a limited resource, so close finished workers " +
+        "rather than leaving them; anything still open is ended automatically when the whole task finishes, so " +
+        "skip this if you're about to finish anyway.",
+      parameters: {
+        type: "object",
+        properties: {
+          label: { type: "string", description: "The worker's label" },
+          labels: { type: "array", items: { type: "string" }, description: "Several worker labels" },
+          all: { type: "boolean", description: "End every remaining worker" },
         },
       },
     },
@@ -1652,7 +1762,7 @@ const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
 // spawn_parallel is a top-level-only tool — a child agent (depth > 0) never sees it, so nesting is
 // capped at one level. Pre-filtered variants so the loop just picks one rather than filtering every
 // turn.
-const PARENT_ONLY = new Set(["spawn_parallel", "close_tab"]);
+const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "close_tab"]);
 const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
 const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 
@@ -1689,6 +1799,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
   if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);
   if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
+  if (name === "tell_worker") return resolveTellWorker(taskId, args);
   if (name === "close_tab") return resolveCloseTab(taskId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "list_files") return resolveListFiles(taskId, userId);
@@ -1763,7 +1874,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       content:
         "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
         "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
-        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications), use spawn_parallel to run them at the same time, each in its own tab, rather than doing them one after another. Its branch tabs stay open after it returns — call close_tab on a branch once that branch's work is genuinely done (a branch reporting back isn't the same as being done); anything left open closes when the task ends. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker reports back to you when it finishes a leg and then pauses; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or close_tab(label) once it's truly done. While you're just waiting on workers, a short reply with no tool call parks you until the next report. You're to your workers exactly what the main agent is to you — don't close one just because it reported back, only once its actual goal is met. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
@@ -1816,6 +1927,23 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
       }
 
+      // A worker being closed mid-run (close_tab on a still-running one, or the parent task ending)
+      // breaks out of the loop here — its finally then closes its tab.
+      if (depth > 0 && workerKilled.delete(taskId)) break;
+
+      // spawn_parallel worker reports: a worker finished a leg and is paused, waiting for the task
+      // agent to give it a next step or close it. Injected here so the parent picks them up on its
+      // next turn (it never blocks on workers — see the bare-reply branch below).
+      for (const r of drainWorkerReports(taskId)) {
+        messages.push({
+          role: "user",
+          content:
+            `(your worker [${r.label}] reported back and is now paused): ${r.summary}\n` +
+            `Resume it with tell_worker("${r.label}", "<next step>"), or close_tab("${r.label}") if that branch is done. ` +
+            `Workers now: ${workerRoster(taskId).join(", ") || "none"}.`,
+        });
+      }
+
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
       const llmStartedAt = Date.now();
@@ -1843,16 +1971,25 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
+        // Task agent with spawn_parallel workers still outstanding and nothing to do this turn —
+        // don't end, just park until the next worker event (report or exit), same as the main
+        // agent's loop sits idle between user turns. The model literally said "ok, kicked those
+        // off"; we discard that text and wait. (A worker never has its own workers, so depth > 0
+        // never parks here.)
+        if (depth === 0 && hasOutstandingWorkers(taskId)) {
+          await waitForWorkerEvent(taskId);
+          continue;
+        }
         // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
         // bare reply with no tool call at all still means the same thing in practice (there's
         // nothing else for this turn to do), so it's routed through the exact same path as end_task
-        // (endOrCheckpoint): a top-level task parks a human checkpoint, a child (depth > 0) just
-        // ends and hands its summary to the parent. This loop doesn't get to unilaterally decide a
-        // top-level task is over — only that THIS turn is; if the main agent relays something back
-        // instead of finishing, it's injected as a fresh user turn and reasoning continues here.
+        // (endOrCheckpoint): a top-level task parks a human checkpoint, a worker (depth > 0) reports
+        // to its task agent and pauses. This loop doesn't get to unilaterally decide a top-level
+        // task is over — only that THIS turn is; if the main agent relays something back instead of
+        // finishing, it's injected as a fresh user turn and reasoning continues here.
         const reply = await endOrCheckpoint(taskId, userId, msg.content ?? "", depth);
         if (reply.__done) { stopped = reply.summary; break; }
-        messages.push({ role: "user", content: `(the user replied): ${reply.result}` });
+        messages.push({ role: "user", content: depth > 0 ? `(next step from the task agent): ${reply.result}` : `(the user replied): ${reply.result}` });
         continue;
       }
 
@@ -1888,14 +2025,36 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     activeIdentity.delete(taskId);
     needsGrep.delete(taskId);
     taskLabels.delete(taskId);
+    workerKilled.delete(taskId);
+    await closePage(taskId);
     if (depth > 0) {
-      // A spawn_parallel child: leave its tab open and tracked (childTabs) so the parent task
-      // agent controls when it closes — close_tab, or the parent's own sweep below.
+      // A spawn_parallel worker's loop has ended (parent close_tab, parent-task-end, or a crash).
+      const parentTaskId = workerParent.get(taskId);
+      workerParent.delete(taskId);
+      const w = workers.get(parentTaskId)?.get(taskId);
+      // stopped === null here means it never reported a real result — MAX_TURNS or a thrown error,
+      // not a clean __finish. Leave the parent a note so it doesn't just wait on a dead worker.
+      if (stopped === null && w) {
+        if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
+        workerReports.get(parentTaskId).push({ label: w.label, summary: "(this worker stopped without finishing — hit its turn limit or errored)" });
+      }
+      if (w) w.status = "done";
+      workers.get(parentTaskId)?.delete(taskId);
+      untrackTask(userId, taskId);
+      wakeParent(parentTaskId); // in case the parent is parked and this was the last outstanding worker
     } else {
-      await closePage(taskId);
-      // Sweep any sub-task tabs the agent didn't close itself.
-      for (const c of childTabs.get(taskId) ?? []) await closePage(c.childId).catch(() => {});
-      childTabs.delete(taskId);
+      // Force-end any workers still outstanding: paused -> resolve with __finish (its loop breaks,
+      // its own finally closes its tab); running -> flag it to break on its next turn. Then wait
+      // for them all to actually finish tearing down before this task returns.
+      for (const [childId, w] of workers.get(taskId) ?? []) {
+        if (w.status === "paused" && w.resolve) { const r = w.resolve; w.resolve = null; w.status = "done"; r({ __finish: true }); }
+        else workerKilled.add(childId);
+      }
+      await Promise.allSettled(workerPromises.get(taskId) ?? []);
+      workers.delete(taskId);
+      workerReports.delete(taskId);
+      parentWaiters.delete(taskId);
+      workerPromises.delete(taskId);
     }
     benchReport(Date.now() - runStartedAt);
   }

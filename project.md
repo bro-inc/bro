@@ -242,11 +242,11 @@ without needing to log in again.
 For `LOCAL_CDP_URL` specifically, every task always opens a fresh, dedicated tab
 (`context.newPage()`), never `context.pages()[0]` — confirmed directly that a real,
 already-busy profile (dozens of unrelated tabs open) makes `pages()[0]` grab whichever tab
-happened to be first, not the intended one, silently hijacking it. Also confirmed directly:
-closing that connection at the end of a task (`closePage`) only disconnects Playwright's
-remote session — it does not close the real browser or any other tab, including the one
-the task itself opened, which is left sitting open afterward rather than auto-closed
-(minor, not yet cleaned up).
+happened to be first, not the intended one, silently hijacking it. `closePage` now closes its
+task's tab explicitly (`page.close()`) before disconnecting Playwright's remote session — under
+`LOCAL_CDP_URL` that `page.close()` is the only thing that removes the tab, since disconnecting
+alone leaves it (and every `spawn_parallel` child's tab) open in the real browser. Other
+unrelated tabs in the profile are of course untouched.
 
 The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
 directly derives the encryption key — no per-user derivation yet). One encrypted file,
@@ -815,9 +815,20 @@ can't drain its own inbox, so a `tell_task` redirect aimed at the *parent* mid-b
 the batch finishes (children are usually short; acceptable). Children are registered in
 `runningTasks` via `trackTask` so the main agent's "Currently running" list stays accurate.
 
-Not yet exercised against a live browser (Browserbase free minutes were exhausted during this
-work) — the wiring is verified statically and via the offline `mainAgentTurn` harness (a sub-agent
-in `test-one-at-a-time.js` invoked the new tools and degraded correctly).
+**Tab lifecycle — the parent owns it.** A child (`depth > 0`) deliberately does NOT `closePage`
+when its loop ends — its tab stays open and tracked in `childTabs` (parentTaskId → `[{childId,
+label}]`), the same way a top-level task's tab stays alive across a conversational checkpoint. The
+parent task agent then decides: `close_sub_tabs({ labels | all })` closes named branches once it's
+taken what it needs and won't revisit their pages (its analogue of the main agent's `finish_task`),
+and whatever's still open is swept in the parent's own `finally` when the whole task ends. Depends
+on `closePage` now doing an explicit `page.close()` (see the `LOCAL_CDP_URL` note in Architecture).
+`close_sub_tabs` is parent-only, alongside `spawn_parallel` (`PARENT_ONLY` set).
+
+Live-verified end to end (`LOCAL_CDP_URL` against the user's signed-in Chrome): 3-branch showtime
+fan-out ran 3 concurrent tabs, 0 errors, parent synthesised the combined answer. A real 3-company
+SWE-intern application run (resume downloaded from Google Docs, then `spawn_parallel` across Third
+Layer / Junior / Phoebe) also ran — surfaced the known "parallel children interleave terminal
+output so a CLI question is hard to answer" UX gap (not yet addressed, by request).
 
 ## Search (`search.js`)
 

@@ -618,6 +618,13 @@ const MAX_PARALLEL = 6;
 // "[Regal LA Live] which showtime?" instead of a bare UUID when the user hears it.
 const taskLabels = new Map();
 
+// parentTaskId -> [{ childId, label }] for the tabs spawn_parallel opened. A child (depth > 0)
+// deliberately does NOT closePage when its loop ends (see runTask's finally) — its tab stays open
+// and tracked so the parent task agent decides its lifecycle, the same way the conversational main
+// agent decides a top-level task's: close_sub_tabs closes named ones on the agent's own judgement,
+// and whatever's left is swept when the parent task itself ends.
+const childTabs = new Map();
+
 async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, depth = 0) {
   if (depth > 0) return { error: "spawn_parallel can't be nested — a child task has no spawn_parallel tool." };
   const specs = (Array.isArray(tasks) ? tasks : [])
@@ -634,6 +641,15 @@ async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, d
   });
   log("spawn_parallel", { parentTaskId, children: children.map((c) => ({ childId: c.childId, label: c.label })) });
 
+  // Register the tabs before running, and keep them registered after — the children leave their
+  // tabs open on purpose (see runTask's finally), so the parent can close_sub_tabs them when done
+  // or let its own finally sweep them. Append rather than overwrite in case spawn_parallel is
+  // called more than once in a task.
+  childTabs.set(parentTaskId, [
+    ...(childTabs.get(parentTaskId) ?? []),
+    ...children.map((c) => ({ childId: c.childId, label: c.label })),
+  ]);
+
   // runTask owns taskLabels for each child (set on entry, cleared in its finally).
   const settled = await Promise.allSettled(
     children.map((c) => runTask(userId, c.task, [], c.childId, depth + 1, c.label)),
@@ -649,6 +665,26 @@ async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, d
         ? { result: String(settled[i].value ?? "(no result)") }
         : { error: String(settled[i].reason?.message ?? settled[i].reason) }),
     })),
+    note: "The sub-task tabs are still open. Call close_sub_tabs once you've taken what you need from a branch and won't revisit its page; anything left open is closed when this task ends.",
+  };
+}
+
+// The task agent's own "this tab is done" call — the depth-0 analogue of the conversational main
+// agent's finish_task. Closes the browser tab(s) that spawn_parallel opened, by label or all of
+// them. Safe to call any time after spawn_parallel returns (every child has already ended by then).
+async function resolveCloseSubTabs(parentTaskId, { labels, all } = {}) {
+  const reg = childTabs.get(parentTaskId) ?? [];
+  if (!reg.length) return { error: "No open sub-task tabs — nothing from a spawn_parallel to close." };
+  const wanted = all
+    ? reg
+    : reg.filter((c) => (Array.isArray(labels) ? labels : []).some((l) => String(l).toLowerCase() === c.label.toLowerCase()));
+  if (!wanted.length) return { error: `No sub-task tab matched. Currently open: ${reg.map((c) => c.label).join(", ")}` };
+  for (const c of wanted) await closePage(c.childId).catch(() => {});
+  const closedIds = new Set(wanted.map((c) => c.childId));
+  childTabs.set(parentTaskId, reg.filter((c) => !closedIds.has(c.childId)));
+  return {
+    closed: wanted.map((c) => c.label),
+    still_open: (childTabs.get(parentTaskId) ?? []).map((c) => c.label),
   };
 }
 
@@ -1508,6 +1544,25 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "close_sub_tabs",
+      description:
+        "Close the browser tab(s) that spawn_parallel opened. Its children leave their tabs open on purpose so " +
+        "YOU decide when each is done — call this once you've taken everything you need from a branch and know " +
+        "you won't need its page again (e.g. its application is filled and it reported back). Pass `labels` (the " +
+        "branch labels to close) or `all: true`. Anything you don't close is closed automatically when this whole " +
+        "task ends, so this is just housekeeping — skip it if you're about to finish anyway.",
+      parameters: {
+        type: "object",
+        properties: {
+          labels: { type: "array", items: { type: "string" }, description: "Branch labels whose tabs to close" },
+          all: { type: "boolean", description: "Close every remaining sub-task tab" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "list_files",
       description:
         "List every file in your file workspace — a small per-user store that persists across tasks. Anything " +
@@ -1589,8 +1644,9 @@ const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
 // spawn_parallel is a top-level-only tool — a child agent (depth > 0) never sees it, so nesting is
 // capped at one level. Pre-filtered variants so the loop just picks one rather than filtering every
 // turn.
-const toolsChild = tools.filter((t) => t.function.name !== "spawn_parallel");
-const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => t.function.name !== "spawn_parallel");
+const PARENT_ONLY = new Set(["spawn_parallel", "close_sub_tabs"]);
+const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
+const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
@@ -1625,6 +1681,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
   if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);
   if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
+  if (name === "close_sub_tabs") return resolveCloseSubTabs(taskId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
   if (name === "list_files") return resolveListFiles(taskId, userId);
   if (name === "upload_file") return fileUpload(taskId, userId, args);
@@ -1698,7 +1755,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       content:
         "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
         "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
-        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications), use spawn_parallel to run them at the same time, each in its own tab, rather than doing them one after another. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications), use spawn_parallel to run them at the same time, each in its own tab, rather than doing them one after another. Its child tabs stay open after it returns — call close_sub_tabs on a branch once you've taken what you need and won't revisit its page (anything left open closes when the task ends). " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
@@ -1823,7 +1880,15 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     activeIdentity.delete(taskId);
     needsGrep.delete(taskId);
     taskLabels.delete(taskId);
-    await closePage(taskId);
+    if (depth > 0) {
+      // A spawn_parallel child: leave its tab open and tracked (childTabs) so the parent task
+      // agent controls when it closes — close_sub_tabs, or the parent's own sweep below.
+    } else {
+      await closePage(taskId);
+      // Sweep any sub-task tabs the agent didn't close itself.
+      for (const c of childTabs.get(taskId) ?? []) await closePage(c.childId).catch(() => {});
+      childTabs.delete(taskId);
+    }
     benchReport(Date.now() - runStartedAt);
   }
 

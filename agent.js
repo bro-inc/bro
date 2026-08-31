@@ -1,6 +1,9 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
+import readline from "node:readline";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
+import { listFiles } from "./files.js";
+import { webSearch } from "./search.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
   siteKeyFromUrl,
@@ -323,6 +326,22 @@ async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   return { result: message };
 }
 
+// --- file workspace: list / upload / shell (see files.js + tools.js). ---
+// The three model-facing halves of the "apply to jobs" capability. list_files is also the
+// discovery entry point — nothing about the workspace is in the system prompt beyond one
+// sentence, so a file task starts by calling this to see what's already saved.
+function resolveListFiles(taskId, userId) {
+  const files = listFiles(userId);
+  // Fold in whatever downloaded during this task so a turn that just clicked "Download" sees
+  // the filename immediately, without diffing the listing itself.
+  const justDownloaded = drainRecentDownloads(taskId);
+  return {
+    files,
+    ...(justDownloaded.length ? { just_downloaded_this_task: justDownloaded } : {}),
+    ...(files.length ? {} : { note: "Workspace is empty. Browser downloads land here automatically; shell can write files here too." }),
+  };
+}
+
 // Declining does NOT end the task. A "no" here means "not that specific action," not "abort
 // everything": the browser tab, the conversation, and everything already figured out (which
 // theatre, which flight) all stay alive. The system prompt tells the model to treat a decline as
@@ -417,6 +436,31 @@ async function resolveEndTaskCheckpoint(taskId, userId, { summary } = {}) {
   return { result: reply };
 }
 
+// end_task / bare-reply from a TOP-LEVEL task (depth 0) goes through the checkpoint above — the
+// person can't reach into the browser, so "added to cart" is never self-evidently the end. A CHILD
+// task (spawn_parallel, depth > 0) reports to its PARENT task agent instead, which is itself an
+// LLM perfectly able to decide whether the child's done — so a child's end_task just ends it and
+// hands the summary straight back, no checkpoint, no waiting on a human. ask_user/
+// request_confirmation from a child still surface to the person normally (a child can't invent a
+// salary or approve a charge) — only the "am I finished" judgment is delegated to the parent.
+async function endOrCheckpoint(taskId, userId, summary, depth) {
+  if (depth > 0) {
+    // A spawn_parallel worker: report to the parent task agent and pause (tab + context intact).
+    // The parent resumes it with a next step (a string) or ends it (close_tab / parent-task-end
+    // -> { __finish: true }).
+    const reply = await reportToParent(taskId, summary);
+    if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: summary ?? "" };
+    return { result: typeof reply === "string" ? reply : String(reply ?? "") };
+  }
+  // Cheap insurance: an explicit end_task while spawn_parallel workers are still outstanding would
+  // checkpoint up and then the finally would kill those workers mid-work. A bare reply already
+  // parks instead of ending (see runTask's loop); this covers the explicit-tool-call path too.
+  if (hasOutstandingWorkers(taskId)) {
+    return { result: `Not done yet — workers still active: ${workerRoster(taskId).join(", ")}. Wait for them to report (a plain reply with no tool call parks you until the next one), or close_tab each once it's genuinely finished, then end.` };
+  }
+  return resolveEndTaskCheckpoint(taskId, userId, { summary });
+}
+
 const PROVIDERS = {
   grok: {
     apiKey: process.env.XAI_API_KEY,
@@ -461,7 +505,6 @@ const llm = new OpenAI({
   apiKey: provider.apiKey,
   baseURL: provider.baseURL,
 });
-
 
 // Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
 // message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
@@ -563,6 +606,179 @@ function spawnTask(userId, taskId, prompt) {
       finishedByMainAgent.delete(taskId);
       log("task_ended_without_checkpoint", { taskId, error: String(e.message ?? e) });
     });
+}
+
+// --- spawn_parallel: a task agent fans its work out across several child agents that run at the
+// SAME time, each in its own browser tab, then collects their results. "check these 5 theaters",
+// "fill these 3 job applications" — genuinely independent chunks, not one linear flow split up.
+//
+// A child is just another runTask with its own fresh taskId at depth+1. tools.js already keys the
+// live Page (and every per-task map: snapshots, sensitive refs, cleanups, ...) by taskId, so a
+// distinct taskId is a distinct tab with zero extra plumbing — N children = N real concurrent
+// browsers (own Chrome each under LOCAL_STORAGE_STATE_FILE; own Browserbase session otherwise).
+// activeCard/activeIdentity/taskInboxes/pendingItems are all taskId-keyed too, so children don't
+// step on each other or on the parent.
+//
+// This call BLOCKS until every child has finished (each child's own end_task / bare reply ends it
+// immediately at depth > 0 — see endOrCheckpoint), then returns one entry per child. A child that
+// needs the user (ask_user / request_confirmation) parks a pending item under its OWN taskId; the
+// main agent sees it, answers with tell_task(<that childId>, ...) — the childId is right there in
+// the pending-item text — and the child unblocks and continues. Nesting is capped at one level:
+// a child has no spawn_parallel tool.
+const MAX_PARALLEL = 6;
+
+// taskId -> short human label for a child, so a child's checkpoint/question reads
+// "[Regal LA Live] which showtime?" instead of a bare UUID when the user hears it.
+const taskLabels = new Map();
+
+// --- spawn_parallel workers: the task agent (depth 0) is to its parallel workers exactly what the
+// conversational main agent is to tasks. spawn_parallel returns immediately; each worker runs in
+// its own tab, and when it calls end_task it REPORTS to the parent and pauses (tab + context
+// intact) instead of dying. The parent sees the report on its next loop turn, then either
+// tell_worker(label, "<next step>") to resume it, or close_tab(label) to end it. A bare reply from
+// the parent while any worker is still outstanding just parks its loop until the next worker event.
+// Everything still open is force-ended when the parent task itself ends.
+//
+//   workers:        parentTaskId -> Map(childId -> { label, status:"running"|"paused"|"done", report, resolve })
+//   workerReports:  parentTaskId -> [{ label, summary }]  — drained at the top of the parent's loop
+//   parentWaiters:  parentTaskId -> [resolveFn]           — a parked parent loop, woken by wakeParent
+//   workerParent:   childId -> parentTaskId
+//   workerPromises: parentTaskId -> [Promise]             — so the parent can await a clean shutdown
+//   workerKilled:   Set(childId)                          — a running worker breaks its loop on next turn
+// A real per-user browser/tab resource cap would slot in here later (cloud desktop = finite
+// browsers × tabs); for now MAX_PARALLEL is the only limit, per spawn_parallel call.
+const workers = new Map();
+const workerReports = new Map();
+const parentWaiters = new Map();
+const workerParent = new Map();
+const workerPromises = new Map();
+const workerKilled = new Set();
+
+function workerRoster(parentTaskId) {
+  return [...(workers.get(parentTaskId)?.values() ?? [])]
+    .filter((w) => w.status !== "done")
+    .map((w) => `[${w.label}] ${w.status}`);
+}
+function hasOutstandingWorkers(parentTaskId) {
+  return [...(workers.get(parentTaskId)?.values() ?? [])].some((w) => w.status !== "done");
+}
+function wakeParent(parentTaskId) {
+  const ws = parentWaiters.get(parentTaskId);
+  if (ws?.length) { parentWaiters.set(parentTaskId, []); for (const r of ws) r(); }
+}
+// Resolves when the next worker event (a report, or a worker exiting) happens for this parent —
+// or immediately if nothing is outstanding.
+function waitForWorkerEvent(parentTaskId) {
+  if (!hasOutstandingWorkers(parentTaskId)) return Promise.resolve();
+  return new Promise((res) => {
+    if (!parentWaiters.has(parentTaskId)) parentWaiters.set(parentTaskId, []);
+    parentWaiters.get(parentTaskId).push(res);
+  });
+}
+function drainWorkerReports(parentTaskId) {
+  const r = workerReports.get(parentTaskId) ?? [];
+  workerReports.delete(parentTaskId);
+  return r;
+}
+
+// A worker calls this from endOrCheckpoint (depth > 0): queue the report for the parent, mark the
+// worker paused, and block until the parent resumes it (tell_worker -> a string) or ends it
+// (close_tab / parent-task-end -> { __finish: true }).
+function reportToParent(childId, summary) {
+  const parentTaskId = workerParent.get(childId);
+  const w = workers.get(parentTaskId)?.get(childId);
+  const label = w?.label ?? taskLabels.get(childId) ?? "worker";
+  if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
+  workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
+  return new Promise((resolve) => {
+    if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
+    wakeParent(parentTaskId);
+  });
+}
+
+async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, depth = 0) {
+  if (depth > 0) return { error: "spawn_parallel can't be nested — a worker has no spawn_parallel tool." };
+  const specs = (Array.isArray(tasks) ? tasks : [])
+    .map((t) => (typeof t === "string" ? { task: t } : t))
+    .filter((s) => s && typeof s.task === "string" && s.task.trim())
+    .slice(0, MAX_PARALLEL);
+  if (!specs.length) return { error: "spawn_parallel needs a non-empty `tasks` array of { task, label } (or task strings)." };
+
+  const reg = workers.get(parentTaskId) ?? new Map();
+  workers.set(parentTaskId, reg);
+  if (!workerPromises.has(parentTaskId)) workerPromises.set(parentTaskId, []);
+  const taken = new Set([...reg.values()].map((w) => w.label.toLowerCase()));
+
+  specs.forEach((s, i) => {
+    const childId = randomUUID();
+    let label = (s.label && String(s.label).trim()) || `worker ${reg.size + i + 1}`;
+    while (taken.has(label.toLowerCase())) label = `${label} (2)`;
+    taken.add(label.toLowerCase());
+    reg.set(childId, { label, status: "running", report: null, resolve: null });
+    workerParent.set(childId, parentTaskId);
+    trackTask(userId, childId, `[${label}] ${s.task}`);
+    // Fire and forget — the worker talks back via reportToParent, not this promise. Kept only so
+    // the parent's finally can await a clean shutdown.
+    const p = runTask(userId, s.task, [], childId, depth + 1, label).catch((e) => {
+      log("worker_crashed", { childId, label, error: String(e?.message ?? e) });
+    });
+    workerPromises.get(parentTaskId).push(p);
+  });
+  log("spawn_parallel", { parentTaskId, started: workerRoster(parentTaskId) });
+
+  return {
+    started: [...reg.values()].filter((w) => w.status === "running").map((w) => w.label),
+    workers: workerRoster(parentTaskId),
+    note: "Workers are running, each in its own tab. Their reports arrive as messages as they finish — a bare reply from you now just waits for the next one. Use tell_worker(label, ...) to give a paused worker its next step, close_tab(label) when a branch is done. You can call spawn_parallel again to add more.",
+  };
+}
+
+// tell_worker — the task agent's own tell_task, for its spawn_parallel workers. Resolves a paused
+// worker's checkpoint so it continues with the given next step (its page + context intact); if the
+// worker is still running, drops the message in its inbox for its next loop iteration.
+async function resolveTellWorker(parentTaskId, { label, message } = {}) {
+  const reg = workers.get(parentTaskId);
+  const hit = [...(reg?.entries() ?? [])].find(
+    ([, w]) => w.status !== "done" && w.label.toLowerCase() === String(label ?? "").toLowerCase(),
+  );
+  if (!hit) return { error: `No active worker "${label}". Open: ${workerRoster(parentTaskId).join(", ") || "none"}` };
+  const [childId, w] = hit;
+  const msg = String(message ?? "");
+  if (w.status === "paused" && w.resolve) {
+    const r = w.resolve;
+    w.resolve = null; w.status = "running"; w.report = null;
+    r(msg);
+    return { status: "resumed", label: w.label, workers: workerRoster(parentTaskId) };
+  }
+  sendToTaskInbox(childId, msg);
+  return { status: "queued", label: w.label, workers: workerRoster(parentTaskId) };
+}
+
+// close_tab — the depth-0 analogue of the main agent's finish_task, same judgement: don't close a
+// branch just because it reported back, only once its work is actually complete. Ends the named
+// worker(s) (paused -> resolve with __finish so its loop breaks and its tab closes; still running
+// -> flag it to break on its next turn), by label(s) or all.
+async function resolveCloseTab(parentTaskId, { label, labels, all } = {}) {
+  const reg = workers.get(parentTaskId);
+  if (!reg || ![...reg.values()].some((w) => w.status !== "done")) {
+    return { error: "No open worker tabs — nothing from a spawn_parallel to close." };
+  }
+  const want = [label, ...(Array.isArray(labels) ? labels : [])].filter(Boolean).map((l) => String(l).toLowerCase());
+  const targets = [...reg.entries()].filter(([, w]) => w.status !== "done" && (all || want.includes(w.label.toLowerCase())));
+  if (!targets.length) return { error: `No worker matched. Open: ${workerRoster(parentTaskId).join(", ") || "none"}` };
+
+  const closed = [];
+  for (const [childId, w] of targets) {
+    if (w.status === "paused" && w.resolve) {
+      const r = w.resolve;
+      w.resolve = null; w.status = "done";
+      r({ __finish: true });
+    } else {
+      workerKilled.add(childId); // running — its loop breaks on the next turn, then its finally closes the tab
+    }
+    closed.push(w.label);
+  }
+  return { closed, still_open: workerRoster(parentTaskId) };
 }
 
 // --- Task inbox: lets tell_task steer a task that's still running on its own (hasn't hit any
@@ -690,6 +906,10 @@ function finishTask(userId, taskId) {
 // off a proactive check the instant something new comes in, in case the client's already idle.
 function enqueueVoiceItem(userId, item) {
   if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  // A child of a spawn_parallel task has a human label — fold it into the text so the user hears
+  // which parallel branch this question/checkpoint is about, not just an opaque id.
+  const label = taskLabels.get(item.taskId);
+  if (label && !item.text?.startsWith(`[${label}]`)) item.text = `[${label}] ${item.text ?? ""}`.trimEnd();
   item.askedAt = Date.now(); // stamped here, not by the caller — every item is live in context immediately, nothing waits to be "promoted"
   item.mentioned = false; // flips true the first time describePendingItems actually shows this to the model — see its own comment
   pendingItems.get(userId).push(item);
@@ -927,6 +1147,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "is even happening. (\"ooh you're vegetarian, I'll find good spots\" passes; \"updating the search now, " +
       "hoping it can grab your location\" fails — that only makes sense to someone who knows about the task and " +
       "its fallback plan.)",
+    "When a task is blocked waiting on a question (a pending item below), first check whether this conversation " +
+      "already answers it — the user told you earlier, or already answered the same thing for another task or " +
+      "another parallel branch. If it does, don't ask them again: call tell_task with that task's id and the " +
+      "answer you already have, and just carry on in your reply. Only actually put the question to the user when " +
+      "the answer genuinely isn't established yet. Several parallel branches often ask the same thing (three job " +
+      "applications all wanting work authorization, expected salary, notice period) — the user answers once and " +
+      "you forward it to the rest.",
   ];
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1100,6 +1327,21 @@ const tools = [
           url: { type: "string" },
         },
         required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search",
+      description: "Search the web and get a list of results (title, url, snippet) straight back — no page to load or read. Use this when you DON'T already know the URL, or need to find/compare options or look a fact up, instead of navigating to Google/Bing and reading the results page. Then `navigate` to whichever result url is worth opening for real.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "What to search for, phrased as you would in a search box" },
+          numResults: { type: "number", description: "How many results to return (default 5, max 10)" },
+        },
+        required: ["query"],
       },
     },
   },
@@ -1357,12 +1599,149 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "spawn_parallel",
+      description:
+        "Kick off several INDEPENDENT workers at the same time, each in its own browser tab. Use it when the work " +
+        "genuinely splits into parallel chunks — check 5 theatres for showtimes, fill 3 separate job " +
+        "applications, compare prices across 4 sites. NOT for splitting one linear flow (search, then open a " +
+        "result, then fill a form is one task). Each `tasks` entry is { task, label }: a full self-contained " +
+        "instruction (the worker starts fresh, no other context) and a 2-4 word name you'll use to address it. " +
+        "This RETURNS IMMEDIATELY with { started, workers }. Each worker runs on its own; when it finishes a leg " +
+        "it REPORTS back to you (arrives as a message) and PAUSES with its tab and context intact. You then " +
+        "either tell_worker(label, \"<next step>\") to resume it (e.g. 'that's the best option — book it') or " +
+        "close_tab(label) when that branch is truly done. If you've nothing to do but wait, just give a short " +
+        "reply with no tool call — that parks you until the next worker reports. You can call spawn_parallel " +
+        "again any time to add more workers. Workers can't themselves call spawn_parallel. A worker that needs " +
+        "the user (a missing detail, a login, a card) reaches the user directly — you don't handle that.",
+      parameters: {
+        type: "object",
+        properties: {
+          tasks: {
+            type: "array",
+            description: "Up to 6 independent workers. Each is { task, label }: task is the full self-contained instruction, label is a 2-4 word name (e.g. \"Regal LA Live\") used to address the worker and shown to the user if it asks them something.",
+            items: {
+              type: "object",
+              properties: {
+                task: { type: "string" },
+                label: { type: "string" },
+              },
+              required: ["task"],
+            },
+          },
+        },
+        required: ["tasks"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "tell_worker",
+      description:
+        "Give a spawn_parallel worker its next step, by label. If the worker is paused (it reported back and is " +
+        "waiting on you), this resumes it right where it left off — same tab, same context — with your `message` " +
+        "as the instruction (e.g. 'this is the one, go ahead and book 2 seats for the 9:30'). If it's still " +
+        "working, the message is queued for it to see on its next step. Use this to act on ONE worker's page " +
+        "after comparing what several of them found.",
+      parameters: {
+        type: "object",
+        properties: {
+          label: { type: "string", description: "The worker's label" },
+          message: { type: "string", description: "The next step / instruction for that worker" },
+        },
+        required: ["label", "message"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "close_tab",
+      description:
+        "End a spawn_parallel worker and close its tab, by label (or `all: true`). This is your version of the " +
+        "way the main agent decides to finish a task: a worker REPORTING BACK is not the same as being DONE " +
+        "(\"form filled, ready to submit\" still has a submit to go; \"found 3 options\" still needs one picked and " +
+        "acted on). Close a worker only once its actual goal is complete and you won't act on its page again — " +
+        "otherwise resume it with tell_worker. Browsers/tabs are a limited resource, so close finished workers " +
+        "rather than leaving them; anything still open is ended automatically when the whole task finishes, so " +
+        "skip this if you're about to finish anyway.",
+      parameters: {
+        type: "object",
+        properties: {
+          label: { type: "string", description: "The worker's label" },
+          labels: { type: "array", items: { type: "string" }, description: "Several worker labels" },
+          all: { type: "boolean", description: "End every remaining worker" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description:
+        "List every file in your file workspace — a small per-user store that persists across tasks. Anything " +
+        "you download in the browser (clicking a \"Download résumé\" link, exporting a doc) is saved here " +
+        "automatically under its own name; files you write with `shell` land here too. Call this on any task " +
+        "that involves attaching, downloading, or editing a document (job applications especially) to see what " +
+        "you already have before doing anything else. Returns each file's name, size, mime, when it was saved, " +
+        "and where it was downloaded from. No args.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "upload_file",
+      description:
+        "Attach a file from your workspace to a file input on the current page. `name` is the exact file name " +
+        "from list_files. Point at the input with EITHER `ref` (an <input type=file> that appeared in a " +
+        "snapshot) OR `selector` (a CSS selector). Use `selector` for résumé/CV upload fields on job " +
+        "applications — those inputs are almost always hidden (opacity:0, behind an \"Attach résumé\" button) " +
+        "and hidden inputs don't show up in snapshots at all, so there's no ref. Find it with one exec_js — " +
+        "`[...document.querySelectorAll('input[type=file]')].map(i=>({id:i.id,name:i.name}))` — and pass e.g. " +
+        "\"#resume-upload-input\" or \"input[name=resume]\". You do NOT need to click the button or un-hide " +
+        "anything first; this drives a hidden input directly. If you don't have the file yet, download it first " +
+        "(navigating straight to its download URL works — it saves to the workspace automatically) or build it " +
+        "with shell.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the <input type=file> from a snapshot (only if it's actually visible in one)" },
+          selector: { type: "string", description: "CSS selector for the file input, e.g. \"#resume-upload-input\" or \"input[name=resume]\" — preferred for hidden job-form inputs" },
+          name: { type: "string", description: "File name as shown by list_files" },
+          frame: { type: "number", description: "Iframe index (0-based), matching a snapshot's frame index, if the input is inside one" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell",
+      description:
+        "Run a shell command (bash -c) inside your file workspace — this is how you EDIT documents, not just " +
+        "move them. Use it to install whatever you need and transform files: e.g. `pip install --user pdfplumber " +
+        "python-docx`, then run a python script that rewrites a résumé's text and writes resume_v2.pdf back into " +
+        "the workspace. cwd is always the workspace and the command can ONLY read/write files there — it cannot " +
+        "see the rest of the machine, the browser, or any credentials, so don't try to use it for anything " +
+        "outside file work. Network is available (for package installs). Output and runtime are capped; redirect " +
+        "big output to a file and read it back in pieces. Non-zero exit codes come back to you with stdout/stderr " +
+        "so you can adjust and retry.",
+      parameters: {
+        type: "object",
+        properties: {
+          cmd: { type: "string", description: "The command line to run, e.g. \"pip install --user python-docx && python fix_resume.py\"" },
+        },
+        required: ["cmd"],
+      },
+    },
+  },
 ];
-
-// Everything except grep, always available — plus grep itself, only once needsGrep says this
-// task has actually earned it (see dispatch below). Built once and reused per task rather than
-// re-filtering the full list every turn.
-const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
 
 // Set by server.js at startup (setLogSink(diagLog)) so every "assistant"/"tool_call"/"tool_result"
 // line from a real task also lands in diag.log, not just this process's own stdout — confirmed
@@ -1375,6 +1754,17 @@ let logSink = null;
 export function setLogSink(fn) {
   logSink = fn;
 }
+
+// Everything except grep, always available — plus grep itself, only once needsGrep says this
+// task has actually earned it (see dispatch below). Built once and reused per task rather than
+// re-filtering the full list every turn.
+const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
+// spawn_parallel is a top-level-only tool — a child agent (depth > 0) never sees it, so nesting is
+// capped at one level. Pre-filtered variants so the loop just picks one rather than filtering every
+// turn.
+const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "close_tab"]);
+const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
+const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
@@ -1395,19 +1785,26 @@ function maybeUnlockGrep(taskId, result) {
   if (result && result.inline === false) needsGrep.add(taskId);
 }
 
-async function dispatch(taskId, userId, name, args) {
+async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "navigate") return navigateTo(taskId, userId, args);
   if (name === "snapshot") { const r = await takeSnapshot(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "diff") { const r = await diffSnapshots(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "grep") return runGrep(args);
+  if (name === "search") return webSearch(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
-  if (name === "end_task") return resolveEndTaskCheckpoint(taskId, userId, args);
+  if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);
+  if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
+  if (name === "tell_worker") return resolveTellWorker(taskId, args);
+  if (name === "close_tab") return resolveCloseTab(taskId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
+  if (name === "list_files") return resolveListFiles(taskId, userId);
+  if (name === "upload_file") return fileUpload(taskId, userId, args);
+  if (name === "shell") return runShell(taskId, userId, args);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -1464,17 +1861,26 @@ function benchReport(totalMs) {
 // tools.js's pages/sensitiveRefs) — not a registry entry anywhere, just an identifier threaded
 // through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
 // bottom of this file and any other caller that doesn't need to generate its own.
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID()) {
+// `depth`: 0 for a normal top-level task (spawned by the main agent), > 0 for a child of a
+// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and end_task
+// / a bare reply ends the run immediately and hands the summary to the parent instead of parking a
+// human checkpoint — see endOrCheckpoint. `taskLabel`: a short branch name for a child, only used
+// to make its checkpoints/questions readable when the user hears them (see taskLabels).
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), depth = 0, taskLabel = null) {
+  if (taskLabel) taskLabels.set(taskId, taskLabel);
   const messages = [
     {
       role: "system",
       content:
-        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for the browser tools only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
-        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
+        "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker reports back to you when it finishes a leg and then pauses; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or close_tab(label) once it's truly done. While you're just waiting on workers, a short reply with no tool call parks you until the next report. You're to your workers exactly what the main agent is to you — don't close one just because it reported back, only once its actual goal is met. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
+        "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself. Reading a field back the same way (el.value, outerHTML, or exec_js on/near it) is redacted too and won't tell you anything — check for a validation state instead (an \"invalid\"/error class or message near it) to know whether it was accepted. " +
+        "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
         "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Never assume success just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page). " +
         "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task even if checkout might come next — that's not your call to anticipate). Your tab/session stays open either way. " +
         "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
@@ -1503,13 +1909,13 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // tool," nothing per-tool-name to maintain.
   let notifiedWorking = false;
 
-  const runStartedAt = Date.now();
   // try/finally (not try/catch) — cleanup (closePage etc.) has to run whether this loop finishes
   // normally or something throws (a real network/API error from the model call itself is the one
   // thing here that isn't already caught per-tool-call below), but there's nothing left that needs
   // to inspect or log the error before it propagates — no registry entry to mark "error" anymore,
   // so it just rethrows to whichever caller is awaiting this (server.js's bridge handler turns
   // that into task_error).
+  const runStartedAt = Date.now();
   try {
     while (turn++ < MAX_TURNS) {
       // tell_task (agent.js's main agent, above) drops messages here when this task isn't
@@ -1521,13 +1927,33 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
       }
 
+      // A worker being closed mid-run (close_tab on a still-running one, or the parent task ending)
+      // breaks out of the loop here — its finally then closes its tab.
+      if (depth > 0 && workerKilled.delete(taskId)) break;
+
+      // spawn_parallel worker reports: a worker finished a leg and is paused, waiting for the task
+      // agent to give it a next step or close it. Injected here so the parent picks them up on its
+      // next turn (it never blocks on workers — see the bare-reply branch below).
+      for (const r of drainWorkerReports(taskId)) {
+        messages.push({
+          role: "user",
+          content:
+            `(your worker [${r.label}] reported back and is now paused): ${r.summary}\n` +
+            `Resume it with tell_worker("${r.label}", "<next step>"), or close_tab("${r.label}") if that branch is done. ` +
+            `Workers now: ${workerRoster(taskId).join(", ") || "none"}.`,
+        });
+      }
+
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
       const llmCallStartedAt = Date.now();
+      const grepAvailable = !GREP_NEVER && needsGrep.has(taskId);
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
-        tools: !GREP_NEVER && needsGrep.has(taskId) ? tools : toolsWithoutGrep,
+        tools: depth > 0
+          ? (grepAvailable ? toolsChild : toolsChildWithoutGrep)
+          : (grepAvailable ? tools : toolsWithoutGrep),
       });
       benchRecordLlm(Date.now() - llmCallStartedAt);
       log("llm_call", { ms: Date.now() - llmCallStartedAt, turn });
@@ -1545,17 +1971,25 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
+        // Task agent with spawn_parallel workers still outstanding and nothing to do this turn —
+        // don't end, just park until the next worker event (report or exit), same as the main
+        // agent's loop sits idle between user turns. The model literally said "ok, kicked those
+        // off"; we discard that text and wait. (A worker never has its own workers, so depth > 0
+        // never parks here.)
+        if (depth === 0 && hasOutstandingWorkers(taskId)) {
+          await waitForWorkerEvent(taskId);
+          continue;
+        }
         // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
         // bare reply with no tool call at all still means the same thing in practice (there's
-        // nothing else for this turn to do), so it's routed through the exact same checkpoint
-        // mechanism (resolveEndTaskCheckpoint) rather than ending the task outright — same reasoning
-        // as end_task itself now: this loop doesn't get to unilaterally decide the whole task is
-        // over, only that THIS turn is. If the main agent finishes it (finish_task), the loop ends
-        // for real; if it relays something else instead, that's injected as a fresh user turn and
-        // reasoning continues right here, same session, same page.
-        const reply = await resolveEndTaskCheckpoint(taskId, userId, { summary: msg.content ?? "" });
+        // nothing else for this turn to do), so it's routed through the exact same path as end_task
+        // (endOrCheckpoint): a top-level task parks a human checkpoint, a worker (depth > 0) reports
+        // to its task agent and pauses. This loop doesn't get to unilaterally decide a top-level
+        // task is over — only that THIS turn is; if the main agent relays something back instead of
+        // finishing, it's injected as a fresh user turn and reasoning continues here.
+        const reply = await endOrCheckpoint(taskId, userId, msg.content ?? "", depth);
         if (reply.__done) { stopped = reply.summary; break; }
-        messages.push({ role: "user", content: `(the user replied): ${reply.result}` });
+        messages.push({ role: "user", content: depth > 0 ? `(next step from the task agent): ${reply.result}` : `(the user replied): ${reply.result}` });
         continue;
       }
 
@@ -1572,7 +2006,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         const toolStartedAt = Date.now();
         try {
           const args = JSON.parse(call.function.arguments);
-          result = await dispatch(taskId, userId, call.function.name, args);
+          result = await dispatch(taskId, userId, call.function.name, args, depth);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
@@ -1590,11 +2024,104 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     needsGrep.delete(taskId);
+    taskLabels.delete(taskId);
+    workerKilled.delete(taskId);
     await closePage(taskId);
+    if (depth > 0) {
+      // A spawn_parallel worker's loop has ended (parent close_tab, parent-task-end, or a crash).
+      const parentTaskId = workerParent.get(taskId);
+      workerParent.delete(taskId);
+      const w = workers.get(parentTaskId)?.get(taskId);
+      // stopped === null here means it never reported a real result — MAX_TURNS or a thrown error,
+      // not a clean __finish. Leave the parent a note so it doesn't just wait on a dead worker.
+      if (stopped === null && w) {
+        if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
+        workerReports.get(parentTaskId).push({ label: w.label, summary: "(this worker stopped without finishing — hit its turn limit or errored)" });
+      }
+      if (w) w.status = "done";
+      workers.get(parentTaskId)?.delete(taskId);
+      untrackTask(userId, taskId);
+      wakeParent(parentTaskId); // in case the parent is parked and this was the last outstanding worker
+    } else {
+      // Force-end any workers still outstanding: paused -> resolve with __finish (its loop breaks,
+      // its own finally closes its tab); running -> flag it to break on its next turn. Then wait
+      // for them all to actually finish tearing down before this task returns.
+      for (const [childId, w] of workers.get(taskId) ?? []) {
+        if (w.status === "paused" && w.resolve) { const r = w.resolve; w.resolve = null; w.status = "done"; r({ __finish: true }); }
+        else workerKilled.add(childId);
+      }
+      await Promise.allSettled(workerPromises.get(taskId) ?? []);
+      workers.delete(taskId);
+      workerReports.delete(taskId);
+      parentWaiters.delete(taskId);
+      workerPromises.delete(taskId);
+    }
     benchReport(Date.now() - runStartedAt);
   }
 
   return stopped ?? messages.at(-1)?.content;
+}
+
+// --- CLI interactive resolver ------------------------------------------------------------------
+// The app/server path answers pending items (ask_user / request_confirmation / end_task
+// checkpoints) through mainAgentTurn + a WebSocket to the UI. A bare `node agent.js "..."` run has
+// neither, so those items would just sit in `pendingItems` forever. This drains them straight to
+// the terminal via readline: ask_user prints the question and takes a typed answer,
+// request_confirmation is a y/N gate (this is the Submit gate), a checkpoint is enter-to-finish or
+// a typed follow-up. Child agents (spawn_parallel) enqueue under their own taskId with a "[label]"
+// prefix, so it's clear which parallel branch is asking. Works on a real TTY and on piped stdin
+// (`printf 'a\nb\ny\n' | node agent.js ...`); with no input at all, readline hits EOF and answers
+// come back empty — which safely auto-declines confirmations and auto-finishes checkpoints
+// instead of hanging.
+function startCliResolver(userId) {
+  // Own line queue rather than rl.question(): readline emits 'line' events as data arrives, so
+  // piped answers (printf 'a\nb\n' | node ...) show up BEFORE the first question is asked and
+  // rl.question() would miss them (the same quirk the old prompts.js worked around). Queue every
+  // line; a prompt takes the next queued one, or waits for the user to type one, or gets "" on EOF.
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  const queued = [];
+  const waiters = [];
+  let ended = false;
+  rl.on("line", (l) => (waiters.length ? waiters.shift()(l) : queued.push(l)));
+  rl.on("close", () => { ended = true; while (waiters.length) waiters.shift()(""); });
+  const nextLine = () => new Promise((res) => {
+    if (queued.length) res(queued.shift());
+    else if (ended) res("");
+    else waiters.push(res);
+  });
+  const ask = (banner) => { process.stdout.write(banner); return nextLine(); };
+  let stopped = false;
+  let busy = false;
+
+  async function tick() {
+    if (stopped || busy) return;
+    const item = (pendingItems.get(userId) ?? []).find((i) => i.needsResolution && !i._cli);
+    if (!item) return;
+    item._cli = true;
+    busy = true;
+    const bar = "\n" + "━".repeat(70) + "\n";
+    try {
+      if (item.kind === "confirm_action") {
+        const a = (await ask(`${bar}🟡  CONFIRM (y/N)\n${item.text}${bar}> `)).trim().toLowerCase();
+        const yes = a === "y" || a === "yes";
+        deliverToTask(userId, item.taskId, yes
+          ? "Yes, go ahead with that action."
+          : "No — do NOT do that action. Leave it unsubmitted and move on / wrap up.");
+      } else if (item.kind === "checkpoint") {
+        const a = (await ask(`${bar}🟢  DONE — [enter] to finish, or type a follow-up\n${item.text}${bar}> `)).trim();
+        if (a) deliverToTask(userId, item.taskId, a);
+        else finishTask(userId, item.taskId);
+      } else {
+        const a = (await ask(`${bar}❓  QUESTION\n${item.text}${bar}> `)).trim();
+        deliverToTask(userId, item.taskId, a || "(no answer given — use your best judgment, or skip this field/step)");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  const timer = setInterval(() => void tick().catch(() => {}), 400);
+  return () => { stopped = true; clearInterval(timer); rl.close(); };
 }
 
 // Run directly: node agent.js "your task here" — uses a fixed local dev userId since there's no
@@ -1603,9 +2130,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const prompt = process.argv.slice(2).join(" ") || "Go to example.com and tell me the page title.";
   const devUserId = process.env.DEV_USER_ID || "local-dev";
   const startedAt = Date.now();
+  const stopResolver = startCliResolver(devUserId);
+  const done = (code) => { stopResolver?.(); process.exit(code); };
   runTask(devUserId, prompt).then((final) => {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
     console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);
+    done(0);
+  }).catch((e) => {
+    console.error("\n--- error ---\n", e);
+    done(1);
   });
 }

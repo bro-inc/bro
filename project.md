@@ -7,10 +7,16 @@ as the brain via their OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=d
 in `.env`: `navigate` (real `page.goto`, actually waits for load),
 `snapshot` (dump the page's accessibility tree to a file — small results also come back
 inline), `diff` (compare two snapshot files, ignoring ref-renumbering noise), `grep`
-(the only way to explore a large snapshot file — no general bash, to limit blast radius
-from prompt injection in scraped page content), and `exec_js` (run JS against a ref from
+(the way to explore a large snapshot file — snapshot content itself never reaches the model
+except through grep/exec_js, to limit blast radius from prompt injection in scraped page
+content), and `exec_js` (run JS against a ref from
 a grep match, or page-level; supports `frame` for iframe content). Content never
-round-trips through the model's context except what grep or exec_js explicitly return.
+round-trips through the model's context except what grep or exec_js explicitly return. The
+one place general command execution does exist — `shell`, for editing résumés/documents — is
+jailed to the per-user file workspace and can't read anything else (see the File workspace
+section). Two more sub-agent tools: `search` (web results straight into context, pluggable
+provider — see Search) and `spawn_parallel` (fan work out to concurrent child agents, each with
+its own tab — see Parallel child agents).
 
 `typeText`/`clickRef` (real CDP-level keystrokes/clicks, indistinguishable from a human)
 exist in `tools.js` but are intentionally not wired into `agent.js` as model-facing tools
@@ -185,7 +191,8 @@ bugs, all fixed since — none re-verified live yet, that's the next real test:
 Needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER=grok`),
 `WALLET_MASTER_KEY` (any long random string — encrypts the wallet), plus either
 `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or `LOCAL_CDP_URL` (see below), in `.env`
-(gitignored), plus `npm install`.
+(gitignored), plus `npm install`. Optional: `EXA_API_KEY` for the `search` tool (see Search
+below — without it `search` just returns an error the agent routes around).
 
 Three ways to get a browser, tried in this order (`resolvePage` in `tools.js`): `LOCAL_CHROME_PROFILE_DIR`
 (local testing, the default now for running multiple tasks at once — see below), `LOCAL_CDP_URL`
@@ -235,11 +242,11 @@ without needing to log in again.
 For `LOCAL_CDP_URL` specifically, every task always opens a fresh, dedicated tab
 (`context.newPage()`), never `context.pages()[0]` — confirmed directly that a real,
 already-busy profile (dozens of unrelated tabs open) makes `pages()[0]` grab whichever tab
-happened to be first, not the intended one, silently hijacking it. Also confirmed directly:
-closing that connection at the end of a task (`closePage`) only disconnects Playwright's
-remote session — it does not close the real browser or any other tab, including the one
-the task itself opened, which is left sitting open afterward rather than auto-closed
-(minor, not yet cleaned up).
+happened to be first, not the intended one, silently hijacking it. `closePage` now closes its
+task's tab explicitly (`page.close()`) before disconnecting Playwright's remote session — under
+`LOCAL_CDP_URL` that `page.close()` is the only thing that removes the tab, since disconnecting
+alone leaves it (and every `spawn_parallel` child's tab) open in the real browser. Other
+unrelated tabs in the profile are of course untouched.
 
 The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
 directly derives the encryption key — no per-user derivation yet). One encrypted file,
@@ -299,13 +306,84 @@ a credential via exec_js, since a snapshot would leak it straight back) since th
 descriptions already say the rest: which tool to call when, when to ask, what to do on a
 payment/login page.
 
+## File workspace — applying to jobs (`files.js`)
+A per-user flat file store so the agent can carry a résumé/cover letter between sites: save
+what it downloads, upload it into an application form, and edit it in place. Three model-facing
+tools — `list_files` (also the discovery entry point; the system prompt only says "you have a
+workspace, call list_files"), `upload_file({name, ref|selector})` (Playwright `setInputFiles`),
+and `shell({cmd})`. Verified end to end against a live run: download a résumé from Google Docs
+as `.docx`, then attach it to a real Lever posting — Lever showed "Success!" and auto-parsed
+the file.
+
+The store is deliberately dumb: the directory `data/files/<safe userId>/` **is** the file
+list, a file's name is its key, and `_manifest.json` alongside is best-effort metadata only
+(source URL, mime, savedAt) — a file a shell script drops in still shows up in `list_files`
+with no manifest row, mime guessed from the extension. Per-user isolation is by construction,
+same as `wallet.js`: every function takes `userId` first, no code path resolves one user's
+workspace from another's request. At rest it's local disk — the same ephemeral-FS / "cloud is
+a later swap" gap `wallet.js` and the Browserbase per-user context already carry; the three
+functions that touch bytes (`workspaceDir`, `getFilePath`, `registerFile`) are the whole
+surface an S3/R2 backend has to reimplement.
+
+`upload_file` takes `selector` (a CSS selector) as well as `ref`, and `selector` is the one
+that matters: real job-form file inputs are `opacity:0; tabindex=-1` behind a styled "Attach
+résumé" button, and an invisible input never appears in the accessibility snapshot at all —
+there's no ref to grab (confirmed directly against Lever's `#resume-upload-input`). The model
+finds it with a one-line `exec_js` (`[...document.querySelectorAll('input[type=file]')]…`) and
+passes the id/name; `setInputFiles` drives a hidden input without it being un-hidden or clicked.
+
+Browser downloads are captured automatically: `trackPage` wires `page.on("download")` on every
+tracked page (popups included), saving to the workspace under a sanitized version of the
+suggested filename (it's attacker-influenced via Content-Disposition) and tagging it with the
+download URL. `list_files` folds in whatever downloaded during the current task
+(`recentDownloads`). Triggering the download can be a real click through a site's own menu, or
+navigating straight to a file URL — `navigateTo` treats Playwright's "Download is starting"
+rejection as success (the handler has already saved the file) and returns a "call list_files"
+note instead of an error.
+
+`shell` reintroduces general command execution — which the rest of the codebase avoids on
+purpose — because editing a real PDF/DOCX résumé means an open-ended toolchain (`pip install
+pdfplumber python-docx`, run a script, write the new file back) that no fixed tool set covers.
+The blast radius is contained, not avoided: cwd is the workspace; the child env is rebuilt
+from scratch (only PATH/LANG survive, plus HOME/TMPDIR pointed back inside the workspace — no
+`WALLET_MASTER_KEY`, no `*_API_KEY`, no Browserbase creds); output is capped at 1MB and the
+call is killed after 120s (same as `runGrep`); and on macOS the whole thing runs under
+`sandbox-exec` with an allow-default profile that then denies reading file *contents*
+(`file-read-data`) and all writes under `$HOME` **except** the workspace subtree
+(last-match-wins in SBPL) — blocking the bytes of `.env`, `data/wallet/`, the source tree,
+`~/.ssh`, `~/.aws`, while leaving `/usr`, `/System`, `/opt/homebrew` readable so python/node/java
+run. The deny is `file-read-data`, not `file-read*`, on purpose: `realpath()` and other path
+metadata must stay allowed everywhere. A live CSE 331 homework run proved why — a blanket
+`file-read*` deny broke `java` outright (the JVM classloader `realpath()`s each classpath entry,
+and the workspace's own ancestor dirs sit under `$HOME` outside the re-allowed subpath, so the
+stat was denied and no app class loaded; `javac` doesn't canonicalize, so it worked, hiding the
+cause). Blocking `open()` of a secret's contents is the point; being able to `stat` a path you
+already know isn't a leak. Network is allowed (pip needs it). Verified directly (`test-files.js`):
+the child can't echo `WALLET_MASTER_KEY`, `env` shows no key/secret vars, `cat`-ing the repo
+`.env` / wallet files / any `$HOME` key file all fail — and `java` can now compile *and run* a
+class from inside the workspace. Not covered: Linux has no `sandbox-exec`, so on Railway only the
+cwd + stripped env apply — a real Linux jail is a container/nsjail boundary, not attempted here
+(same posture as the ephemeral-FS note above). `test-file-tools.js` covers the browser side: a
+real download is captured into the workspace, and `upload_file` attaches it both by ref and by
+CSS selector to a hidden (`opacity:0; tabindex=-1`) input shaped like a job form's.
+
+A full end-to-end run confirmed the shell path holds up under real load: given the CSE 331 26sp
+"topics" page, the agent found HW1's coding part, captured its `hw01_code.zip` download, `unzip`ed
+it, `pip install`ed `pdfplumber` (into the workspace) to read the 9-page PDF spec, wrote both
+required Java implementations plus 18 JUnit tests, downloaded the JUnit jars with `curl`, and —
+after hitting and diagnosing the `realpath` sandbox issue itself and routing the build through
+`/tmp` — got 18/18 passing, then produced the submission `.zip`. ~6 min, no human input.
+
 ## Architecture
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,
   `typeText`, `clickRef`, `typeSecret` (real-keystroke path for wallet-resolved values,
-  marks the ref sensitive), `currentUrl`, and browser session lifecycle (one active Page per
+  marks the ref sensitive), `fileUpload` (`setInputFiles` from the workspace by ref or CSS
+  selector), `runShell` (the jailed shell — see File workspace), `currentUrl`, and browser
+  session lifecycle (one active Page per
   taskId, closed when the task finishes — `trackPage` follows popups/new-tabs via
   `page.on("popup", ...)`, recursively, and reverts to the opener page if a popup closes
-  itself). For Browserbase specifically: `getOrCreateContextId` creates/caches one
+  itself; it also wires `page.on("download", ...)` to save downloads into the user's file
+  workspace). For Browserbase specifically: `getOrCreateContextId` creates/caches one
   persistent Context ID (`data/browserbase/context.json`), and every session is created
   against it with `persist: true`; `closePage` requests `REQUEST_RELEASE` on the Browserbase
   session before disconnecting so state actually flushes into the Context. `takeSnapshot`
@@ -328,6 +406,10 @@ payment/login page.
   use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
   going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
   split exists and what it actually proves against a compromised backend.
+- `files.js` — the per-user file workspace (`data/files/<safe userId>/`): `workspaceDir`,
+  `listFiles`, `getFilePath`, `registerFile`, `deleteFile`, plus `guessMime`. No encryption
+  (résumés aren't secrets the way cards are), no ids — the directory is the list, name is the
+  key. See the File workspace section for the storage-swap surface and the `shell` jail.
 - `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
   it once (private key immediately wrapped with its own passphrase, never written unwrapped
   to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
@@ -355,10 +437,13 @@ payment/login page.
   card and which sign-in identity are active per task (`load_saved_card`/`load_login` set them,
   `type_saved`'s card-field/identity-field branches consume them). Imports wallet's `PROVIDERS` as
   `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS` const for the
-  DeepSeek/Grok model config. `mainAgentTurn` (the main agent) is the small conversational loop
-  that fields every user turn and owns the `pendingItems` state described above — see that section
-  for the full design.
-- Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk).
+  DeepSeek/Grok model config. The file tools (`list_files`/`upload_file`/`shell`) are thin
+  wrappers over `files.js`/`tools.js` in `dispatch`, same shape as the rest. `mainAgentTurn` (the
+  main agent) is the small conversational loop that fields every user turn and owns the
+  `pendingItems` state described above — see that section for the full design.
+- Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk). The file
+  workspace lives at `data/files/` (gitignored, same ephemeral-FS caveat).
+
 
 ## Mobile app (`ui/`)
 A separate Capacitor project in the same repo (not a standalone project) — one codebase
@@ -689,3 +774,84 @@ every call regardless of whether it was really superseded) `"close"` event, guar
 `!res.writableEnded` so normal completions aren't affected. Earlier guesses in this session that
 diag.log itself disproved: MediaRecorder/WebM container lag, and wake-word ONNX inference
 contending for the main thread.
+
+## Parallel workers (`spawn_parallel` / `tell_worker` / `close_tab`)
+
+A task agent (`runTask` at `depth 0`) is to its parallel **workers** exactly what the
+conversational main agent is to tasks. `spawn_parallel({ tasks: [{ task, label }, ...] })` (up to
+`MAX_PARALLEL` = 6 per call, callable repeatedly to add more) starts a worker per chunk, each a
+`runTask` at `depth + 1` with its own `taskId` — and since `tools.js` already keys the live `Page`
+and every per-task map (snapshots, sensitive refs, `cleanups`, downloads) by `taskId`, a distinct
+id is a distinct tab with zero extra plumbing. `activeCard`/`activeIdentity`/`taskInboxes` are
+taskId-keyed too, so workers don't step on each other.
+
+**Non-blocking.** `spawn_parallel` fires the workers and returns immediately (`{ started, workers }`).
+The task agent keeps looping and can spawn more, do its own browsing, or wait. State
+(`agent.js`): `workers` (parentTaskId → Map(childId → `{label, status, report, resolve}`)),
+`workerReports` (a queue drained at the top of the parent's loop), `parentWaiters` (a parked
+parent, woken by `wakeParent`), `workerParent`, `workerPromises` (for a clean shutdown await),
+`workerKilled` (a running worker breaks on its next turn).
+
+**Workers checkpoint, they don't die.** A worker's `end_task` / bare reply routes through
+`endOrCheckpoint` → `reportToParent`: the summary goes on the parent's report queue, the worker is
+marked `paused`, and its loop blocks on a promise — tab and full context intact. The parent sees
+`(your worker [Regal] reported back and is now paused): …  Workers now: [Regal] paused, [AMC]
+running` on its next turn, then resolves it:
+- **`tell_worker({ label, message })`** — the task agent's own `tell_task`. Resolves a paused
+  worker's promise with `message` as its next instruction (it resumes right where it left off:
+  "that's the best option — book it"); if the worker is still running, the message goes to its
+  inbox for its next step.
+- **`close_tab({ label | labels | all })`** — the depth-0 analogue of the main agent's
+  `finish_task`, same judgement (a worker *reporting back* isn't *done* — "form filled, ready to
+  submit" still has a submit to go). Resolves a paused worker with `{ __finish: true }` (its loop
+  breaks, its `finally` calls `closePage`); flags a still-running one to break on its next turn.
+
+**Idle = a bare reply.** When the task agent has nothing to do but wait, it gives a short reply
+with no tool call; `depth === 0 && hasOutstandingWorkers` → the loop discards that text and parks
+on `waitForWorkerEvent` until the next report or worker exit. No `wait_for_workers` tool needed —
+this mirrors the main agent's loop sitting idle between user turns. Cheap insurance on top: an
+*explicit* `end_task` while workers are still outstanding is deflected with a note rather than
+checkpointing up (which would kill live workers via the finally sweep).
+
+**Still to the person, not the task agent:** a worker's `ask_user` / `request_confirmation` — it
+can't invent a salary or approve a charge. Those park as `pendingItems` under the worker's own
+`taskId`, `[label]`-prefixed, and the main agent answers with `tell_task(<childId>, …)` exactly as
+before.
+
+`spawn_parallel`, `tell_worker`, `close_tab` are all parent-only (`PARENT_ONLY` set → filtered out
+of `toolsChild`), so nesting is capped at one level. The parent's `finally` `__finish`es any
+stragglers, `await Promise.allSettled(workerPromises)` for a clean teardown, then clears all the
+maps. `closePage` now does an explicit `page.close()` before disconnecting (see the `LOCAL_CDP_URL`
+note in Architecture) — under CDP that's the only thing that actually removes a worker's tab.
+
+Live-verified end to end (`LOCAL_CDP_URL`, user's signed-in Chrome): non-blocking spawn of 2
+workers, both reported and paused, `tell_worker` resumed one for a follow-up leg, `close_tab` ended
+the other, task agent ended cleanly once all were closed — 0 errors, tabs net-zero. Earlier: a
+3-branch showtime fan-out and a real 3-company SWE-intern application run (resume from Google Docs).
+Known unaddressed UX gap (by request): parallel workers interleave terminal output so a CLI
+question mid-run is hard to answer.
+
+## Search (`search.js`)
+
+`search({ query, numResults })` — a plain sub-agent tool that returns web results (title, url,
+publish date, query-relevant highlight snippet) straight into context, so the agent skips driving a
+search-engine page: `search` to find, then `navigate` to the result worth opening. Pluggable
+behind `SEARCH_PROVIDER` (default `"exa"`) — add an entry to `PROVIDERS` in `search.js` with the
+same `(args) → {results: [{title, url, published, snippet}]}` shape to swap backends.
+
+Exa backend uses the `exa-js` SDK (dependency, pinned in package.json), `type: "auto"` (balanced
+relevance/speed) and `contents: { highlights: true }` — highlights over full page text on purpose:
+token-efficient, and the agent can always `navigate` a result for the real page. Needs
+`EXA_API_KEY`. A missing key isn't a crash: `search` returns `{ error: "EXA_API_KEY is not
+set ..." }` and the model routes around it (navigate directly, ask the user). Verified live.
+Not exposed to the main agent, not grep-gated, available to children.
+
+## Answer reuse across parallel branches
+
+`mainAgentTurn`'s prompt carries one rule for this: before putting a pending question to the user,
+check whether the conversation already answers it (the user stated it earlier, or answered the
+same thing for another task / parallel branch) and, if so, `tell_task` that answer straight to the
+blocked task instead of re-asking. No storage — the Q&A is already in the `history` the main agent
+receives in full every turn. Covers the "three parallel job applications all want work
+authorization / expected salary / notice period" case: the user answers once, the main agent
+forwards it to the rest.

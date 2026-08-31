@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
+import path from "node:path";
 import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import Browserbase from "@browserbasehq/sdk";
+import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -14,12 +16,6 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 // assuming it already exists, or every write fails with ENOENT ("no file on device").
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
-
-// Gitignored (snapshots are local-disk scratch, not persisted beyond the running container),
-// so it never exists after a fresh deploy — Railway's filesystem is ephemeral per-deploy and
-// only ships what's in the repo. Created here at import time so it self-heals on every
-// startup instead of relying on someone creating it by hand inside the container again.
-fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 
 const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
@@ -204,9 +200,29 @@ function redactCardValues(taskId, text) {
 // control back to the original tab) would otherwise leave the task pointed at a dead Page,
 // throwing "Target closed" on the next action instead of just continuing on the tab that's
 // actually still alive and now signed in.
-function trackPage(taskId, page, parent) {
+function trackPage(taskId, userId, page, parent) {
   pages.set(taskId, page);
-  page.on("popup", (popup) => trackPage(taskId, popup, page));
+  page.on("popup", (popup) => trackPage(taskId, userId, popup, page));
+  // A "click Download" on a résumé / job-portal page fires a real browser download. Save it
+  // straight into this user's file workspace under its suggested name (so `list_files` sees it
+  // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
+  // per tracked page — including OAuth/portal popups — so a download triggered from a popup
+  // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
+  // error, since nothing asked for it synchronously. Over a CDP-connected browser (Browserbase)
+  // `saveAs` streams the bytes back over the wire rather than reading a local path — slower for
+  // a big file but works the same.
+  page.on("download", async (download) => {
+    try {
+      const name = sanitizeDownloadName(download.suggestedFilename());
+      const dest = path.join(workspaceDir(userId), name);
+      await download.saveAs(dest);
+      registerFile(userId, name, { sourceUrl: download.url(), mime: guessMime(name) });
+      recentDownloads.set(taskId, [...(recentDownloads.get(taskId) ?? []), name]);
+      console.log(`[tools] download saved to workspace: ${name}`);
+    } catch (e) {
+      console.log(`[tools] download failed: ${e.message ?? e}`);
+    }
+  });
   if (parent) {
     page.on("close", () => {
       if (!parent.isClosed()) pages.set(taskId, parent);
@@ -219,8 +235,29 @@ function trackPage(taskId, page, parent) {
 // (which silently no-ops for a launchPersistentContext-based browser: those have no separate
 // Browser object at all, browser() returns null, so nothing was ever actually shutting down the
 // per-task Chrome process this way). Each branch knows exactly how it needs to be torn down —
-// this is that, kept per-task rather than guessed generically at close time.
+// this is that, kept per-task rather than guessed generically at close time. The Browserbase
+// branch's cleanup also does the REQUEST_RELEASE flush that used to live inline in closePage.
 const cleanups = new Map();
+
+// Downloads captured this task, in order — surfaced by agent.js's list_files result so a turn
+// that just clicked "Download" learns the filename without diffing the whole listing. Cleared
+// in closePage like the other per-task maps.
+const recentDownloads = new Map();
+
+export function drainRecentDownloads(taskId) {
+  const names = recentDownloads.get(taskId) ?? [];
+  recentDownloads.delete(taskId);
+  return names;
+}
+
+// A download's suggested filename is attacker-influenced (it can come from a Content-Disposition
+// header on a page the model was told to visit) — collapse it to a single safe path segment
+// before it's used to build a path. Keeps the extension so mime detection and the eventual
+// upload still work.
+function sanitizeDownloadName(suggested) {
+  const base = path.basename(String(suggested || "download")).replace(/[^A-Za-z0-9._-]/g, "_");
+  return base.replace(/^\.+/, "").slice(0, 120) || "download";
+}
 
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
@@ -261,7 +298,9 @@ async function resolvePage(taskId, userId) {
       headless: false,
       executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     });
-    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE });
+    // acceptDownloads so trackPage's page.on("download") handler actually receives the event and
+    // can save the file into the user's workspace.
+    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
     cleanups.set(taskId, async () => {
       await context.close().catch(() => {});
       await browser.close().catch(() => {});
@@ -296,7 +335,7 @@ async function resolvePage(taskId, userId) {
   const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
-  trackPage(taskId, page);
+  trackPage(taskId, userId, page);
   return page;
 }
 
@@ -311,7 +350,18 @@ export async function closePage(taskId) {
   sensitiveValues.delete(taskId);
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
+  recentDownloads.delete(taskId);
+  const page = pages.get(taskId);
   pages.delete(taskId);
+  // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY
+  // thing that removes the tab — the cleanup below just disconnects Playwright from the shared
+  // real browser, which used to leave every task's (and every spawn_parallel child's) tab sitting
+  // open forever. Harmless on the other paths: the launched-Chrome cleanup closes the whole
+  // context/process anyway, and Browserbase gets released right after.
+  await page?.close().catch(() => {});
+  // Each browser path registered its own teardown closure in resolvePage (the Browserbase one
+  // does the REQUEST_RELEASE flush before disconnecting; the launched-Chrome ones close the
+  // context + process). Run it exactly once.
   const cleanup = cleanups.get(taskId);
   cleanups.delete(taskId);
   await cleanup?.();
@@ -335,7 +385,17 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
     await page.goto(url, { waitUntil: "load", timeout });
     return { result: page.url() };
   } catch (e) {
-    return { error: String(e.message ?? e) };
+    const msg = String(e.message ?? e);
+    // Navigating straight to a file URL (a Google Docs `/export?format=docx`, a direct PDF
+    // link, any Content-Disposition: attachment endpoint) makes Chrome start a download
+    // instead of a page load, and Playwright rejects goto with "Download is starting". That's
+    // not a failure — trackPage's `page.on("download")` handler has already saved the file
+    // into the workspace by the time this returns. Report it as such so the model calls
+    // list_files next instead of retrying the navigation.
+    if (/Download is starting/i.test(msg)) {
+      return { result: "download started", note: "The URL was a file download, not a page — it's being saved to the workspace. Call list_files to confirm the filename." };
+    }
+    return { error: msg };
   }
 }
 
@@ -869,5 +929,134 @@ export async function clickRef(taskId, userId, { ref, frame, timeout = 5000 } = 
     return { result: "clicked" };
   } catch (e) {
     return { error: String(e.message ?? e) };
+  }
+}
+
+// --- upload: attach a file from this user's workspace to a file input on the page. ---
+// Two ways to point at the input:
+//   - `ref` — an <input type="file"> that showed up in a snapshot.
+//   - `selector` — a CSS selector (e.g. "#resume-upload-input", "input[name=resume]"). This is
+//     the one that actually matters for job applications: their file inputs are almost always
+//     `opacity:0; tabindex=-1` behind a styled "Attach résumé" button, and an invisible input
+//     never appears in the accessibility snapshot at all, so there's no ref to grab (confirmed
+//     directly against Lever). Find the input with a one-line `exec_js`
+//     (`[...document.querySelectorAll('input[type=file]')].map(i => ({id:i.id, name:i.name}))`)
+//     and pass its id/name here. Playwright's setInputFiles drives a hidden input fine — it does
+//     not require visibility — so nothing has to be un-hidden or clicked first.
+// `name` is a plain filename in the workspace (getFilePath throws a clear, listing-included
+// error if it's missing).
+export async function fileUpload(taskId, userId, { ref, name, selector, frame, timeout = 10000 } = {}) {
+  const page = await resolvePage(taskId, userId);
+  const root = resolveRoot(page, frame);
+  if (!ref && !selector) return { error: "Pass either `ref` (from a snapshot) or `selector` (a CSS selector for the file input)." };
+  let filePath;
+  try {
+    filePath = getFilePath(userId, name);
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+  try {
+    const locator = selector ? root.locator(selector) : root.locator(`aria-ref=${ref}`);
+    await locator.setInputFiles(filePath, { timeout });
+    return { result: `attached ${path.basename(filePath)}` };
+  } catch (e) {
+    const msg = String(e.message ?? e);
+    // The classic case: the model passed the ref of the visible "Attach" button, not the input.
+    const hint = /not an HTMLInputElement/i.test(msg)
+      ? " — that ref isn't the file input itself. The input is a separate, usually hidden <input type=file>; find its id/name via exec_js and pass it as `selector`."
+      : "";
+    return { error: msg + hint };
+  }
+}
+
+// --- shell: arbitrary commands, but jailed to this user's file workspace. ---
+// This deliberately reintroduces general command execution, which the rest of this codebase
+// avoids on purpose (grep is the only way to explore scraped page content — no general bash, to
+// limit blast radius from prompt injection). The use case that justifies it: editing a real
+// résumé means `pip install pdfplumber`, run a python script, write the new PDF back — an
+// open-ended toolchain no fixed set of tools covers. The blast radius is contained instead of
+// avoided:
+//   - cwd is the user's workspace; nothing else is passed as a relative anchor.
+//   - the child env is rebuilt from scratch — only PATH/LANG/LC_ALL survive from the parent,
+//     plus HOME and TMPDIR pointed back inside the workspace. WALLET_MASTER_KEY, every *_API_KEY,
+//     SESSION_SECRET, the Browserbase creds — none of it is visible to the child.
+//   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies reading file
+//     *contents* and all writes under the user's home directory EXCEPT the workspace subtree
+//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browserbase/,
+//     the source tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable
+//     so python/node/java actually run. Network is allowed (pip needs it).
+//   - the deny is `file-read-data`, NOT `file-read*`: path metadata / `realpath()` stays allowed
+//     everywhere. Confirmed directly (a live CSE 331 homework run): denying `file-read*` broke
+//     `java` outright — the JVM classloader `realpath()`s each classpath entry, and the
+//     workspace's own ancestor dirs (`~/projects/...`, `data/files/`) sit under $HOME but outside
+//     the re-allowed workspace subpath, so the stat was denied and no app class would load
+//     (`javac` writes without canonicalizing, so it worked, which made it look like a classpath
+//     bug). `file-read-data` still blocks every `cat`/`open()` of a secret's contents; being able
+//     to `stat` a path you already know isn't a meaningful leak.
+//   - output is capped (1MB) and the call is killed after `timeout` ms, same as runGrep.
+// Not covered: Linux has no sandbox-exec, so on a Linux host (Railway) only the cwd + stripped
+// env apply and a determined injection could still read world-readable paths outside the
+// workspace. A real Linux jail is a container/nsjail boundary, not attempted here.
+const SHELL_TIMEOUT_MS = 120_000;
+const SHELL_MAX_BUFFER = 1024 * 1024;
+
+function buildSandboxProfile(workspace) {
+  const home = process.env.HOME || "/Users";
+  // allow-default, then deny reading file contents (+ all writes) under $HOME, then carve the
+  // workspace back in. `file-read-data` not `file-read*`, so `realpath()` and other metadata
+  // lookups still work everywhere (the JVM classloader needs them — see the note above).
+  return [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read-data file-write* (subpath ${JSON.stringify(home)}))`,
+    `(allow file-read-data file-write* (subpath ${JSON.stringify(workspace)}))`,
+  ].join("\n");
+}
+
+export async function runShell(taskId, userId, { cmd } = {}) {
+  if (!cmd || !String(cmd).trim()) return { error: "cmd is required." };
+  const workspace = workspaceDir(userId);
+  const tmp = workspaceTmpDir(userId);
+
+  // From-scratch env: the child sees nothing the parent didn't explicitly hand it.
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: workspace,
+    TMPDIR: tmp,
+    LANG: process.env.LANG || "en_US.UTF-8",
+    LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
+  };
+
+  const isMac = process.platform === "darwin";
+  const file = isMac ? "sandbox-exec" : "/bin/bash";
+  // `bash -c`, not `-lc` — a login shell would try to source ~/.bash_profile, which the sandbox
+  // denies, spraying "Operation not permitted" into every result's stderr. PATH is already
+  // inherited explicitly via `env` above, so nothing is lost.
+  const args = isMac
+    ? ["-p", buildSandboxProfile(workspace), "/bin/bash", "-c", String(cmd)]
+    : ["-c", String(cmd)];
+
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      cwd: workspace,
+      env,
+      timeout: SHELL_TIMEOUT_MS,
+      maxBuffer: SHELL_MAX_BUFFER,
+    });
+    return { stdout: redactSecretValues(taskId, stdout), stderr: redactSecretValues(taskId, stderr), code: 0 };
+  } catch (e) {
+    if (e.killed && e.signal === "SIGTERM") {
+      return { error: `Command timed out after ${SHELL_TIMEOUT_MS / 1000}s.`, code: 124 };
+    }
+    if (e.code === "ERR_CHILD_PROCESS_STDOUT_MAXBUFFER" || /maxBuffer/i.test(e.message ?? "")) {
+      return { error: `Output exceeded ${SHELL_MAX_BUFFER / 1024}KB. Redirect to a file in the workspace and read it in pieces.`, code: 1 };
+    }
+    // A non-zero exit is normal shell behavior, not an infra error — hand back the streams and
+    // the code so the model can react (e.g. a failed `pip install` it needs to retry differently).
+    return {
+      stdout: redactSecretValues(taskId, e.stdout ?? ""),
+      stderr: redactSecretValues(taskId, e.stderr ?? String(e.message ?? e)),
+      code: typeof e.code === "number" ? e.code : 1,
+    };
   }
 }

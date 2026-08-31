@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@browserbasehq/sdk": "^2",
+    "exa-js": "^2.14.0",
     "google-auth-library": "^11.0.2",
     "openai": "^4",
     "playwright": "^1",

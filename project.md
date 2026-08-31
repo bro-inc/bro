@@ -822,13 +822,17 @@ in `test-one-at-a-time.js` invoked the new tools and degraded correctly).
 ## Search (`search.js`)
 
 `search({ query, numResults })` — a plain sub-agent tool that returns web results (title, url,
-snippet) straight into context, so the agent skips driving a search-engine page: `search` to find,
-then `navigate` to the result worth opening. Pluggable behind `SEARCH_PROVIDER` (default `"exa"`,
-Exa's `/search` REST endpoint, `EXA_API_KEY`) — add an entry to `PROVIDERS` in `search.js` with the
-same `{query, numResults} → {results: [{title, url, published, snippet}]}` shape to swap backends.
-A missing key isn't a crash: `search` returns `{ error: "EXA_API_KEY is not set ..." }` and the
-model routes around it (navigate directly, ask the user). Not exposed to the main agent, not
-grep-gated, available to children.
+publish date, query-relevant highlight snippet) straight into context, so the agent skips driving a
+search-engine page: `search` to find, then `navigate` to the result worth opening. Pluggable
+behind `SEARCH_PROVIDER` (default `"exa"`) — add an entry to `PROVIDERS` in `search.js` with the
+same `(args) → {results: [{title, url, published, snippet}]}` shape to swap backends.
+
+Exa backend uses the `exa-js` SDK (dependency, pinned in package.json), `type: "auto"` (balanced
+relevance/speed) and `contents: { highlights: true }` — highlights over full page text on purpose:
+token-efficient, and the agent can always `navigate` a result for the real page. Needs
+`EXA_API_KEY`. A missing key isn't a crash: `search` returns `{ error: "EXA_API_KEY is not
+set ..." }` and the model routes around it (navigate directly, ask the user). Verified live.
+Not exposed to the main agent, not grep-gated, available to children.
 
 ## Answer reuse across parallel branches
 

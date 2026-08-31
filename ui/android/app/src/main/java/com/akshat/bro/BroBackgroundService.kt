@@ -8,14 +8,22 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
-import android.media.AudioAttributes
-import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -29,7 +37,6 @@ import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -78,6 +85,9 @@ class BroBackgroundService : Service() {
     // import across the Kotlin/JS boundary, so this just has to be kept in sync by hand).
     private const val NOT_FOR_ME = "NOT_FOR_ME"
 
+    // 640ms of pre-roll (8 * 80ms chunks) — see prerollBuffer's own comment.
+    private const val PREROLL_CHUNKS = 8
+
     var instance: BroBackgroundService? = null
       private set
 
@@ -104,7 +114,7 @@ class BroBackgroundService : Service() {
   // streamed/buffered fallback in the web client uses for a different kind of failure.
   private lateinit var tts: TextToSpeech
   private var ttsReady = false
-  private var mediaPlayer: MediaPlayer? = null
+  private var ttsPlayer: ExoPlayer? = null
   // protocols(HTTP_1_1) only — confirmed directly as a real bug: without this, a fresh /stt
   // WebSocket opened moments after other traffic to the same (ngrok-tunneled) host risked getting
   // coalesced onto OkHttp's pooled HTTP/2 connection, where a plain `Connection: Upgrade` websocket
@@ -198,8 +208,8 @@ class BroBackgroundService : Service() {
     pendingMainAgentCallbacks.clear()
     WakeWordDetector.get(applicationContext).stop()
     if (::tts.isInitialized) tts.shutdown()
-    try { mediaPlayer?.release() } catch (e: Exception) { /* already released */ }
-    mediaPlayer = null
+    try { ttsPlayer?.release() } catch (e: Exception) { /* already released */ }
+    ttsPlayer = null
     if (instance === this) instance = null
     super.onDestroy()
   }
@@ -290,7 +300,7 @@ class BroBackgroundService : Service() {
       if (type == "main_reply" || type == "main_reply_error") {
         if (inFlightCheckpointId != null || assistantSpeaking) {
           pendingProactive = msg
-          android.util.Log.i("BroBackground", "deferring proactive push — ${if (inFlightCheckpointId != null) "checkpoint in flight" else "assistant speaking"} — holding until it ends")
+          remoteLog("deferring proactive push — ${if (inFlightCheckpointId != null) "checkpoint in flight" else "assistant speaking"} — holding until it ends")
         } else {
           enterActive()
           handleProactivePush(msg)
@@ -316,26 +326,30 @@ class BroBackgroundService : Service() {
     handleWalletMessage(id, type, payload)
   }
 
-  // --- The conversation loop: always-on mic, proximity as an ingestion filter -------------------
+  // --- The conversation loop: always-on mic, proximity as a send-time gate ----------------------
   // Direct Kotlin counterpart of ui/conversation/main.js's sendToMainAgent/handleMainReplyMessage/
   // handleCheckpoint — but proximity plays a genuinely different role than the old wake word (or
   // the wake-word-shaped proximity trigger this replaced) ever did. It doesn't start or stop
   // anything: the mic and the one /stt connection run continuously for the whole app session (see
-  // startContinuousListening), same as SharedMicInput itself. Proximity's only job is answering,
-  // per word as it's transcribed: was this said close to the phone? Only near-spoken words ever
-  // get appended to `transcript` at all — far speech (someone else talking nearby, background
-  // noise) is dropped at the point of arrival, before it can become "text" in any sense the rest
-  // of this pipeline sees. That's deliberate, confirmed directly as the right design after two
-  // wrong ones: proximity is not a second, competing way to start/end a turn (a session-lifecycle
-  // version of this tried that, and killing/reopening the mic on every FAR blip destroyed
-  // whatever was mid-utterance — a pause is not "walked away," ILD is just weak without active
-  // speech to read); it's a per-word filter, so background chatter simply never accumulates into
-  // anything speech_final could ever turn into a checkpoint, and can't interfere with or delay a
-  // real near utterance's own timing. speech_final is still a CANDIDATE checkpoint, not a hard
-  // boundary — a later one superseding an in-flight one (cancel_user_message, same abort-in-
-  // flight trick the web client uses) is exactly how a still-forming thought gets folded in
-  // instead of cut off; handleCheckpointReply's own generation check makes sure a stale reply, if
-  // one still arrives, is discarded rather than acted on.
+  // startContinuousListening), same as SharedMicInput itself. Proximity's only job is deciding,
+  // per audio chunk as it's captured, whether Deepgram gets to hear it at all: far chunks (someone
+  // else talking nearby, background noise) are replaced with silence before they're ever sent —
+  // see startContinuousListening's own comment. Nothing downstream (handleSttMessage,
+  // dispatchCheckpoint) needs its own near/far check anymore, because whatever Deepgram transcribes
+  // is near speech by construction. That's deliberate, confirmed directly as the right design after
+  // two wrong ones: proximity is not a second, competing way to start/end a turn (a
+  // session-lifecycle version of this tried that, and killing/reopening the mic on every FAR blip
+  // destroyed whatever was mid-utterance — a pause is not "walked away," ILD is just weak without
+  // active speech to read); and it's not a post-hoc filter on Deepgram's own output either (that
+  // version had its own real bug — Deepgram's finalization lag can exceed the near-or-recent grace
+  // window on its own, so a genuinely near utterance could still read as "far" by the time its
+  // is_final/speech_final message actually arrived, and get silently dropped). Gating the audio
+  // Deepgram receives, at capture time, is what actually avoids both problems at once. Every
+  // is_final is still a CANDIDATE checkpoint, not a hard boundary — a later one superseding an
+  // in-flight one (cancel_user_message, same abort-in-flight trick the web client uses) is exactly
+  // how a still-forming thought gets folded in instead of cut off; handleCheckpointReply's own
+  // generation check makes sure a stale reply, if one still arrives, is discarded rather than
+  // acted on.
 
   private var sttWs: WebSocket? = null
   // Only ever contains words transcribed while ProximityGate.isNearOrRecent was true — see
@@ -355,6 +369,30 @@ class BroBackgroundService : Service() {
   // hear/transcribe its own voice (TTS plays right next to the mic, which would otherwise read as
   // about as "near" as a real person gets).
   @Volatile private var ttsMuted = false
+  // Direct counterpart of ui/conversation/main.js's turnEnding — see its own comment there for the
+  // exact bug this prevents ("starts speaking twice"/"I spoke but it didn't catch it"), confirmed
+  // to reproduce here too, live: once a checkpoint's reply is accepted and committed to being
+  // spoken, no NEW checkpoint may dispatch until this one's whole turn (reply + TTS fetch +
+  // playback) actually finishes — otherwise `consideredStart` advances past the just-answered text
+  // the INSTANT the reply arrives (see handleCheckpointReply), and anything said before playback
+  // even finishes becomes its own orphaned, context-free checkpoint instead of continuing the same
+  // thought. Set true the moment a reply is accepted for speaking, cleared in finishTurn() once
+  // that whole turn is actually done — is_final chunks arriving while locked still accumulate into
+  // `transcript` as normal (see handleSttMessage), just without triggering a dispatch; finishTurn()
+  // checks for and immediately dispatches whatever piled up during the hold.
+  @Volatile private var checkpointLocked = false
+  // Pre-roll for the send-time proximity gate (see startContinuousListening): ProximityGate.isNear
+  // only flips true after its own ~480ms smoothing window, so gating real audio on it directly
+  // means the first several hundred ms of every utterance — the actual sound of you starting to
+  // talk — gets sent as silence and is gone forever by the time NEAR catches up. Confirmed
+  // directly, live, by request: "doesn't get the first few words" is exactly this. Fix: keep
+  // buffering real audio (not silence) while FAR too, capped to PREROLL_CHUNKS, and the moment the
+  // gate opens, flush the buffer first so Deepgram gets the real lead-in it would otherwise have
+  // missed. 8 chunks (READ_CHUNK_FRAMES=1280 frames = 80ms each, per SharedMicInput) = 640ms,
+  // comfortably covering the 480ms smoothing window plus a little slop for the threshold crossing
+  // itself.
+  private val prerollBuffer = ArrayDeque<okio.ByteString>()
+  private var wasSendingRealAudio = false
 
   /** Called once at service startup — opens the one /stt connection this whole app session uses
    *  and points SharedMicInput's already-running mic at it. Never reopened, never torn down
@@ -364,15 +402,78 @@ class BroBackgroundService : Service() {
     val sttUrl = "$wsBase/stt?token=$token&encoding=linear16&sample_rate=16000"
     sttWs = client.newWebSocket(Request.Builder().url(sttUrl).build(), object : WebSocketListener() {
       override fun onOpen(webSocket: WebSocket, response: Response) {
-        SharedMicInput.startCapture { samples -> if (!ttsMuted) webSocket.send(samples.toPcm16ByteString()) }
+        // ALWAYS send something, every chunk — the /stt connection itself is never selectively
+        // fed. Two independent reasons real audio gets swapped for silence instead of skipping
+        // the send outright, both confirmed directly rather than guessed:
+        //  1. ttsMuted: skipping the send entirely during TTS playback meant literally zero bytes
+        //     reached Deepgram for the whole reply's download+playback (11s+ for a long one),
+        //     which blew past Deepgram's own ~10-12s no-data timeout — Deepgram closed the
+        //     session (code 1011), server.js's dgWs.on("close") then tore down THIS socket in
+        //     response, and what Android saw was an unrelated-looking ping-timeout/broken-pipe
+        //     20-40s later, nothing to do with WiFi.
+        //  2. Proximity is now the SEND-time gate, not a post-hoc filter on what Deepgram already
+        //     transcribed. That post-hoc version (checking isNearOrRecent in handleSttMessage,
+        //     against the near/far state AT THE MOMENT a message arrives) had its own real,
+        //     confirmed bug: Deepgram's finalization lag can exceed NEAR_GRACE_MS on its own
+        //     (observed live: 1854ms lag vs. a 1000ms grace window), so a genuinely near, fully
+        //     is_final+speech_final utterance could still read as "far" by the time its message
+        //     arrived and get silently dropped. Gating what Deepgram ever RECEIVES instead removes
+        //     the race entirely — whatever Deepgram transcribes is near speech by construction,
+        //     nothing left to second-guess downstream.
+        // Either way real audio would just transcribe the assistant's own voice (ttsMuted) or
+        // someone else's nearby chatter (far) back into the pipeline, so silence (an all-zero
+        // buffer, same sample count) substitutes for it rather than real mic input.
+        SharedMicInput.startCapture { samples ->
+          val sendReal = !ttsMuted && ProximityGate.isNearOrRecent
+          if (sendReal) {
+            if (!wasSendingRealAudio) {
+              // Gate just opened — flush the real audio buffered during the ramp-up before NEAR
+              // caught up, so the actual lead-in words aren't lost to detection lag. See
+              // prerollBuffer's own comment.
+              prerollBuffer.forEach { webSocket.send(it) }
+              prerollBuffer.clear()
+            }
+            webSocket.send(samples.toPcm16ByteString())
+          } else {
+            // Keep buffering real audio (not silence) while far/muted so a near transition can
+            // recover it — but never buffer the assistant's own TTS audio, that's not a lead-in
+            // worth recovering, just noise to flush.
+            if (!ttsMuted) {
+              prerollBuffer.addLast(samples.toPcm16ByteString())
+              while (prerollBuffer.size > PREROLL_CHUNKS) prerollBuffer.removeFirst()
+            } else {
+              prerollBuffer.clear()
+            }
+            webSocket.send(silencePcm16(samples.size))
+          }
+          wasSendingRealAudio = sendReal
+        }
       }
 
       override fun onMessage(webSocket: WebSocket, text: String) = handleSttMessage(text)
 
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-        android.util.Log.e("BroBackground", "stt connection failed — retrying in 2s", t)
+        remoteLog("stt connection failed — retrying in 2s", t)
         handler.postDelayed({ if (!shuttingDown) startContinuousListening() }, 2000)
       }
+    })
+  }
+
+  /** Native-side counterpart of ui/src/app.js's own remoteLog — POSTs to server.js's /log so
+   *  BroBackgroundService's events land in diag.log too, not just logcat (which needs the phone
+   *  physically plugged into a dev machine to read at all). Always logs to logcat as well
+   *  (unconditionally, so nothing regresses for on-device debugging); the POST is fire-and-forget
+   *  and never throws, same as its JS counterpart — a dead/not-yet-open connection here should
+   *  never crash the thing it's trying to describe. */
+  private fun remoteLog(message: String, t: Throwable? = null) {
+    if (t != null) android.util.Log.e("BroBackground", message, t) else android.util.Log.i("BroBackground", message)
+    if (apiBase.isBlank()) return
+    val full = if (t != null) "$message — ${t}" else message
+    val body = JSONObject().put("message", "[native] $full").toString()
+      .toRequestBody("application/json".toMediaType())
+    client.newCall(Request.Builder().url("$apiBase/log").post(body).build()).enqueue(object : Callback {
+      override fun onFailure(call: Call, e: IOException) {}
+      override fun onResponse(call: Call, response: Response) = response.close()
     })
   }
 
@@ -382,15 +483,19 @@ class BroBackgroundService : Service() {
     val piece = alt.optString("transcript")
     val isFinal = msg.optBoolean("is_final", false)
     val speechFinal = msg.optBoolean("speech_final", false)
+    // Every message Deepgram sends back — this is the one thing that was previously invisible
+    // without a phone plugged into adb: whether Deepgram is saying anything at all right now, vs.
+    // this device just not hearing/sending audio in the first place. `near` here just reflects
+    // current state for diagnostics; it's no longer read to decide anything below — see
+    // startContinuousListening's own comment for why the gate moved to send-time.
+    if (piece.isNotBlank()) {
+      remoteLog("[stt] is_final=$isFinal speech_final=$speechFinal near=${ProximityGate.isNearOrRecent} piece=\"$piece\"")
+    }
 
-    // The whole filter: only words transcribed while near (or near within the last
-    // NEAR_GRACE_MS — see isNearOrRecent's own comment: this message is arriving now, but the
-    // words it carries were spoken slightly earlier, and Deepgram's own finalization lag means
-    // "near right now" is the wrong instant to check) ever become part of `transcript`, or even
-    // get shown as a live interim. Far speech is dropped right here — not appended, not
-    // displayed, not counted — so it can never become a checkpoint or delay a real one.
-    if (!ProximityGate.isNearOrRecent) return
-
+    // No near/far filter here anymore. Far speech never reaches Deepgram as real audio in the
+    // first place (see startContinuousListening) — it gets silence instead — so anything Deepgram
+    // actually transcribes is near speech by construction. Whatever arrives here is trusted as-is,
+    // same as it always would've been for a client with no proximity concept at all.
     if (isFinal && piece.isNotBlank()) {
       if (transcript.isNotEmpty()) transcript.append(" ")
       transcript.append(piece)
@@ -403,7 +508,32 @@ class BroBackgroundService : Service() {
       pushTranscriptUi(active = true, text = if (committed.isNotEmpty()) "$committed $piece" else piece)
     }
 
-    if (speechFinal) {
+    // The instant ANY new speech arrives — interim or final — while a checkpoint is still just
+    // awaiting its reply, kill it right there. This replaced an earlier debounce (wait ~500ms of
+    // quiet before ever dispatching) that turned out to solve the wrong half of the problem:
+    // confirmed directly, live, that a continuation's OWN is_final can take several seconds to
+    // lock in (Deepgram itself, not anything tunable here), which is often well past the ~1-2.5s
+    // an LLM call actually takes — so by the time a debounced dispatch would even fire a
+    // superseding checkpoint, the prior one had usually already gotten its reply back and locked
+    // into speaking (checkpointLocked — a state nothing can supersede, only cancelInFlightCheckpoint
+    // reaches while a reply is still pending). Cancelling on interim closes that gap: it doesn't
+    // wait for Deepgram to fully commit the new text, just for ANY sign you kept talking, so a
+    // premature checkpoint gets killed while it's still just awaiting a reply, long before it can
+    // ever lock. See cancelInFlightCheckpoint's own comment for the exact bug this fixes.
+    if (piece.isNotBlank()) {
+      cancelInFlightCheckpoint()
+    }
+
+    // Same fix ui/conversation/main.js's handleSttMessage already got (see 88dee16): speech_final
+    // alone isn't reliable enough to gate on — confirmed directly here too, live, via diag.log (a
+    // fully-transcribed "Hello? How is life?" sat at active:true for a minute with no speech_final
+    // ever firing). Trigger on every is_final instead — far more frequent (every locked-in chunk,
+    // not just a real endpointing-detected pause), but the eager cancellation above is what
+    // actually keeps a still-forming thought from forking into two replies: a premature checkpoint
+    // gets killed the moment more speech arrives, whether or not its own reply has come back yet,
+    // so it can never reach checkpointLocked and start speaking. speechFinal is still read above
+    // (kept in case it's ever useful again) but no longer gates anything.
+    if (isFinal) {
       val candidateText = transcript.substring(consideredStart).trim()
       if (candidateText.isEmpty() || candidateText == lastCheckpointedText) return
       dispatchCheckpoint(candidateText)
@@ -411,22 +541,52 @@ class BroBackgroundService : Service() {
   }
 
   /** A candidate checkpoint — mirrors ui/conversation/main.js's handleCheckpoint exactly: fires
-   *  immediately on speech_final without pausing the mic, so a still-forming thought (more speech
+   *  immediately on is_final without pausing the mic, so a still-forming thought (more speech
    *  arriving before this one's reply comes back) isn't cut off. If that happens, this checkpoint
    *  is superseded — the newer one below cancels it server-side and handleCheckpointReply's own
    *  generation check makes sure a stale reply, if one still arrives, is discarded rather than
-   *  acted on. Always needs a directedness check now — there's no more explicit trigger (wake
-   *  word, or a proximity session's own first utterance) to treat as unambiguous; every
-   *  checkpoint is judged the same way an old answer-window turn always was. */
+   *  acted on. No directedness check — proximity IS the explicit trigger now, same role a wake
+   *  word plays for the web client (see server.js/ui/conversation's own directednessCheckNeeded:
+   *  true only for an ambiguous answer-window follow-up with no fresh wake word; the wake word
+   *  itself needs no check). Far speech never reaches Deepgram as real audio in the first place
+   *  (see startContinuousListening), so anything that becomes a candidate here was deliberately
+   *  spoken close to the device — exactly as unambiguous as saying a wake word. Confirmed directly
+   *  as a real regression, by request: with the check still on, a mid-thought is_final fragment
+   *  (more likely to read as ambiguous in isolation than a complete sentence) could get silently
+   *  judged NOT_FOR_ME and discarded — no reply at all — and the next fragment would then dispatch
+   *  as its own checkpoint with no memory of the first, reading as a brand new, context-free
+   *  reply instead of a continuation. */
+  /** Cancels whatever checkpoint is currently awaiting its reply — bumps checkpointGen so a stale
+   *  reply, if one still arrives anyway, is discarded by handleCheckpointReply's own generation
+   *  check, tells the server to stop working on it (cancel_user_message), and drops its callback.
+   *  A no-op once checkpointLocked (a reply already came back and is being spoken — a completely
+   *  different state, nothing left here to cancel; see checkpointLocked's own comment) or if
+   *  nothing is in flight at all. Called from two places: at the top of dispatchCheckpoint (a new
+   *  checkpoint always supersedes whatever came before it — unchanged from before) AND directly
+   *  from handleSttMessage the INSTANT any new speech arrives, even a not-yet-final interim — see
+   *  that call site's own comment for why waiting for a full new dispatch to trigger this was
+   *  measured live as too late in practice. */
+  private fun cancelInFlightCheckpoint() {
+    if (checkpointLocked) return
+    val staleId = inFlightCheckpointId ?: return
+    checkpointGen++
+    bridgeWs?.send(JSONObject().put("type", "cancel_user_message").put("id", staleId).toString())
+    pendingMainAgentCallbacks.remove(staleId)
+    inFlightCheckpointId = null
+  }
+
   private fun dispatchCheckpoint(candidateText: String) {
+    if (checkpointLocked) return // a reply is already committed and being spoken — see checkpointLocked's own comment
+    // Dedup lives HERE, not just at each call site, specifically to catch a stale attempt that
+    // somehow still fires after unlock+finishTurn's own leftover-flush already dispatched the
+    // identical text — without this check that's a real double-dispatch of the exact same text,
+    // confirmed as a genuine race at some point in this whole scheme's evolution, not hypothetical.
+    if (candidateText.isEmpty() || candidateText == lastCheckpointedText) return
+    remoteLog("checkpoint dispatched: \"$candidateText\"")
     lastCheckpointedText = candidateText
+    cancelInFlightCheckpoint() // supersede whatever's still awaiting a reply, if anything — usually already gone, see handleSttMessage's own eager cancellation
     checkpointGen++
     val myGen = checkpointGen
-
-    inFlightCheckpointId?.let { staleId ->
-      bridgeWs?.send(JSONObject().put("type", "cancel_user_message").put("id", staleId).toString())
-      pendingMainAgentCallbacks.remove(staleId)
-    }
 
     if (isIdle) enterActive()
     val id = UUID.randomUUID().toString()
@@ -437,7 +597,7 @@ class BroBackgroundService : Service() {
       .put("id", id)
       .put("text", candidateText)
       .put("history", history)
-      .put("directednessCheckNeeded", true)
+      .put("directednessCheckNeeded", false)
     bridgeWs?.send(msg.toString())
   }
 
@@ -447,7 +607,7 @@ class BroBackgroundService : Service() {
    *  "superseded — you kept talking" discard. */
   private fun handleCheckpointReply(myGen: Int, userText: String, msg: JSONObject) {
     if (myGen != checkpointGen) {
-      android.util.Log.i("BroBackground", "checkpoint superseded — you kept talking, discarding this reply")
+      remoteLog("checkpoint superseded — you kept talking, discarding this reply")
       return
     }
     inFlightCheckpointId = null
@@ -455,6 +615,7 @@ class BroBackgroundService : Service() {
     if (msg.optString("type") == "main_reply_error") {
       val err = msg.optString("error", "something went wrong")
       consideredStart = transcript.length
+      checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
       speak("Something went wrong: $err") { finishTurn() }
       return
     }
@@ -464,7 +625,8 @@ class BroBackgroundService : Service() {
       // Not directed at the assistant — stay silent, discard just this segment (consideredStart
       // advances past it so a later, genuinely new thing said doesn't get sent still concatenated
       // with this rejected tangent), and just keep listening — nothing was ever paused for this.
-      android.util.Log.i("BroBackground", "main agent judged this wasn't directed at it — staying silent, still listening")
+      // No lock here: nothing is being spoken, so nothing needs to hold off new checkpoints.
+      remoteLog("main agent judged this wasn't directed at it — staying silent, still listening")
       consideredStart = transcript.length
       pushTranscriptUi(active = true, text = "")
       finishTurn()
@@ -472,6 +634,7 @@ class BroBackgroundService : Service() {
     }
 
     consideredStart = transcript.length
+    checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
     speak(replyText.ifBlank { "…" }) {
       history.put(JSONObject().put("role", "user").put("content", userText))
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
@@ -487,11 +650,13 @@ class BroBackgroundService : Service() {
   private fun handleProactivePush(msg: JSONObject) {
     if (msg.optString("type") == "main_reply_error") {
       val err = msg.optString("error", "something went wrong")
+      checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
       speak("Something went wrong: $err") { finishTurn() }
       return
     }
     val replyText = msg.optString("reply")
     if (replyText.trim() == NOT_FOR_ME) { finishTurn(); return } // shouldn't happen for a proactive push, but stay silent rather than guess
+    checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
     speak(replyText.ifBlank { "…" }) {
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
       finishTurn()
@@ -503,12 +668,22 @@ class BroBackgroundService : Service() {
    *  no reason to keep it in memory for a session that never ends), then delivers a held
    *  proactive push or goes idle. Direct counterpart of ui/conversation/main.js's armNextTurn(),
    *  minus the "should listening continue" question — listening never stopped in the first
-   *  place, so there's nothing left to re-arm. */
+   *  place, so there's nothing left to re-arm.
+   *
+   *  Also where checkpointLocked releases. Whatever was said (and kept accumulating in
+   *  `transcript`, just without triggering a dispatch — see checkpointLocked's own comment) while
+   *  this reply was being spoken is DISCARDED here, deliberately, by request — a first version
+   *  auto-fired it as an immediate fresh checkpoint the instant the lock released, which read as
+   *  "cut off mid-reply, then randomly gets answered anyway" rather than a real continuation: this
+   *  window is genuinely rare (you'd have to keep talking through the reply's own LLM-call-to-
+   *  audio-done delay) and whatever lands in it is closer to stray backchannel than a real new
+   *  thought. Simplest correct behavior for a rare case: whatever was already committed to as the
+   *  reply stands as the whole turn, full stop — anything said during it is dropped, and you'd
+   *  need to speak again, fresh, once this turn actually ends for it to count as a real checkpoint. */
   private fun finishTurn() {
-    if (consideredStart > 0) {
-      transcript.delete(0, consideredStart)
-      consideredStart = 0
-    }
+    transcript.setLength(0)
+    consideredStart = 0
+    checkpointLocked = false
     goIdleOrDeliverPending()
   }
 
@@ -526,7 +701,7 @@ class BroBackgroundService : Service() {
     val next = pendingProactive
     if (next != null) {
       pendingProactive = null
-      android.util.Log.i("BroBackground", "turn ended — delivering held proactive push")
+      remoteLog("turn ended — delivering held proactive push")
       enterActive()
       handleProactivePush(next)
       return
@@ -594,84 +769,87 @@ class BroBackgroundService : Service() {
     }
   }
 
-  /** POSTs to server.js's /tts (Fish Audio proxy) — same request shape, same token-gating, as
-   *  ui/conversation/main.js's speakStreamed/speakBuffered. Downloads the full response to a cache
-   *  file before playing rather than streaming into MediaPlayer as bytes arrive: MediaPlayer has
-   *  no POST-body streaming source the way the web client's MediaSource/SourceBuffer trick does,
-   *  and a local file is what MediaPlayer actually wants — this is the same tradeoff the web
-   *  client's own speakBuffered fallback already accepts when MSE isn't available, not a corner
-   *  cut invented here. Runs the network call on OkHttp's own callback thread; every touch of
-   *  mutable state / MediaPlayer / assistantSpeaking is hopped back to `handler` (the main looper)
-   *  first. */
-  private fun fetchAndPlayFishTts(text: String, onDone: (() -> Unit)?) {
-    val body = JSONObject().put("token", token).put("text", text).toString()
-      .toRequestBody("application/json".toMediaType())
-    val request = Request.Builder().url("$apiBase/tts").post(body).build()
-    client.newCall(request).enqueue(object : Callback {
-      override fun onFailure(call: Call, e: IOException) {
-        android.util.Log.e("BroBackground", "/tts request failed — falling back to on-device voice", e)
-        handler.post { speakSystemTts(text, onDone) }
-      }
-
-      override fun onResponse(call: Call, response: Response) {
-        if (!response.isSuccessful) {
-          response.close()
-          android.util.Log.e("BroBackground", "/tts returned ${response.code} — falling back to on-device voice")
-          handler.post { speakSystemTts(text, onDone) }
-          return
-        }
-        try {
-          val file = File(cacheDir, "tts-${UUID.randomUUID()}.mp3")
-          response.body?.byteStream()?.use { input -> file.outputStream().use { output -> input.copyTo(output) } }
-          handler.post { playFishTtsFile(file, text, onDone) }
-        } catch (e: Exception) {
-          android.util.Log.e("BroBackground", "/tts response couldn't be saved for playback — falling back to on-device voice", e)
-          handler.post { speakSystemTts(text, onDone) }
-        }
-      }
-    })
-  }
-
-  /** Must run on the main thread — MediaPlayer's callbacks land there, and `assistantSpeaking` is
-   *  read/written from other main-thread code throughout this class. */
-  private fun playFishTtsFile(file: File, text: String, onDone: (() -> Unit)?) {
-    val player = MediaPlayer()
-    mediaPlayer = player
-    // Cleans up player/file state WITHOUT reporting done — used on an error path that's about to
-    // hand off to speakSystemTts, which will call onDone itself once IT actually finishes. Calling
-    // both would fire onDone twice for one utterance (double-advancing the turn-taking state
-    // machine downstream — see handleReplyMessage/continueListening).
+  /** POSTs to server.js's /tts (Fish Audio proxy) and plays the reply as bytes ARRIVE, same
+   *  streaming-start behavior as the web client's MediaSource/SourceBuffer path — the old
+   *  download-the-whole-response-to-a-file-first approach meant several SECONDS of dead air before
+   *  a long reply started playing (11-14s observed live for some replies). That's long enough to
+   *  read as "didn't hear me," and confirmed directly as a real contributor to the
+   *  double-reply/lost-context bug (see dispatchCheckpoint's own comment): plenty of time to keep
+   *  talking before any audio proved the first thing was even being answered.
+   *
+   *  A first attempt at fixing this fed MediaPlayer from a pipe, written to as OkHttp bytes
+   *  arrived — reverted after it deadlocked live: MediaPlayer's setDataSource can block reading
+   *  ahead to probe the format, and on a pipe with nothing written yet (the network call hadn't
+   *  even started), that read waits forever. MediaPlayer just has no real equivalent of
+   *  MediaSource/SourceBuffer. ExoPlayer (Media3) does: it's built to progressively play an HTTP
+   *  response without knowing its length or reading it all first. TtsHttpDataSource (see that
+   *  file) is what bridges the gap Media3 itself doesn't cover — it has no first-class "POST with
+   *  a JSON body" concept, so that custom DataSource just always performs the fixed `request`
+   *  built below regardless of whatever DataSpec/URI Media3 hands it.
+   *
+   *  Everything below is forced onto `handler` (the main looper) via the wrapping post{} —
+   *  confirmed directly as a real crash, by request: unlike the old MediaPlayer, ExoPlayer
+   *  strictly enforces single-thread access and throws IllegalStateException the instant it's
+   *  touched from any other thread. speak()'s caller chain isn't reliably on the main thread
+   *  already (bridgeWs's own WebSocketListener callbacks run on OkHttp's dispatcher), so rather
+   *  than audit and fix every call site, this one function guarantees its own correct thread. */
+  @UnstableApi
+  private fun fetchAndPlayFishTts(text: String, onDone: (() -> Unit)?) { handler.post {
+    val player = ExoPlayer.Builder(this).build()
+    ttsPlayer = player
+    // Cleans up player state WITHOUT reporting done — used on an error path that's about to hand
+    // off to speakSystemTts, which will call onDone itself once IT actually finishes. Calling both
+    // would fire onDone twice for one utterance (double-advancing the turn-taking state machine
+    // downstream — see handleReplyMessage/continueListening).
     fun cleanup() {
-      if (mediaPlayer !== player) return // a newer utterance already replaced/cleaned this one up
+      if (ttsPlayer !== player) return // a newer utterance already replaced/cleaned this one up
       assistantSpeaking = false
-      mediaPlayer = null
+      ttsPlayer = null
       try { player.release() } catch (e: Exception) { /* already released */ }
-      file.delete()
     }
     fun finish() {
       cleanup()
       onDone?.invoke()
     }
+    fun fallBackToSystemTts() {
+      cleanup()
+      speakSystemTts(text, onDone) // this one utterance still deserves to be heard, even late
+    }
     try {
       player.setAudioAttributes(
-        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
+        AudioAttributes.Builder().setUsage(C.USAGE_ASSISTANT).setContentType(C.AUDIO_CONTENT_TYPE_SPEECH).build(),
+        /* handleAudioFocus= */ false, // matches the old MediaPlayer path, which never requested focus either
       )
-      player.setDataSource(file.absolutePath)
-      player.setOnPreparedListener { assistantSpeaking = true; it.start() }
-      player.setOnCompletionListener { finish() }
-      player.setOnErrorListener { _, what, extra ->
-        android.util.Log.e("BroBackground", "MediaPlayer error (what=$what extra=$extra) — falling back to on-device voice for this utterance")
-        cleanup()
-        speakSystemTts(text, onDone) // this one utterance still deserves to be heard, even late
-        true
-      }
-      player.prepareAsync()
+      player.addListener(object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+          if (isPlaying) assistantSpeaking = true
+        }
+        override fun onPlaybackStateChanged(state: Int) {
+          if (state == Player.STATE_ENDED) finish()
+        }
+        override fun onPlayerError(error: PlaybackException) {
+          remoteLog("ExoPlayer error (${error.errorCodeName}) — falling back to on-device voice for this utterance", error)
+          fallBackToSystemTts()
+        }
+      })
+      val body = JSONObject().put("token", token).put("text", text).toString()
+        .toRequestBody("application/json".toMediaType())
+      // Built once, up front, and captured by name — TtsDataSourceFactory calls this again for
+      // every createDataSource(), each time producing a fresh, unconsumed Request (an OkHttp
+      // Request/RequestBody is one-shot; replaying the SAME instance across a retry would reuse an
+      // already-drained body).
+      fun buildRequest() = Request.Builder().url("$apiBase/tts").post(body).build()
+      val dataSourceFactory = TtsDataSourceFactory(client, ::buildRequest)
+      val mediaItem = MediaItem.Builder().setUri(Uri.parse("$apiBase/tts")).setMimeType(MimeTypes.AUDIO_MPEG).build()
+      val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+      player.setMediaSource(mediaSource)
+      player.prepare()
+      player.playWhenReady = true // starts as soon as enough of the stream has buffered, not once it's all downloaded
     } catch (e: Exception) {
-      android.util.Log.e("BroBackground", "MediaPlayer setup failed — falling back to on-device voice", e)
-      cleanup()
-      speakSystemTts(text, onDone)
+      remoteLog("ExoPlayer setup failed — falling back to on-device voice", e)
+      fallBackToSystemTts()
     }
-  }
+  } }
 
   private fun speakSystemTts(text: String, onDone: (() -> Unit)?) {
     if (!ttsReady) { onDone?.invoke(); return }
@@ -683,6 +861,12 @@ class BroBackgroundService : Service() {
     })
     tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
   }
+
+  /** An all-zero PCM16 buffer of the same byte length a real chunk of `sampleCount` samples would
+   *  be — sent to Deepgram in place of real audio while ttsMuted, purely to keep bytes flowing so
+   *  Deepgram's own no-data timeout never trips (see startContinuousListening's own comment). A
+   *  silent sample is just 0, so this skips toPcm16ByteString's per-sample encoding entirely. */
+  private fun silencePcm16(sampleCount: Int): okio.ByteString = ByteArray(sampleCount * 2).toByteString()
 
   /** SharedMicInput hands out raw PCM16 samples as ShortArray (shared with WakeWordDetector's own
    *  consumption) — /stt wants little-endian PCM16 bytes over the wire, same layout AudioRecord's

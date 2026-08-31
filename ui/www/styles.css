@@ -198,8 +198,10 @@ button, input {
   flex-shrink: 0;
 }
 
-/* TEMP — see index.html's own comment on #proximityBadge. */
-.proximity-badge {
+/* TEMP — see index.html's own comment on #proximityBadge. Three separate pills instead of one
+   crowded line — state+ILD, L, and R each get their own bubble so the numbers are readable at a
+   glance while testing, not just present. */
+.proximity-badge-group {
   position: fixed;
   top: calc(env(safe-area-inset-top, 24px) + 8px);
   left: 50%;
@@ -207,23 +209,39 @@ button, input {
   z-index: 50;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+.proximity-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 6px 14px;
   border-radius: 999px;
   font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #fff;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-variant-numeric: tabular-nums;
   transition: background-color 120ms ease-out;
 }
-.proximity-badge.proximity-far {
+.proximity-pill-state {
+  transition: background-color 120ms ease-out;
+}
+.proximity-badge-group.proximity-far .proximity-pill-state {
   background: #6b7280; /* neutral gray — far/idle */
 }
-.proximity-badge.proximity-near {
+.proximity-badge-group.proximity-near .proximity-pill-state {
   background: #16a34a; /* green — near, gate open */
 }
 #proximityDb {
-  font-variant-numeric: tabular-nums;
   opacity: 0.85;
+}
+.proximity-pill-l,
+.proximity-pill-r {
+  background: #1f2937; /* dark neutral — these are raw per-mic readouts, not a near/far verdict */
+}
+.proximity-pill-label {
+  opacity: 0.6;
+  font-weight: 700;
 }
 
 .stage {

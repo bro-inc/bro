@@ -254,7 +254,7 @@ httpServer.on("request", (req, res) => {
         diagLog(`[diag] /tts: queued-before-fish-call=${tFishCallStart - reqRecvAt}ms · fish-call-to-headers=${tFishHeaders - tFishCallStart}ms (Fish Audio's own time-to-first-response) · status=${fishRes.status}`);
         if (!fishRes.ok) {
           const errText = await fishRes.text().catch(() => "");
-          console.error(`[tts] Fish Audio error ${fishRes.status}: ${errText}`);
+          diagLog(`[tts] Fish Audio error ${fishRes.status}: ${errText}`);
           res.writeHead(fishRes.status, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: errText || `Fish Audio returned ${fishRes.status}` }));
           return;
@@ -281,7 +281,20 @@ httpServer.on("request", (req, res) => {
         diagLog(`[diag] /tts: done, total server-side time=${Date.now() - reqRecvAt}ms, ${bytesStreamed} bytes streamed`);
       })
       .catch((e) => {
-        console.error("[tts] error:", e);
+        diagLog(`[tts] error: ${e.message ?? e}`);
+        // Confirmed directly as a real crash, live: this used to call res.writeHead(500, ...)
+        // unconditionally, assuming a failure always meant nothing had been sent yet. Not true —
+        // a network blip (ETIMEDOUT) mid-stream, AFTER the 200 header and some real audio bytes
+        // already went out above, lands here too, and calling writeHead() a second time throws
+        // ERR_HTTP_HEADERS_SENT synchronously, inside a .catch() handler with nothing above it to
+        // catch THAT — an unhandled exception that took the whole process down, not just this one
+        // request. Headers already sent -> nothing left to do but end the (now-broken) stream;
+        // the client's own /tts failure handling (fall back to on-device TTS) covers it from
+        // there, same as any other /tts failure.
+        if (res.headersSent) {
+          res.end();
+          return;
+        }
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(e.message ?? e) }));
       });
@@ -347,7 +360,7 @@ httpServer.on("request", (req, res) => {
           diagLog(`[diag] /chat-test: cancelled — superseded by more speech before the LLM call finished`);
           return; // expected, not a real error — client is already gone, nothing to respond to
         }
-        console.error("[chat-test] error:", e);
+        diagLog(`[chat-test] error: ${e.message ?? e}`);
         if (res.writableEnded || res.destroyed) return;
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(e.message ?? e) }));
@@ -390,9 +403,37 @@ httpServer.on("upgrade", (req, socket, head) => {
 // "main_reply"/"main_reply_error"; any tasks it started report their own completion independently,
 // whenever they're actually done, via bridge.js's taskFinished (task_done/task_error, tagged by
 // taskId) — not from here.
+// user_message replies (main_reply/main_reply_error) that couldn't be delivered because no socket
+// was open for this user at the exact moment mainAgentTurn resolved — confirmed directly as a
+// real, reproducible bug: the old code just dropped the reply silently (current?.readyState ===
+// OPEN gated the send with no fallback, no log), even though bridge.js's OWN request()/pending
+// mechanism already documents surviving exactly this — "any request already in flight when the
+// old socket dropped stays pending until a new one for that same userId answers it." The
+// user_message/main_reply path was reimplemented separately here and never got that guarantee.
+// Flushed the instant a fresh connection sets up for this userId, below.
+const pendingReplies = new Map(); // userId -> array of already-JSON.stringify'd reply payloads
+
+function sendOrQueueReply(userId, payload) {
+  const current = getSocket(userId);
+  if (current?.readyState === WebSocket.OPEN) {
+    current.send(JSON.stringify(payload));
+    return;
+  }
+  diagLog(`[server] no live socket for ${userId} — queuing ${payload.type} (id=${payload.id}) for delivery on reconnect`);
+  if (!pendingReplies.has(userId)) pendingReplies.set(userId, []);
+  pendingReplies.get(userId).push(payload);
+}
+
 bridgeWss.on("connection", (ws, userId) => {
-  console.log(`[server] app connected (${userId})`);
+  diagLog(`[server] app connected (${userId})`);
   setSocket(userId, ws); // installs bridge.js's own message listener, filtered to its pending request ids
+
+  const queued = pendingReplies.get(userId);
+  if (queued?.length) {
+    diagLog(`[server] delivering ${queued.length} queued repl${queued.length === 1 ? "y" : "ies"} to ${userId} now that it's reconnected`);
+    for (const payload of queued) ws.send(JSON.stringify(payload));
+    pendingReplies.delete(userId);
+  }
 
   // One AbortController per in-flight "user_message" call, keyed by the client-generated id —
   // ui/conversation keeps listening speculatively through mainAgentTurn (same trick /chat-test's
@@ -445,23 +486,21 @@ bridgeWss.on("connection", (ws, userId) => {
     mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal)
       .then(({ reply, taskIds, openItemPending }) => {
         inFlight.delete(msg.id);
-        const current = getSocket(userId);
-        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "main_reply", id: msg.id, reply, taskIds, openItemPending }));
+        sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending });
       })
       .catch((e) => {
         inFlight.delete(msg.id);
         if (controller.signal.aborted) return; // cancelled — superseded by more speech, not a real error, nothing to reply to
-        const current = getSocket(userId);
-        if (current?.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: "main_reply_error", id: msg.id, error: String(e.message ?? e) }));
+        sendOrQueueReply(userId, { type: "main_reply_error", id: msg.id, error: String(e.message ?? e) });
       });
   });
 
-  ws.on("close", () => console.log(`[server] app disconnected (${userId})`));
+  ws.on("close", () => diagLog(`[server] app disconnected (${userId})`));
 });
 
 sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
-  console.log(`[stt] connection opened (${userId})`);
-  clientWs.on("close", () => console.log(`[stt] connection closed (${userId})`));
+  diagLog(`[stt] connection opened (${userId})`);
+  clientWs.on("close", () => diagLog(`[stt] connection closed (${userId})`));
 
   const key = process.env.DEEPGRAM_API_KEY;
   if (!key) {
@@ -493,7 +532,7 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   if (sampleRate) dgUrl += `&sample_rate=${encodeURIComponent(sampleRate)}`;
   const dgWs = new WebSocket(dgUrl, { headers: { Authorization: `Token ${key}` } });
 
-  dgWs.on("open", () => console.log(`[stt] deepgram connected (${userId})`));
+  dgWs.on("open", () => diagLog(`[stt] deepgram connected (${userId})`));
   // Deepgram always sends JSON text frames here, but the `ws` library hands every incoming
   // message to this callback as a Buffer regardless of the frame's original text/binary bit —
   // and clientWs.send(buffer) infers BINARY framing from the argument being a Buffer, silently
@@ -502,19 +541,29 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // visible symptom — transcripts just never arrive, no error anywhere. Forwarding as
   // data.toString() forces clientWs.send() down its string branch instead, preserving text framing.
   dgWs.on("message", (data) => {
-    console.log(`[stt] deepgram raw: ${data.toString().slice(0, 300)}`); // TEMP DEBUG
+    diagLog(`[stt] deepgram raw: ${data.toString().slice(0, 300)}`); // TEMP DEBUG
     clientWs.readyState === WebSocket.OPEN && clientWs.send(data.toString());
   });
   dgWs.on("error", (e) => {
-    console.error(`[stt] deepgram error (${userId})`, e.message ?? e);
+    diagLog(`[stt] deepgram error (${userId}): ${e.message ?? e}`);
     clientWs.readyState === WebSocket.OPEN && clientWs.send(JSON.stringify({ type: "error", error: String(e.message ?? e) }));
   });
   dgWs.on("close", (code) => {
-    console.log(`[stt] deepgram closed (${userId}, code=${code})`);
+    diagLog(`[stt] deepgram closed (${userId}, code=${code})`);
     clientWs.readyState === WebSocket.OPEN && clientWs.close();
   });
 
-  clientWs.on("message", (chunk) => dgWs.readyState === WebSocket.OPEN && dgWs.send(chunk));
+  // isBinary distinguishes real PCM audio (forward as-is) from a client-sent JSON control frame
+  // like {"type":"KeepAlive"} (BroBackgroundService.kt's own startSttKeepAlive) — confirmed as a
+  // real bug: blindly forwarding `chunk` (always a Buffer, per the `ws` library, regardless of the
+  // frame's original text/binary bit) sent KeepAlive down to Deepgram AS BINARY, the exact same
+  // Buffer-coercion issue already fixed in the opposite direction above (dgWs.on("message")) —
+  // Deepgram would have read those ~26 bytes as raw PCM audio, not the recognized KeepAlive
+  // control message, silently defeating the whole point of sending it.
+  clientWs.on("message", (chunk, isBinary) => {
+    if (dgWs.readyState !== WebSocket.OPEN) return;
+    dgWs.send(isBinary ? chunk : chunk.toString());
+  });
   clientWs.on("close", () => dgWs.close());
 });
 

@@ -136,24 +136,26 @@ object SharedMicInput {
 object ProximityGate {
   private const val TAG = "ProximityGate"
 
-  // Signed ILD at/above this counts as NEAR — NOT abs(ILD). Confirmed live: talking to the phone
-  // normally reliably produces positive ILD (channel 0 louder), while ambient/room noise here
-  // lands mostly negative (channel 1 louder) — that's just this device's mic layout for how the
-  // phone is actually held, not a proximity signal in that direction. Using abs() was catching
-  // negative-signed room noise as false NEARs; signed-only rejects that whole class for free.
-  // Chosen off one real close/far test (StereoProximityTest, see git history): close-talking
-  // averaged ~5dB, peaking 10-11dB; far-talking sat much tighter around 2-3dB. 4dB sits between
-  // those — the exact right value is a live-tuning question, that's what this constant is for.
-  private const val NEAR_THRESHOLD_DB = 4.0
+  // Signed ILD at/above this counts as NEAR — NOT abs(ILD). Only the bottom mic (channel 0/"L" in
+  // dbL - dbR — confirmed directly, live, talking normally reliably reads positive here) being
+  // louder counts; the top mic reading louder never does, regardless of magnitude. 9dB raised well
+  // above the original 4dB — chosen live, off the proximityBadge's L/R pills, to require a much
+  // more decisive close-talking signal than the original threshold's "closer to the far side"
+  // framing did.
+  private const val NEAR_THRESHOLD_DB = 9.0
   // Hysteresis — once NEAR, only drop back to FAR when signed ILD falls below this LOWER bar.
   // Without a gap between the near/far thresholds, a value hovering right at the boundary would
   // flap state on every single window, which is worse than useless for anything downstream that
-  // reacts to the transition (e.g. "gate just opened").
-  private const val FAR_THRESHOLD_DB = 2.5
+  // reacts to the transition (e.g. "gate just opened"). Scaled up with NEAR_THRESHOLD_DB, same
+  // proportional gap as the original 4.0/2.5 pair.
+  private const val FAR_THRESHOLD_DB = 6.0
   // Rolling average window (in chunks — each chunk is READ_CHUNK_FRAMES=1280 frames, 80ms @
   // 16kHz) — smooths out the real per-chunk jitter StereoProximityTest showed even within one
   // "phase" (e.g. bouncing between +2dB and +11dB while still clearly in the close phase).
-  private const val SMOOTHING_WINDOW = 6 // ~480ms
+  // TEMP EXPERIMENT: set to 1 (no averaging — each chunk's own raw ILD decides NEAR/FAR
+  // immediately) to see whether the ~480ms smoothing delay is still needed at all, or whether it
+  // was only masking a since-fixed problem. Revert to 6 if false-NEAR chatter comes back.
+  private const val SMOOTHING_WINDOW = 1 // was 6 (~480ms)
   // Confirmed directly as a real bug, live: the moment SharedMicInput's AudioRecord actually
   // starts, the first ~1s of chunks can carry handling noise (picking the phone up, a screen
   // tap) or just buffer-priming artifacts, easily reading as a false NEAR — which, wired straight
@@ -161,23 +163,25 @@ object ProximityGate {
   // before the person had said anything at all. No transitions are reported at all until this
   // much real time has passed since the very first chunk.
   private const val WARMUP_MS = 2_000L
-  // Confirmed directly as a real bug, live: BroBackgroundService checks ProximityGate.isNear at
-  // the moment each Deepgram STT message ARRIVES, not when the words it contains were actually
-  // SPOKEN — Deepgram's own finalization lag means a message for something said while genuinely
-  // near can land after the phone's already been pulled away, reading as far and getting the
-  // words dropped even though they were near when they happened. isNearOrRecent (below) is the
-  // fix: a trailing grace window off the last moment isNear was actually true, not the
-  // instantaneous reading — long enough to cover ordinary STT latency without being so long it
-  // starts letting genuinely-far speech through.
+  // isNearOrRecent used to gate whether an already-arrived Deepgram transcript counted (Deepgram's
+  // own finalization lag meant a message for something said while genuinely near could land after
+  // the phone had already been pulled away). That usage is gone — BroBackgroundService now gates
+  // the AUDIO Deepgram receives, at capture time, not its output after the fact (see
+  // startContinuousListening's own comment for why). isNearOrRecent's job now is trailing cover on
+  // that send-time gate: a real sentence has brief low-signal gaps between words/clauses where ILD
+  // legitimately reads FAR for a beat without the person having actually stopped talking — without
+  // this grace window, those gaps would each get zeroed out and sent to Deepgram as silence,
+  // clipping the tail of a still-continuing thought. 1000ms is long enough to ride out an ordinary
+  // mid-sentence pause without holding the gate open long enough to leak much genuinely-far speech.
   private const val NEAR_GRACE_MS = 1_000L
   // Confirmed directly, live: the ILD-based check above (magnitude of dbL - dbR) gets unstable,
   // not just noisy, when both channels are near the noise floor — two near-silent channels can
   // easily swing a *relative* dB difference past NEAR_THRESHOLD_DB on sample noise alone, with
-  // neither channel carrying any real signal. That reads as a false NEAR at low volume, distinct
-  // from the far-talking case (which is quieter than close-talking, but still a real voice signal
-  // well above this floor). Gate: at least one channel's raw dBFS must clear this bar before ILD
-  // is trusted at all; below it, force FAR regardless of what the ILD math says. -40dBFS is a
-  // starting point — same hand-tuning-in-progress status as the two thresholds above.
+  // neither channel carrying any real signal (confirmed on real logs: constant NEAR/FAR chatter
+  // while both channels sat at -65 to -70dBFS the whole time — that's silence, not sound). Gate:
+  // at least one channel's raw dBFS must clear this bar before ILD is trusted at all; below it,
+  // force FAR regardless of what the ILD math says. -40dBFS is a starting point — same hand-
+  // tuning-in-progress status as the two thresholds above.
   private const val MIN_SIGNAL_DBFS = -40.0
 
   @Volatile var isNear: Boolean = false
@@ -193,6 +197,12 @@ object ProximityGate {
     get() = System.currentTimeMillis() - lastNearAtMs <= NEAR_GRACE_MS
 
   private val recentIld = ArrayDeque<Double>()
+  // Same smoothing as recentIld, applied to the two raw per-mic readings themselves — without
+  // this, the badge's L/R pills jump every single ~80ms chunk (confirmed directly, live: too fast
+  // to actually read), even though ILD right next to them already looks calm from its own
+  // averaging. Same SMOOTHING_WINDOW so all three numbers reflect the same ~480ms of audio.
+  private val recentDbL = ArrayDeque<Double>()
+  private val recentDbR = ArrayDeque<Double>()
   var onStateChanged: ((near: Boolean, ildDb: Double) -> Unit)? = null
   private var startedAtMs: Long = 0L
 
@@ -219,6 +229,13 @@ object ProximityGate {
     val rmsR = sqrt(sumSqR / frames)
     val dbL = if (rmsL > 0) 20 * log10(rmsL / 32767.0) else -96.0
     val dbR = if (rmsR > 0) 20 * log10(rmsR / 32767.0) else -96.0
+
+    recentDbL.addLast(dbL)
+    while (recentDbL.size > SMOOTHING_WINDOW) recentDbL.removeFirst()
+    recentDbR.addLast(dbR)
+    while (recentDbR.size > SMOOTHING_WINDOW) recentDbR.removeFirst()
+    val smoothedDbL = recentDbL.average()
+    val smoothedDbR = recentDbR.average()
     val ild = dbL - dbR
 
     recentIld.addLast(ild)
@@ -253,7 +270,7 @@ object ProximityGate {
     // false when there's no live JS listener) — never queued/cached the way a real wallet
     // request is, this is just a live dial, not something that needs to survive being missed.
     if (chunksProcessed % 2 == 0) {
-      val payload = JSONObject().put("near", nowNear).put("ildDb", smoothed)
+      val payload = JSONObject().put("near", nowNear).put("ildDb", smoothed).put("dbL", smoothedDbL).put("dbR", smoothedDbR)
       BroBackgroundPlugin.forwardRaw("proximity", payload.toString())
     }
   }

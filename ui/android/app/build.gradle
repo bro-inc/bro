@@ -49,6 +49,13 @@ dependencies {
     // (OnnxRuntimeBindings) and ui/conversation's onnxruntime-web harness — kept in lockstep so
     // all three run the identical pipeline.
     implementation "com.microsoft.onnxruntime:onnxruntime-android:1.19.2"
+    // TTS playback (see TtsDataSource.kt/fetchAndPlayFishTts): MediaPlayer can't safely play a
+    // POST response as bytes arrive (no real streaming-from-network mode, confirmed directly as a
+    // real deadlock risk when faked with a pipe) — ExoPlayer is Android's actual answer to what
+    // the web client gets for free from MediaSource/SourceBuffer: progressive playback of a
+    // network response with no need to know its length or read it all first.
+    implementation "androidx.media3:media3-exoplayer:1.4.1"
+    implementation "androidx.media3:media3-datasource:1.4.1"
 }
 
 apply from: 'capacitor.build.gradle'

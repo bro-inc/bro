@@ -120,15 +120,27 @@ function enterApp(sessionToken) {
   currentSessionToken = sessionToken;
   loginScreen.classList.add("hidden");
   mainScreen.classList.remove("hidden");
-  connectBridge(sessionToken);
   checkPendingBackgroundRequest();
-  // Arms hands-free activation for the whole session — no native impl on Android yet, so this
-  // just silently no-ops there (see the WakeWord registerPlugin comment above). token/apiBase are
-  // captured natively for reuse on every future trigger, not just this call — see
-  // WakeWordPlugin.swift.
+  // Arms hands-free activation for the whole session — on Android this starts
+  // BroBackgroundService (see WakeWordPlugin.kt/BroBackgroundService.kt), which owns its OWN
+  // native /bridge connection for as long as the session runs. connectBridge() below is
+  // deliberately NOT also called unconditionally here anymore — confirmed directly as a real bug:
+  // this app's own JS-level socket and BroBackgroundService's native one both connecting for the
+  // same userId at launch silently double-registers it server-side (bridge.js's `sockets` map is
+  // one slot per user, last (re)connected wins), so a reply meant for whichever one ISN'T
+  // currently occupying that slot just vanishes — no error, no log, indistinguishable from the
+  // background service simply never getting an answer. Only fall back to this socket if the
+  // native background path genuinely isn't available (a real runtime failure, e.g. the
+  // foreground-service start itself got rejected, or no native impl on this platform yet) — same
+  // fallback shape startTask()'s own BroBackground.start().catch() already uses for the same
+  // reason. token/apiBase are captured natively for reuse on every future trigger, not just this
+  // call — see WakeWordPlugin.swift.
   WakeWord.start({ token: sessionToken, apiBase: API_BASE })
     .then(() => remoteLog('[wakeword] detector armed'))
-    .catch((e) => remoteLog(`[wakeword] unavailable: ${e}`));
+    .catch((e) => {
+      remoteLog(`[wakeword] unavailable, staying on direct socket: ${e}`);
+      connectBridge(sessionToken);
+    });
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -1161,12 +1173,21 @@ WakeWord.addListener('wake', ({ score }) => {
 const proximityBadge = document.getElementById('proximityBadge');
 const proximityState = document.getElementById('proximityState');
 const proximityDb = document.getElementById('proximityDb');
-BroBackground.addListener('proximity', ({ near, ildDb }) => {
+const proximityL = document.getElementById('proximityL');
+const proximityR = document.getElementById('proximityR');
+// dbL/dbR — per-mic dBFS (bottom/top, whichever is actually channel 0/1 on this device — see
+// SharedMicInput.kt's own comment), smoothed the same ~480ms as ildDb before this ever arrives —
+// added alongside the existing ILD readout so an absolute-volume-only hypothesis (e.g. "just gate
+// on the bottom mic being loud enough, skip the ratio entirely") can be eyeballed live against the
+// same real audio, not just reasoned about.
+BroBackground.addListener('proximity', ({ near, ildDb, dbL, dbR }) => {
   if (!proximityBadge) return;
   proximityBadge.classList.toggle('proximity-near', near);
   proximityBadge.classList.toggle('proximity-far', !near);
   proximityState.textContent = near ? 'NEAR' : 'FAR';
   proximityDb.textContent = `${ildDb >= 0 ? '+' : ''}${ildDb.toFixed(1)}dB`;
+  if (proximityL && typeof dbL === 'number') proximityL.textContent = `${dbL.toFixed(1)}dB`;
+  if (proximityR && typeof dbR === 'number') proximityR.textContent = `${dbR.toFixed(1)}dB`;
 });
 
 // Live transcript for the proximity-gated conversation loop (BroBackgroundService.kt's own

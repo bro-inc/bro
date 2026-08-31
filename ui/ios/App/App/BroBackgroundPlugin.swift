@@ -20,6 +20,7 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
     CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "reply", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "consumePendingRequest", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "log", returnType: CAPPluginReturnPromise),
   ]
 
   private static weak var current: BroBackgroundPlugin?
@@ -84,5 +85,15 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
       "type": pending.type,
       "payload": pending.payload,
     ])
+  }
+
+  /// TEMP DEBUG: WKWebView's console.log never reaches Xcode's console (same reason app.js's
+  /// remoteLog() forwards to server.js's /log instead) — but Swift's own print() does, since
+  /// Xcode is attached directly to this process. app.js calls this from typeBubble() so every bit
+  /// of text the assistant ever shows the user (question / confirmation / final result) also
+  /// lands here, readable straight from Xcode's console during a debug run.
+  @objc func log(_ call: CAPPluginCall) {
+    print("[Bro says] \(call.getString("message") ?? "")")
+    call.resolve()
   }
 }

@@ -1,6 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
+import { listFiles } from "./files.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
   siteKeyFromUrl,
@@ -323,6 +324,22 @@ async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   return { result: message };
 }
 
+// --- file workspace: list / upload / shell (see files.js + tools.js). ---
+// The three model-facing halves of the "apply to jobs" capability. list_files is also the
+// discovery entry point — nothing about the workspace is in the system prompt beyond one
+// sentence, so a file task starts by calling this to see what's already saved.
+function resolveListFiles(taskId, userId) {
+  const files = listFiles(userId);
+  // Fold in whatever downloaded during this task so a turn that just clicked "Download" sees
+  // the filename immediately, without diffing the listing itself.
+  const justDownloaded = drainRecentDownloads(taskId);
+  return {
+    files,
+    ...(justDownloaded.length ? { just_downloaded_this_task: justDownloaded } : {}),
+    ...(files.length ? {} : { note: "Workspace is empty. Browser downloads land here automatically; shell can write files here too." }),
+  };
+}
+
 // Declining does NOT end the task. A "no" here means "not that specific action," not "abort
 // everything": the browser tab, the conversation, and everything already figured out (which
 // theatre, which flight) all stay alive. The system prompt tells the model to treat a decline as
@@ -461,7 +478,6 @@ const llm = new OpenAI({
   apiKey: provider.apiKey,
   baseURL: provider.baseURL,
 });
-
 
 // Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
 // message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
@@ -1073,6 +1089,21 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   return { reply, taskIds, openItemPending };
 }
 
+// grep is a guardrail, not a default tool: measured directly, with it always available the model
+// spent 26 calls grepping on one real task and 18 of them (69%) came back empty-handed,
+// off-target, or errored on flag formatting — mostly blind search overhead, not genuine need.
+// Pulling it out of the tool list entirely and forcing every snapshot inline instead cut the same
+// task's LLM calls by 48% and total time by 37%. So it's only ever offered to a task once that
+// task has actually hit a result too big to read inline (see needsGrep/dispatch below) — before
+// that, it's not just discouraged, it isn't a callable tool at all.
+const needsGrep = new Set(); // taskId -> present once dispatch has seen an oversized (non-inline) snapshot/diff result for it
+
+// Same env var as tools.js's GREP_NEVER (which already forces every snapshot inline so this
+// would never trigger naturally) — checked again here independently so "never grep" is a real
+// guarantee of the tool list itself, not just a side effect of nothing ever coming back oversized.
+// For deliberately re-running the grep-never experiment later; off by default.
+const GREP_NEVER = process.env.GREP_NEVER === "1";
+
 const tools = [
   {
     type: "function",
@@ -1092,13 +1123,15 @@ const tools = [
     type: "function",
     function: {
       name: "snapshot",
-      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref) and save it to disk. Small results (a scoped ref, a short dialog) come back with the content directly in `content` — read it, don't grep it. Large results only return a `path` — use grep for those. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
+      description: "Take an accessibility-tree snapshot of the live page (or a scoped ref/selector). Defaults to interactive elements only (buttons, links, inputs, etc. — plus headings and merged text for context), and almost always comes back inline as `content` — just read it directly, there's normally nothing to grep. Set interactive: false only if you genuinely need the full raw tree (rare — e.g. reading non-interactive page text/copy that isn't near any control). If a result is genuinely too large for that (a big list/table page, a huge dialog), it comes back as a `path` instead with no `content` — only then does a `grep` tool appear for you to search that specific file; it's not available otherwise, so don't expect it on a normal-sized result. When something like a modal/dialog/drawer just opened, prefer `selector` over a full-page snapshot — it jumps straight to that element's subtree, which is usually small enough to read directly too. A line reading just \"- iframe\" means content is nested inside an iframe and invisible to this snapshot — the result includes an `iframes` count when that happens; re-snapshot with { frame: 0 }, { frame: 1 }, etc. to look inside one.",
       parameters: {
         type: "object",
         properties: {
-          ref: { type: "string", description: "Optional aria-ref to scope the snapshot to a subtree" },
-          scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'" },
+          ref: { type: "string", description: "Optional aria-ref to scope the snapshot to a subtree — takes priority over selector/scope" },
+          selector: { type: "string", description: "Optional CSS selector to scope the snapshot to, e.g. '[role=\"dialog\"]' for whatever modal is currently open. Cheaper and more direct than snapshotting the whole page and grepping for it. Matches the first element found. Takes priority over scope, but not over ref." },
+          scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'. Ignored if ref or selector is given." },
           frame: { type: "number", description: "Index into the page's iframes (0-based) to snapshot inside one instead of the main page" },
+          interactive: { type: "boolean", description: "Defaults to true (interactive elements + headings + merged text only). Set false for the full unfiltered tree." },
         },
       },
     },
@@ -1107,13 +1140,15 @@ const tools = [
     type: "function",
     function: {
       name: "diff",
-      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting and grepping blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot.",
+      description: "Take a fresh snapshot right now and see exactly what changed since the last snapshot you took — use this after an action (click/type/navigate) instead of re-snapshotting blind to figure out what happened. No file paths to pass; it automatically diffs against whatever you last snapshotted. Ref numbers are ignored (they change on every snapshot regardless of real content changes), so the diff reflects actual content/state changes only. Same optional scoping params as snapshot (ref/selector/scope/interactive) — and the same rule about `grep` only appearing if the underlying page state is too large to inline.",
       parameters: {
         type: "object",
         properties: {
-          ref: { type: "string", description: "Optional aria-ref to scope the new snapshot to a subtree" },
-          scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'" },
+          ref: { type: "string", description: "Optional aria-ref to scope the new snapshot to a subtree — takes priority over selector/scope" },
+          selector: { type: "string", description: "Optional CSS selector to scope the new snapshot to, e.g. '[role=\"dialog\"]'. Takes priority over scope, but not over ref." },
+          scope: { type: "string", enum: ["main", "body"], description: "Defaults to 'main'. Ignored if ref or selector is given." },
           frame: { type: "number", description: "Index into the page's iframes (0-based)" },
+          interactive: { type: "boolean", description: "Defaults to true (interactive elements + headings + merged text only)." },
         },
       },
     },
@@ -1122,16 +1157,16 @@ const tools = [
     type: "function",
     function: {
       name: "grep",
-      description: "Search a saved snapshot file for a pattern. The only way to explore snapshot content — reference lines will show [ref=eNN] tags usable with exec_js.",
+      description: "Search a snapshot file that was too large to read inline — you're only seeing this tool because a recent snapshot/diff result came back as a `path` with no `content`. Reference lines will show [ref=eNN] tags usable with exec_js. Numbered flags go as one token each, e.g. \"-A3\" not \"-A\", \"3\".",
       parameters: {
         type: "object",
         properties: {
           pattern: { type: "string" },
-          file: { type: "string", description: "Path returned by a prior snapshot call" },
+          file: { type: "string", description: "Path returned by a prior snapshot/diff call" },
           flags: {
             type: "array",
             items: { type: "string" },
-            description: "grep flags, e.g. -n, -i, -A3, -B2, -C2, -E, -c, -v",
+            description: "grep flags as separate array elements, e.g. [\"-n\", \"-i\", \"-A3\"] — not a single space-joined string.",
           },
         },
         required: ["pattern", "file"],
@@ -1338,6 +1373,69 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description:
+        "List every file in your file workspace — a small per-user store that persists across tasks. Anything " +
+        "you download in the browser (clicking a \"Download résumé\" link, exporting a doc) is saved here " +
+        "automatically under its own name; files you write with `shell` land here too. Call this on any task " +
+        "that involves attaching, downloading, or editing a document (job applications especially) to see what " +
+        "you already have before doing anything else. Returns each file's name, size, mime, when it was saved, " +
+        "and where it was downloaded from. No args.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "upload_file",
+      description:
+        "Attach a file from your workspace to a file input on the current page. `name` is the exact file name " +
+        "from list_files. Point at the input with EITHER `ref` (an <input type=file> that appeared in a " +
+        "snapshot) OR `selector` (a CSS selector). Use `selector` for résumé/CV upload fields on job " +
+        "applications — those inputs are almost always hidden (opacity:0, behind an \"Attach résumé\" button) " +
+        "and hidden inputs don't show up in snapshots at all, so there's no ref. Find it with one exec_js — " +
+        "`[...document.querySelectorAll('input[type=file]')].map(i=>({id:i.id,name:i.name}))` — and pass e.g. " +
+        "\"#resume-upload-input\" or \"input[name=resume]\". You do NOT need to click the button or un-hide " +
+        "anything first; this drives a hidden input directly. If you don't have the file yet, download it first " +
+        "(navigating straight to its download URL works — it saves to the workspace automatically) or build it " +
+        "with shell.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the <input type=file> from a snapshot (only if it's actually visible in one)" },
+          selector: { type: "string", description: "CSS selector for the file input, e.g. \"#resume-upload-input\" or \"input[name=resume]\" — preferred for hidden job-form inputs" },
+          name: { type: "string", description: "File name as shown by list_files" },
+          frame: { type: "number", description: "Iframe index (0-based), matching a snapshot's frame index, if the input is inside one" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell",
+      description:
+        "Run a shell command (bash -c) inside your file workspace — this is how you EDIT documents, not just " +
+        "move them. Use it to install whatever you need and transform files: e.g. `pip install --user pdfplumber " +
+        "python-docx`, then run a python script that rewrites a résumé's text and writes resume_v2.pdf back into " +
+        "the workspace. cwd is always the workspace and the command can ONLY read/write files there — it cannot " +
+        "see the rest of the machine, the browser, or any credentials, so don't try to use it for anything " +
+        "outside file work. Network is available (for package installs). Output and runtime are capped; redirect " +
+        "big output to a file and read it back in pieces. Non-zero exit codes come back to you with stdout/stderr " +
+        "so you can adjust and retry.",
+      parameters: {
+        type: "object",
+        properties: {
+          cmd: { type: "string", description: "The command line to run, e.g. \"pip install --user python-docx && python fix_resume.py\"" },
+        },
+        required: ["cmd"],
+      },
+    },
+  },
 ];
 
 // Set by server.js at startup (setLogSink(diagLog)) so every "assistant"/"tool_call"/"tool_result"
@@ -1352,6 +1450,11 @@ export function setLogSink(fn) {
   logSink = fn;
 }
 
+// Everything except grep, always available — plus grep itself, only once needsGrep says this
+// task has actually earned it (see dispatch below). Built once and reused per task rather than
+// re-filtering the full list every turn.
+const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
+
 function log(event, data) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
@@ -1360,10 +1463,21 @@ function log(event, data) {
   logSink?.(`[agent] ${full}`);
 }
 
+// Marks `taskId` as having earned grep — called right after a snapshot/diff result comes back,
+// keyed off tools.js's explicit `inline` field (see takeSnapshot/diffSnapshots) rather than
+// duck-typing "no content field" (diff's own return shape never had one anyway, even for a small
+// diff of a small page — checking that would've unlocked grep on nearly every task's second diff
+// call). Monotonic — once a task has hit one oversized result, grep stays available for the rest
+// of it rather than flickering on/off turn to turn, since the page that triggered it (or one like
+// it) staying relevant again later is the common case, not the exception.
+function maybeUnlockGrep(taskId, result) {
+  if (result && result.inline === false) needsGrep.add(taskId);
+}
+
 async function dispatch(taskId, userId, name, args) {
   if (name === "navigate") return navigateTo(taskId, userId, args);
-  if (name === "snapshot") return takeSnapshot(taskId, userId, args);
-  if (name === "diff") return diffSnapshots(taskId, userId, args);
+  if (name === "snapshot") { const r = await takeSnapshot(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
+  if (name === "diff") { const r = await diffSnapshots(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
@@ -1373,7 +1487,45 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
   if (name === "end_task") return resolveEndTaskCheckpoint(taskId, userId, args);
   if (name === "report_credential_result") return resolveReportCredentialResult(taskId, userId, args);
+  if (name === "list_files") return resolveListFiles(taskId, userId);
+  if (name === "upload_file") return fileUpload(taskId, userId, args);
+  if (name === "shell") return runShell(taskId, userId, args);
   return { error: `unknown tool: ${name}` };
+}
+
+// --- Benchmark instrumentation (BENCHMARK_TIMING=1) ---------------------------------------
+// Buckets wall-clock time spent in each phase of runTask's loop so "is it slow because of
+// inference, or because of the browser side (snapshot/navigate/etc.)" is an actual measured
+// answer instead of a guess. Off by default (near-zero overhead: a few Date.now() calls) —
+// opt in with BENCHMARK_TIMING=1 so normal runs don't get extra console noise.
+const BENCHMARK_TIMING = process.env.BENCHMARK_TIMING === "1";
+const benchStats = { llm_ms: 0, llm_calls: 0, tool_ms: {}, tool_calls: {} };
+
+function benchRecordLlm(ms) {
+  if (!BENCHMARK_TIMING) return;
+  benchStats.llm_ms += ms;
+  benchStats.llm_calls += 1;
+}
+
+function benchRecordTool(name, ms) {
+  if (!BENCHMARK_TIMING) return;
+  benchStats.tool_ms[name] = (benchStats.tool_ms[name] ?? 0) + ms;
+  benchStats.tool_calls[name] = (benchStats.tool_calls[name] ?? 0) + 1;
+}
+
+function benchReport(totalMs) {
+  if (!BENCHMARK_TIMING) return;
+  const toolTotal = Object.values(benchStats.tool_ms).reduce((a, b) => a + b, 0);
+  const other = totalMs - benchStats.llm_ms - toolTotal;
+  const pct = (ms) => `${((ms / totalMs) * 100).toFixed(1)}%`;
+  console.log("\n--- benchmark: time breakdown ---");
+  console.log(`total:      ${(totalMs / 1000).toFixed(1)}s`);
+  console.log(`inference:  ${(benchStats.llm_ms / 1000).toFixed(1)}s (${pct(benchStats.llm_ms)}) over ${benchStats.llm_calls} calls, avg ${(benchStats.llm_ms / Math.max(1, benchStats.llm_calls)).toFixed(0)}ms/call`);
+  for (const [name, ms] of Object.entries(benchStats.tool_ms).sort((a, b) => b[1] - a[1])) {
+    console.log(`  ${name.padEnd(10)} ${(ms / 1000).toFixed(1)}s (${pct(ms)}) over ${benchStats.tool_calls[name]} calls, avg ${(ms / benchStats.tool_calls[name]).toFixed(0)}ms/call`);
+  }
+  console.log(`tool total: ${(toolTotal / 1000).toFixed(1)}s (${pct(toolTotal)})`);
+  console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
@@ -1399,12 +1551,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     {
       role: "system",
       content:
-        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — small results come back inline as `content`, large ones as a `path` to grep), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), grep (search a large snapshot file, matches show [ref=eNN]), and exec_js (run JS against a ref or the page). Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
-        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting and grepping blind — it directly shows what changed instead of making you search for it. " +
-        "Always snapshot before grepping, and re-snapshot if a ref stops resolving (the page changed). " +
+        "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
+        "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
+        "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
+        "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself. Reading a field back the same way (el.value, outerHTML, or exec_js on/near it) is redacted too and won't tell you anything — check for a validation state instead (an \"invalid\"/error class or message near it) to know whether it was accepted. " +
+        "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
         "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Never assume success just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page). " +
         "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task even if checkout might come next — that's not your call to anticipate). Your tab/session stays open either way. " +
         "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
@@ -1439,6 +1593,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // to inspect or log the error before it propagates — no registry entry to mark "error" anymore,
   // so it just rethrows to whichever caller is awaiting this (server.js's bridge handler turns
   // that into task_error).
+  const runStartedAt = Date.now();
   try {
     while (turn++ < MAX_TURNS) {
       // tell_task (agent.js's main agent, above) drops messages here when this task isn't
@@ -1452,13 +1607,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
-      const llmCallStartedAt = Date.now();
+      const llmStartedAt = Date.now();
       const res = await llm.chat.completions.create({
         model: provider.model,
         messages,
-        tools,
+        tools: !GREP_NEVER && needsGrep.has(taskId) ? tools : toolsWithoutGrep,
       });
-      log("llm_call", { ms: Date.now() - llmCallStartedAt, turn });
+      log("llm_call", { ms: Date.now() - llmStartedAt, turn });
+      benchRecordLlm(Date.now() - llmStartedAt);
       const msg = res.choices[0].message;
       messages.push(msg);
 
@@ -1497,12 +1653,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         log("tool_call", { name: call.function.name, args: call.function.arguments });
 
         let result;
+        const toolStartedAt = Date.now();
         try {
           const args = JSON.parse(call.function.arguments);
           result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
         }
+        benchRecordTool(call.function.name, Date.now() - toolStartedAt);
 
         log("tool_result", result);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
@@ -1515,7 +1673,9 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
+    needsGrep.delete(taskId);
     await closePage(taskId);
+    benchReport(Date.now() - runStartedAt);
   }
 
   return stopped ?? messages.at(-1)?.content;

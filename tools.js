@@ -1,20 +1,21 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
+import path from "node:path";
 import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import Browserbase from "@browserbasehq/sdk";
+import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
 
 const execFileAsync = promisify(execFile);
 
 const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
-const MAX_BUFFER = 1024 * 1024; // 1MB
-
-// Gitignored (snapshots are local-disk scratch, not persisted beyond the running container),
-// so it never exists after a fresh deploy — Railway's filesystem is ephemeral per-deploy and
-// only ships what's in the repo. Created here at import time so it self-heals on every
-// startup instead of relying on someone creating it by hand inside the container again.
+// Not committed to git (.gitignore excludes snapshots/*.txt and there's no placeholder
+// file for the dir itself), so a fresh clone/deploy — e.g. Railway — has no snapshots/
+// folder on disk until something creates it. Do that here at import time rather than
+// assuming it already exists, or every write fails with ENOENT ("no file on device").
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+const MAX_BUFFER = 1024 * 1024; // 1MB
 
 const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
@@ -199,9 +200,29 @@ function redactCardValues(taskId, text) {
 // control back to the original tab) would otherwise leave the task pointed at a dead Page,
 // throwing "Target closed" on the next action instead of just continuing on the tab that's
 // actually still alive and now signed in.
-function trackPage(taskId, page, parent) {
+function trackPage(taskId, userId, page, parent) {
   pages.set(taskId, page);
-  page.on("popup", (popup) => trackPage(taskId, popup, page));
+  page.on("popup", (popup) => trackPage(taskId, userId, popup, page));
+  // A "click Download" on a résumé / job-portal page fires a real browser download. Save it
+  // straight into this user's file workspace under its suggested name (so `list_files` sees it
+  // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
+  // per tracked page — including OAuth/portal popups — so a download triggered from a popup
+  // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
+  // error, since nothing asked for it synchronously. Over a CDP-connected browser (Browserbase)
+  // `saveAs` streams the bytes back over the wire rather than reading a local path — slower for
+  // a big file but works the same.
+  page.on("download", async (download) => {
+    try {
+      const name = sanitizeDownloadName(download.suggestedFilename());
+      const dest = path.join(workspaceDir(userId), name);
+      await download.saveAs(dest);
+      registerFile(userId, name, { sourceUrl: download.url(), mime: guessMime(name) });
+      recentDownloads.set(taskId, [...(recentDownloads.get(taskId) ?? []), name]);
+      console.log(`[tools] download saved to workspace: ${name}`);
+    } catch (e) {
+      console.log(`[tools] download failed: ${e.message ?? e}`);
+    }
+  });
   if (parent) {
     page.on("close", () => {
       if (!parent.isClosed()) pages.set(taskId, parent);
@@ -214,8 +235,29 @@ function trackPage(taskId, page, parent) {
 // (which silently no-ops for a launchPersistentContext-based browser: those have no separate
 // Browser object at all, browser() returns null, so nothing was ever actually shutting down the
 // per-task Chrome process this way). Each branch knows exactly how it needs to be torn down —
-// this is that, kept per-task rather than guessed generically at close time.
+// this is that, kept per-task rather than guessed generically at close time. The Browserbase
+// branch's cleanup also does the REQUEST_RELEASE flush that used to live inline in closePage.
 const cleanups = new Map();
+
+// Downloads captured this task, in order — surfaced by agent.js's list_files result so a turn
+// that just clicked "Download" learns the filename without diffing the whole listing. Cleared
+// in closePage like the other per-task maps.
+const recentDownloads = new Map();
+
+export function drainRecentDownloads(taskId) {
+  const names = recentDownloads.get(taskId) ?? [];
+  recentDownloads.delete(taskId);
+  return names;
+}
+
+// A download's suggested filename is attacker-influenced (it can come from a Content-Disposition
+// header on a page the model was told to visit) — collapse it to a single safe path segment
+// before it's used to build a path. Keeps the extension so mime detection and the eventual
+// upload still work.
+function sanitizeDownloadName(suggested) {
+  const base = path.basename(String(suggested || "download")).replace(/[^A-Za-z0-9._-]/g, "_");
+  return base.replace(/^\.+/, "").slice(0, 120) || "download";
+}
 
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
@@ -256,7 +298,9 @@ async function resolvePage(taskId, userId) {
       headless: false,
       executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     });
-    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE });
+    // acceptDownloads so trackPage's page.on("download") handler actually receives the event and
+    // can save the file into the user's workspace.
+    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
     cleanups.set(taskId, async () => {
       await context.close().catch(() => {});
       await browser.close().catch(() => {});
@@ -269,7 +313,7 @@ async function resolvePage(taskId, userId) {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
       browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
-      timeout: 900, // seconds (15 min)
+      timeout: Number(process.env.BROWSERBASE_SESSION_TIMEOUT || 300), // seconds; defaults to 5 min
     });
     const browser = await chromium.connectOverCDP(session.connectUrl);
     context = browser.contexts()[0];
@@ -291,7 +335,7 @@ async function resolvePage(taskId, userId) {
   const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
-  trackPage(taskId, page);
+  trackPage(taskId, userId, page);
   return page;
 }
 
@@ -306,7 +350,11 @@ export async function closePage(taskId) {
   sensitiveValues.delete(taskId);
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
+  recentDownloads.delete(taskId);
   pages.delete(taskId);
+  // Each browser path registered its own teardown closure in resolvePage (the Browserbase one
+  // does the REQUEST_RELEASE flush before disconnecting; the launched-Chrome ones close the
+  // context + process). Run it exactly once.
   const cleanup = cleanups.get(taskId);
   cleanups.delete(taskId);
   await cleanup?.();
@@ -330,7 +378,17 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
     await page.goto(url, { waitUntil: "load", timeout });
     return { result: page.url() };
   } catch (e) {
-    return { error: String(e.message ?? e) };
+    const msg = String(e.message ?? e);
+    // Navigating straight to a file URL (a Google Docs `/export?format=docx`, a direct PDF
+    // link, any Content-Disposition: attachment endpoint) makes Chrome start a download
+    // instead of a page load, and Playwright rejects goto with "Download is starting". That's
+    // not a failure — trackPage's `page.on("download")` handler has already saved the file
+    // into the workspace by the time this returns. Report it as such so the model calls
+    // list_files next instead of retrying the navigation.
+    if (/Download is starting/i.test(msg)) {
+      return { result: "download started", note: "The URL was a file download, not a page — it's being saved to the workspace. Call list_files to confirm the filename." };
+    }
+    return { error: msg };
   }
 }
 
@@ -338,7 +396,161 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
 // compare against), but small results are also returned inline — no reason to force
 // a snapshot+grep round trip for a 3-line scoped dialog. ---
 
-const INLINE_THRESHOLD = 1500; // chars
+// GREP_NEVER=1 forces every snapshot/diff inline regardless of size, no matter how large —
+// a flag for deliberately re-running the grep-never experiment later (see agent.js, which uses
+// this same env var to keep grep out of the tool list unconditionally too, as a second guarantee
+// independent of this one). Confirmed directly that DeepSeek handles even a genuinely huge single
+// inline snapshot fine (105K prompt tokens, 4.5s, correct answer) — the real risk with this flag
+// isn't per-call size, it's that nothing ever gets dropped from `messages`, so a page that lands a
+// snapshot this big early in a long task keeps re-billing/re-processing it on every turn after.
+// Off by default for exactly that reason; on for testing.
+const GREP_NEVER = process.env.GREP_NEVER === "1";
+
+// 20000 chars (~5000 tokens) — was 1500, then 8000. Raised alongside the interactive-only filter
+// below (default on): a filtered snapshot of a normal page is small enough to just read inline
+// almost always now (confirmed directly: a DoorDash store page and its item-customization dialog
+// both landed around 13-15KB filtered, comfortably under this), removing the separate grep-hunt
+// round trip entirely for those cases — measured directly on a real task: with grep unavailable
+// and everything forced inline, the same DoorDash add-to-cart task ran in 42% fewer LLM calls and
+// 37% less total time than with grep in the loop, because most of grep's calls were blind search
+// overhead (18 of 26 in one logged run came back empty-handed, off-target, or errored) rather than
+// genuinely necessary. Grep is still here (see agent.js — it only becomes callable once a result
+// actually lands over this threshold) as the fallback for whatever's still too big: a big
+// list/table page, or a dialog with a very long topping/option list.
+const INLINE_THRESHOLD = GREP_NEVER ? Infinity : 20000; // chars
+
+// --- interactive-only filtering: keeps clickable/focusable elements (plus headings and merged
+// text for context) and drops everything else — decorative wrapper divs, images, and the
+// single-node-per-character junk some sites emit. Parses the indentation-based ariaSnapshot text
+// into a tree (2 spaces/level, "- " per node) rather than trying to regex-filter it line by line,
+// since deciding whether to keep a wrapper node depends on whether anything survives underneath
+// it.
+const INTERACTIVE_ROLES = new Set([
+  "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox",
+  "option", "menuitem", "menuitemcheckbox", "menuitemradio", "slider", "spinbutton", "switch",
+  "tab", "treeitem", "select",
+]);
+// Kept when they end up with at least one interactive descendant (or, for a few of these, their
+// own text) — these are the ones that give the model structure/context (a dialog's title, which
+// group a set of radios belongs to), not pure decoration.
+const STRUCTURAL_ROLES = new Set([
+  "dialog", "group", "list", "listitem", "radiogroup", "navigation", "banner", "main",
+  "contentinfo", "article", "region", "tablist", "tabpanel", "table", "row", "rowgroup", "cell",
+  "form", "heading",
+]);
+
+// An interactive-role node is only worth keeping on its own if it's something the model could
+// actually act on (has a ref — usable with exec_js/aria-ref) or at least identify (has a
+// non-empty accessible name). Confirmed directly against a real page: DoorDash renders its
+// "Prices set directly by the Merchant" disclaimer as one `<a>` PER CHARACTER, and none of them
+// get a ref from Playwright's ariaSnapshot at all — nameless, refless, unclickable through this
+// tool no matter what. Auto-keeping every "link"/"button" node regardless would keep 50+ pure-
+// noise lines per occurrence of this pattern; the actual character is already preserved via the
+// adjacent text-merge path, nothing is lost by dropping the wrapper itself.
+function hasUsefulIdentity(content) {
+  if (/\[ref=/.test(content)) return true;
+  const nameMatch = content.match(/"([^"]*)"/);
+  return !!(nameMatch && nameMatch[1].trim().length > 0);
+}
+
+function parseSnapshotLine(line) {
+  const indent = line.length - line.trimStart().length;
+  const body = line.trim().replace(/^- /, "");
+  const hasChildrenColon = body.endsWith(":");
+  const content = hasChildrenColon ? body.slice(0, -1) : body;
+  // role is the first bareword; everything else (quoted name, [ref=...], [attrs]) stays in
+  // `content` untouched so the original line can be reconstructed exactly on output.
+  const roleMatch = content.match(/^([a-zA-Z]+)/);
+  const role = roleMatch ? roleMatch[1] : "";
+  return { indent, content, role };
+}
+
+// Builds a tree from indentation, filters it, and reserializes — children are decided by actual
+// indentation depth, not by the trailing colon (some leaf lines, e.g. `text: "..."`, also end in
+// a colon-shaped `role: value` but never have indented children beneath them).
+export function filterInteractive(text) {
+  const rawLines = text.split("\n").filter((l) => l.trim().length > 0);
+  if (rawLines.length === 0) return text;
+
+  const root = { indent: -1, content: "", role: "", children: [] };
+  const stack = [root];
+  for (const line of rawLines) {
+    const node = { ...parseSnapshotLine(line), children: [] };
+    while (stack.length > 1 && stack.at(-1).indent >= node.indent) stack.pop();
+    stack.at(-1).children.push(node);
+    stack.push(node);
+  }
+
+  // Returns the filtered children of `node` (a flat array — a node that's dropped but has kept
+  // descendants gets unwrapped, its children spliced into the parent's list directly, so pruning
+  // one decorative `generic` layer never loses what's inside it).
+  function filterChildren(children) {
+    const out = [];
+    let textRun = []; // buffers consecutive dropped/text leaves to merge into one line
+    const flushText = () => {
+      if (textRun.length === 0) return;
+      const joined = textRun.join(" ").replace(/\s+/g, " ").trim();
+      if (joined) out.push({ role: "text", content: `text: ${JSON.stringify(joined)}`, children: [], indent: 0 });
+      textRun = [];
+    };
+
+    for (const child of children) {
+      if (child.role === "img") continue; // decorative — never carries interactivity
+      if (child.role === "iframe") {
+        // Always kept, even with nothing interactive found inside — this bare marker is how the
+        // model knows content exists inside a frame at all and to re-snapshot with { frame: N }
+        // (see the snapshot tool's own description). Dropping it when the iframe's own content
+        // has no interactive elements would silently hide that a frame is there.
+        flushText();
+        out.push({ ...child, children: filterChildren(child.children) });
+        continue;
+      }
+      if (child.role === "text") {
+        const m = child.content.match(/^text:\s*"?(.*?)"?$/s);
+        textRun.push(m ? m[1] : child.content);
+        continue;
+      }
+
+      const filteredKids = filterChildren(child.children);
+
+      if (INTERACTIVE_ROLES.has(child.role)) {
+        if (!hasUsefulIdentity(child.content) && filteredKids.length === 0) continue; // unclickable, unnamed, empty — see hasUsefulIdentity
+        flushText();
+        out.push({ ...child, children: filteredKids });
+        continue;
+      }
+      if (STRUCTURAL_ROLES.has(child.role)) {
+        if (filteredKids.length === 0) continue; // nothing interactive underneath — pure chrome
+        flushText();
+        out.push({ ...child, children: filteredKids });
+        continue;
+      }
+      // Everything else (generic, and any role not explicitly classified above) is a wrapper:
+      // unwrap it. 0 kept children and no name of its own -> drop entirely. Exactly 1 -> splice
+      // that child up in its place (skip the pointless single-child layer). 2+ -> keep the
+      // wrapper itself so the grouping (e.g. `[scrollable]`) is still visible, since collapsing
+      // multiple distinct things onto one line would lose which ones went together.
+      if (filteredKids.length === 0) continue;
+      flushText();
+      if (filteredKids.length === 1) out.push(filteredKids[0]);
+      else out.push({ ...child, children: filteredKids });
+    }
+    flushText();
+    return out;
+  }
+
+  function render(nodes, depth) {
+    const pad = "  ".repeat(depth);
+    return nodes.flatMap((n) => {
+      const hasKids = n.children.length > 0;
+      const line = `${pad}- ${n.content}${hasKids ? ":" : ""}`;
+      return hasKids ? [line, ...render(n.children, depth + 1)] : [line];
+    });
+  }
+
+  const filtered = filterChildren(root.children);
+  return render(filtered, 0).join("\n");
+}
 
 // Last snapshot path per task, so `diff` can compare "now" against "whatever was last
 // captured" without the model having to track and pass two file paths itself.
@@ -396,20 +608,41 @@ async function redactSnapshot(root, taskId, snap) {
   return redactCardValues(taskId, out);
 }
 
-export async function takeSnapshot(taskId, userId, { ref, scope = "main", frame } = {}) {
+// Strips per-element `- /url: ...` lines out of an ariaSnapshot. Confirmed directly against a
+// real site (DoorDash): its left-nav alone is ~24 links, and every one carries a base64
+// pagination/tracking cursor 300-400 chars long as its href — repeated in full on every single
+// snapshot for the life of the task, purely because ariaSnapshot's "ai" mode always includes it.
+// The model never reads these — it reaches any link's destination by clicking the ref (a real
+// navigation) or by constructing its own URL for `navigate`, never by parsing href text out of a
+// snapshot — so this is close to pure token cost with nothing lost by removing it.
+export function stripHrefLines(text) {
+  return text.replace(/^[ \t]*- \/url: .*\n?/gm, "");
+}
+
+export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame, interactive = true } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
+  // Priority: ref (a specific element already known) > selector (jump straight to e.g. the
+  // currently-open modal without a full-page snapshot+grep first) > scope (whole page).
   const locator = ref
     ? root.locator(`aria-ref=${ref}`)
-    : scope === "body"
-      ? root.locator("body")
-      : root.locator("main").first();
+    : selector
+      ? root.locator(selector).first()
+      : scope === "body"
+        ? root.locator("body")
+        : root.locator("main").first();
 
   const rawSnap = await locator.ariaSnapshot({ mode: "ai" }).catch(async () => {
-    if (ref || scope === "body") throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : "body"}`);
+    if (ref || selector || scope === "body") {
+      throw new Error(`Could not snapshot ${ref ? `ref ${ref}` : selector ? `selector "${selector}"` : "body"}`);
+    }
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
-  const snap = await redactSnapshot(root, taskId, rawSnap);
+  let snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
+  // Redaction/href-stripping run on the full tree first — filtering only restructures/prunes
+  // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
+  // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
+  if (interactive) snap = filterInteractive(snap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -421,7 +654,11 @@ export async function takeSnapshot(taskId, userId, { ref, scope = "main", frame 
   const iframes = frame === undefined ? await page.locator("iframe").count().catch(() => 0) : undefined;
 
   const base = { path, bytes: Buffer.byteLength(snap), lines: snap.split("\n").length, ...(iframes ? { iframes } : {}) };
-  return Buffer.byteLength(snap) < INLINE_THRESHOLD ? { ...base, content: snap } : base;
+  const inline = Buffer.byteLength(snap) < INLINE_THRESHOLD;
+  // `inline` is explicit (not just "does `content` exist") so agent.js can key the grep-unlock
+  // guardrail off it reliably from diffSnapshots too, whose own return shape (below) never
+  // includes `content` even when the underlying snapshot itself was small.
+  return { ...base, inline, ...(inline ? { content: snap } : {}) };
 }
 
 // --- diff: take a fresh snapshot right now and compare it against whatever snapshot
@@ -434,14 +671,14 @@ function stripRefs(text) {
   return text.replace(/\[ref=[a-z0-9]+\]/g, "[ref]");
 }
 
-export async function diffSnapshots(taskId, userId, { ref, scope, frame } = {}) {
+export async function diffSnapshots(taskId, userId, { ref, selector, scope, frame, interactive = true } = {}) {
   const prevPath = lastSnapshotPath.get(taskId);
   if (!prevPath) {
-    const first = await takeSnapshot(taskId, userId, { ref, scope, frame });
+    const first = await takeSnapshot(taskId, userId, { ref, selector, scope, frame, interactive });
     return { note: "No prior snapshot for this task yet — this snapshot is now the baseline for future diffs.", ...first };
   }
 
-  const after = await takeSnapshot(taskId, userId, { ref, scope, frame });
+  const after = await takeSnapshot(taskId, userId, { ref, selector, scope, frame, interactive });
   const newPath = after.path;
 
   try {
@@ -457,10 +694,10 @@ export async function diffSnapshots(taskId, userId, { ref, scope, frame } = {}) 
     ]);
     try {
       const { stdout } = await execFileAsync("diff", ["-u", tmpA, tmpB], { timeout: 5_000, maxBuffer: MAX_BUFFER });
-      return { stdout, return_code: 0, path: newPath }; // identical
+      return { stdout, return_code: 0, path: newPath, inline: after.inline }; // identical
     } catch (e) {
-      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1, path: newPath }; // has differences — normal, not an error
-      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1, path: newPath };
+      if (e.code === 1) return { stdout: e.stdout ?? "", return_code: 1, path: newPath, inline: after.inline }; // has differences — normal, not an error
+      return { stdout: "", stderr: `diff failed: ${e.message ?? e}`, return_code: e.code ?? 1, path: newPath, inline: after.inline };
     } finally {
       await Promise.all([fs.promises.unlink(tmpA).catch(() => {}), fs.promises.unlink(tmpB).catch(() => {})]);
     }
@@ -473,7 +710,28 @@ export async function diffSnapshots(taskId, userId, { ref, scope, frame } = {}) 
 
 const ALLOWED_FLAGS = new Set(["-n", "-i", "-A", "-B", "-C", "-E", "-c", "-v"]);
 
+// Tolerates two real, repeatedly-observed model mistakes instead of erroring on them: flags sent
+// as a single space-joined string ("-n -i") instead of an array, and a numbered flag split across
+// two array elements (["-A", "5"]) instead of one token (["-A5"]). Confirmed directly across
+// several logged runs that both shapes come from the model often enough to be worth absorbing
+// here rather than burning a round trip on `Flag not allowed: 5` every time.
+function normalizeGrepFlags(flags) {
+  const arr = typeof flags === "string" ? flags.split(/\s+/).filter(Boolean) : Array.isArray(flags) ? flags : [];
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const f = arr[i];
+    if ((f === "-A" || f === "-B" || f === "-C") && /^\d+$/.test(arr[i + 1] ?? "")) {
+      out.push(f + arr[i + 1]);
+      i++; // consumed the following bare number as this flag's argument
+    } else {
+      out.push(f);
+    }
+  }
+  return out;
+}
+
 export async function runGrep({ pattern, file, flags = [] }) {
+  flags = normalizeGrepFlags(flags);
   const badFlag = flags.find((f) => !ALLOWED_FLAGS.has(f.replace(/\d+$/, "")));
   if (badFlag) return { stdout: "", stderr: `Flag not allowed: ${badFlag}`, return_code: 2 };
 
@@ -664,5 +922,134 @@ export async function clickRef(taskId, userId, { ref, frame, timeout = 5000 } = 
     return { result: "clicked" };
   } catch (e) {
     return { error: String(e.message ?? e) };
+  }
+}
+
+// --- upload: attach a file from this user's workspace to a file input on the page. ---
+// Two ways to point at the input:
+//   - `ref` — an <input type="file"> that showed up in a snapshot.
+//   - `selector` — a CSS selector (e.g. "#resume-upload-input", "input[name=resume]"). This is
+//     the one that actually matters for job applications: their file inputs are almost always
+//     `opacity:0; tabindex=-1` behind a styled "Attach résumé" button, and an invisible input
+//     never appears in the accessibility snapshot at all, so there's no ref to grab (confirmed
+//     directly against Lever). Find the input with a one-line `exec_js`
+//     (`[...document.querySelectorAll('input[type=file]')].map(i => ({id:i.id, name:i.name}))`)
+//     and pass its id/name here. Playwright's setInputFiles drives a hidden input fine — it does
+//     not require visibility — so nothing has to be un-hidden or clicked first.
+// `name` is a plain filename in the workspace (getFilePath throws a clear, listing-included
+// error if it's missing).
+export async function fileUpload(taskId, userId, { ref, name, selector, frame, timeout = 10000 } = {}) {
+  const page = await resolvePage(taskId, userId);
+  const root = resolveRoot(page, frame);
+  if (!ref && !selector) return { error: "Pass either `ref` (from a snapshot) or `selector` (a CSS selector for the file input)." };
+  let filePath;
+  try {
+    filePath = getFilePath(userId, name);
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+  try {
+    const locator = selector ? root.locator(selector) : root.locator(`aria-ref=${ref}`);
+    await locator.setInputFiles(filePath, { timeout });
+    return { result: `attached ${path.basename(filePath)}` };
+  } catch (e) {
+    const msg = String(e.message ?? e);
+    // The classic case: the model passed the ref of the visible "Attach" button, not the input.
+    const hint = /not an HTMLInputElement/i.test(msg)
+      ? " — that ref isn't the file input itself. The input is a separate, usually hidden <input type=file>; find its id/name via exec_js and pass it as `selector`."
+      : "";
+    return { error: msg + hint };
+  }
+}
+
+// --- shell: arbitrary commands, but jailed to this user's file workspace. ---
+// This deliberately reintroduces general command execution, which the rest of this codebase
+// avoids on purpose (grep is the only way to explore scraped page content — no general bash, to
+// limit blast radius from prompt injection). The use case that justifies it: editing a real
+// résumé means `pip install pdfplumber`, run a python script, write the new PDF back — an
+// open-ended toolchain no fixed set of tools covers. The blast radius is contained instead of
+// avoided:
+//   - cwd is the user's workspace; nothing else is passed as a relative anchor.
+//   - the child env is rebuilt from scratch — only PATH/LANG/LC_ALL survive from the parent,
+//     plus HOME and TMPDIR pointed back inside the workspace. WALLET_MASTER_KEY, every *_API_KEY,
+//     SESSION_SECRET, the Browserbase creds — none of it is visible to the child.
+//   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies reading file
+//     *contents* and all writes under the user's home directory EXCEPT the workspace subtree
+//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browserbase/,
+//     the source tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable
+//     so python/node/java actually run. Network is allowed (pip needs it).
+//   - the deny is `file-read-data`, NOT `file-read*`: path metadata / `realpath()` stays allowed
+//     everywhere. Confirmed directly (a live CSE 331 homework run): denying `file-read*` broke
+//     `java` outright — the JVM classloader `realpath()`s each classpath entry, and the
+//     workspace's own ancestor dirs (`~/projects/...`, `data/files/`) sit under $HOME but outside
+//     the re-allowed workspace subpath, so the stat was denied and no app class would load
+//     (`javac` writes without canonicalizing, so it worked, which made it look like a classpath
+//     bug). `file-read-data` still blocks every `cat`/`open()` of a secret's contents; being able
+//     to `stat` a path you already know isn't a meaningful leak.
+//   - output is capped (1MB) and the call is killed after `timeout` ms, same as runGrep.
+// Not covered: Linux has no sandbox-exec, so on a Linux host (Railway) only the cwd + stripped
+// env apply and a determined injection could still read world-readable paths outside the
+// workspace. A real Linux jail is a container/nsjail boundary, not attempted here.
+const SHELL_TIMEOUT_MS = 120_000;
+const SHELL_MAX_BUFFER = 1024 * 1024;
+
+function buildSandboxProfile(workspace) {
+  const home = process.env.HOME || "/Users";
+  // allow-default, then deny reading file contents (+ all writes) under $HOME, then carve the
+  // workspace back in. `file-read-data` not `file-read*`, so `realpath()` and other metadata
+  // lookups still work everywhere (the JVM classloader needs them — see the note above).
+  return [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read-data file-write* (subpath ${JSON.stringify(home)}))`,
+    `(allow file-read-data file-write* (subpath ${JSON.stringify(workspace)}))`,
+  ].join("\n");
+}
+
+export async function runShell(taskId, userId, { cmd } = {}) {
+  if (!cmd || !String(cmd).trim()) return { error: "cmd is required." };
+  const workspace = workspaceDir(userId);
+  const tmp = workspaceTmpDir(userId);
+
+  // From-scratch env: the child sees nothing the parent didn't explicitly hand it.
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: workspace,
+    TMPDIR: tmp,
+    LANG: process.env.LANG || "en_US.UTF-8",
+    LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
+  };
+
+  const isMac = process.platform === "darwin";
+  const file = isMac ? "sandbox-exec" : "/bin/bash";
+  // `bash -c`, not `-lc` — a login shell would try to source ~/.bash_profile, which the sandbox
+  // denies, spraying "Operation not permitted" into every result's stderr. PATH is already
+  // inherited explicitly via `env` above, so nothing is lost.
+  const args = isMac
+    ? ["-p", buildSandboxProfile(workspace), "/bin/bash", "-c", String(cmd)]
+    : ["-c", String(cmd)];
+
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      cwd: workspace,
+      env,
+      timeout: SHELL_TIMEOUT_MS,
+      maxBuffer: SHELL_MAX_BUFFER,
+    });
+    return { stdout: redactSecretValues(taskId, stdout), stderr: redactSecretValues(taskId, stderr), code: 0 };
+  } catch (e) {
+    if (e.killed && e.signal === "SIGTERM") {
+      return { error: `Command timed out after ${SHELL_TIMEOUT_MS / 1000}s.`, code: 124 };
+    }
+    if (e.code === "ERR_CHILD_PROCESS_STDOUT_MAXBUFFER" || /maxBuffer/i.test(e.message ?? "")) {
+      return { error: `Output exceeded ${SHELL_MAX_BUFFER / 1024}KB. Redirect to a file in the workspace and read it in pieces.`, code: 1 };
+    }
+    // A non-zero exit is normal shell behavior, not an infra error — hand back the streams and
+    // the code so the model can react (e.g. a failed `pip install` it needs to retry differently).
+    return {
+      stdout: redactSecretValues(taskId, e.stdout ?? ""),
+      stderr: redactSecretValues(taskId, e.stderr ?? String(e.message ?? e)),
+      code: typeof e.code === "number" ? e.code : 1,
+    };
   }
 }

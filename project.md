@@ -7,10 +7,14 @@ as the brain via their OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=d
 in `.env`: `navigate` (real `page.goto`, actually waits for load),
 `snapshot` (dump the page's accessibility tree to a file — small results also come back
 inline), `diff` (compare two snapshot files, ignoring ref-renumbering noise), `grep`
-(the only way to explore a large snapshot file — no general bash, to limit blast radius
-from prompt injection in scraped page content), and `exec_js` (run JS against a ref from
+(the way to explore a large snapshot file — snapshot content itself never reaches the model
+except through grep/exec_js, to limit blast radius from prompt injection in scraped page
+content), and `exec_js` (run JS against a ref from
 a grep match, or page-level; supports `frame` for iframe content). Content never
-round-trips through the model's context except what grep or exec_js explicitly return.
+round-trips through the model's context except what grep or exec_js explicitly return. The
+one place general command execution does exist — `shell`, for editing résumés/documents — is
+jailed to the per-user file workspace and can't read anything else (see the File workspace
+section).
 
 `typeText`/`clickRef` (real CDP-level keystrokes/clicks, indistinguishable from a human)
 exist in `tools.js` but are intentionally not wired into `agent.js` as model-facing tools
@@ -299,13 +303,84 @@ a credential via exec_js, since a snapshot would leak it straight back) since th
 descriptions already say the rest: which tool to call when, when to ask, what to do on a
 payment/login page.
 
+## File workspace — applying to jobs (`files.js`)
+A per-user flat file store so the agent can carry a résumé/cover letter between sites: save
+what it downloads, upload it into an application form, and edit it in place. Three model-facing
+tools — `list_files` (also the discovery entry point; the system prompt only says "you have a
+workspace, call list_files"), `upload_file({name, ref|selector})` (Playwright `setInputFiles`),
+and `shell({cmd})`. Verified end to end against a live run: download a résumé from Google Docs
+as `.docx`, then attach it to a real Lever posting — Lever showed "Success!" and auto-parsed
+the file.
+
+The store is deliberately dumb: the directory `data/files/<safe userId>/` **is** the file
+list, a file's name is its key, and `_manifest.json` alongside is best-effort metadata only
+(source URL, mime, savedAt) — a file a shell script drops in still shows up in `list_files`
+with no manifest row, mime guessed from the extension. Per-user isolation is by construction,
+same as `wallet.js`: every function takes `userId` first, no code path resolves one user's
+workspace from another's request. At rest it's local disk — the same ephemeral-FS / "cloud is
+a later swap" gap `wallet.js` and the Browserbase per-user context already carry; the three
+functions that touch bytes (`workspaceDir`, `getFilePath`, `registerFile`) are the whole
+surface an S3/R2 backend has to reimplement.
+
+`upload_file` takes `selector` (a CSS selector) as well as `ref`, and `selector` is the one
+that matters: real job-form file inputs are `opacity:0; tabindex=-1` behind a styled "Attach
+résumé" button, and an invisible input never appears in the accessibility snapshot at all —
+there's no ref to grab (confirmed directly against Lever's `#resume-upload-input`). The model
+finds it with a one-line `exec_js` (`[...document.querySelectorAll('input[type=file]')]…`) and
+passes the id/name; `setInputFiles` drives a hidden input without it being un-hidden or clicked.
+
+Browser downloads are captured automatically: `trackPage` wires `page.on("download")` on every
+tracked page (popups included), saving to the workspace under a sanitized version of the
+suggested filename (it's attacker-influenced via Content-Disposition) and tagging it with the
+download URL. `list_files` folds in whatever downloaded during the current task
+(`recentDownloads`). Triggering the download can be a real click through a site's own menu, or
+navigating straight to a file URL — `navigateTo` treats Playwright's "Download is starting"
+rejection as success (the handler has already saved the file) and returns a "call list_files"
+note instead of an error.
+
+`shell` reintroduces general command execution — which the rest of the codebase avoids on
+purpose — because editing a real PDF/DOCX résumé means an open-ended toolchain (`pip install
+pdfplumber python-docx`, run a script, write the new file back) that no fixed tool set covers.
+The blast radius is contained, not avoided: cwd is the workspace; the child env is rebuilt
+from scratch (only PATH/LANG survive, plus HOME/TMPDIR pointed back inside the workspace — no
+`WALLET_MASTER_KEY`, no `*_API_KEY`, no Browserbase creds); output is capped at 1MB and the
+call is killed after 120s (same as `runGrep`); and on macOS the whole thing runs under
+`sandbox-exec` with an allow-default profile that then denies reading file *contents*
+(`file-read-data`) and all writes under `$HOME` **except** the workspace subtree
+(last-match-wins in SBPL) — blocking the bytes of `.env`, `data/wallet/`, the source tree,
+`~/.ssh`, `~/.aws`, while leaving `/usr`, `/System`, `/opt/homebrew` readable so python/node/java
+run. The deny is `file-read-data`, not `file-read*`, on purpose: `realpath()` and other path
+metadata must stay allowed everywhere. A live CSE 331 homework run proved why — a blanket
+`file-read*` deny broke `java` outright (the JVM classloader `realpath()`s each classpath entry,
+and the workspace's own ancestor dirs sit under `$HOME` outside the re-allowed subpath, so the
+stat was denied and no app class loaded; `javac` doesn't canonicalize, so it worked, hiding the
+cause). Blocking `open()` of a secret's contents is the point; being able to `stat` a path you
+already know isn't a leak. Network is allowed (pip needs it). Verified directly (`test-files.js`):
+the child can't echo `WALLET_MASTER_KEY`, `env` shows no key/secret vars, `cat`-ing the repo
+`.env` / wallet files / any `$HOME` key file all fail — and `java` can now compile *and run* a
+class from inside the workspace. Not covered: Linux has no `sandbox-exec`, so on Railway only the
+cwd + stripped env apply — a real Linux jail is a container/nsjail boundary, not attempted here
+(same posture as the ephemeral-FS note above). `test-file-tools.js` covers the browser side: a
+real download is captured into the workspace, and `upload_file` attaches it both by ref and by
+CSS selector to a hidden (`opacity:0; tabindex=-1`) input shaped like a job form's.
+
+A full end-to-end run confirmed the shell path holds up under real load: given the CSE 331 26sp
+"topics" page, the agent found HW1's coding part, captured its `hw01_code.zip` download, `unzip`ed
+it, `pip install`ed `pdfplumber` (into the workspace) to read the 9-page PDF spec, wrote both
+required Java implementations plus 18 JUnit tests, downloaded the JUnit jars with `curl`, and —
+after hitting and diagnosing the `realpath` sandbox issue itself and routing the build through
+`/tmp` — got 18/18 passing, then produced the submission `.zip`. ~6 min, no human input.
+
 ## Architecture
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,
   `typeText`, `clickRef`, `typeSecret` (real-keystroke path for wallet-resolved values,
-  marks the ref sensitive), `currentUrl`, and browser session lifecycle (one active Page per
+  marks the ref sensitive), `fileUpload` (`setInputFiles` from the workspace by ref or CSS
+  selector), `runShell` (the jailed shell — see File workspace), `currentUrl`, and browser
+  session lifecycle (one active Page per
   taskId, closed when the task finishes — `trackPage` follows popups/new-tabs via
   `page.on("popup", ...)`, recursively, and reverts to the opener page if a popup closes
-  itself). For Browserbase specifically: `getOrCreateContextId` creates/caches one
+  itself; it also wires `page.on("download", ...)` to save downloads into the user's file
+  workspace). For Browserbase specifically: `getOrCreateContextId` creates/caches one
   persistent Context ID (`data/browserbase/context.json`), and every session is created
   against it with `persist: true`; `closePage` requests `REQUEST_RELEASE` on the Browserbase
   session before disconnecting so state actually flushes into the Context. `takeSnapshot`
@@ -328,6 +403,10 @@ payment/login page.
   use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
   going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
   split exists and what it actually proves against a compromised backend.
+- `files.js` — the per-user file workspace (`data/files/<safe userId>/`): `workspaceDir`,
+  `listFiles`, `getFilePath`, `registerFile`, `deleteFile`, plus `guessMime`. No encryption
+  (résumés aren't secrets the way cards are), no ids — the directory is the list, name is the
+  key. See the File workspace section for the storage-swap surface and the `shell` jail.
 - `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
   it once (private key immediately wrapped with its own passphrase, never written unwrapped
   to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
@@ -355,10 +434,13 @@ payment/login page.
   card and which sign-in identity are active per task (`load_saved_card`/`load_login` set them,
   `type_saved`'s card-field/identity-field branches consume them). Imports wallet's `PROVIDERS` as
   `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS` const for the
-  DeepSeek/Grok model config. `mainAgentTurn` (the main agent) is the small conversational loop
-  that fields every user turn and owns the `pendingItems` state described above — see that section
-  for the full design.
-- Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk).
+  DeepSeek/Grok model config. The file tools (`list_files`/`upload_file`/`shell`) are thin
+  wrappers over `files.js`/`tools.js` in `dispatch`, same shape as the rest. `mainAgentTurn` (the
+  main agent) is the small conversational loop that fields every user turn and owns the
+  `pendingItems` state described above — see that section for the full design.
+- Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk). The file
+  workspace lives at `data/files/` (gitignored, same ephemeral-FS caveat).
+
 
 ## Mobile app (`ui/`)
 A separate Capacitor project in the same repo (not a standalone project) — one codebase

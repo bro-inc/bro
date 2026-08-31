@@ -1,5 +1,6 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
+import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
 import { listFiles } from "./files.js";
 import { webSearch } from "./search.js";
@@ -1829,15 +1830,83 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   return stopped ?? messages.at(-1)?.content;
 }
 
+// --- CLI interactive resolver ------------------------------------------------------------------
+// The app/server path answers pending items (ask_user / request_confirmation / end_task
+// checkpoints) through mainAgentTurn + a WebSocket to the UI. A bare `node agent.js "..."` run has
+// neither, so those items would just sit in `pendingItems` forever. This drains them straight to
+// the terminal via readline: ask_user prints the question and takes a typed answer,
+// request_confirmation is a y/N gate (this is the Submit gate), a checkpoint is enter-to-finish or
+// a typed follow-up. Child agents (spawn_parallel) enqueue under their own taskId with a "[label]"
+// prefix, so it's clear which parallel branch is asking. Works on a real TTY and on piped stdin
+// (`printf 'a\nb\ny\n' | node agent.js ...`); with no input at all, readline hits EOF and answers
+// come back empty — which safely auto-declines confirmations and auto-finishes checkpoints
+// instead of hanging.
+function startCliResolver(userId) {
+  // Own line queue rather than rl.question(): readline emits 'line' events as data arrives, so
+  // piped answers (printf 'a\nb\n' | node ...) show up BEFORE the first question is asked and
+  // rl.question() would miss them (the same quirk the old prompts.js worked around). Queue every
+  // line; a prompt takes the next queued one, or waits for the user to type one, or gets "" on EOF.
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  const queued = [];
+  const waiters = [];
+  let ended = false;
+  rl.on("line", (l) => (waiters.length ? waiters.shift()(l) : queued.push(l)));
+  rl.on("close", () => { ended = true; while (waiters.length) waiters.shift()(""); });
+  const nextLine = () => new Promise((res) => {
+    if (queued.length) res(queued.shift());
+    else if (ended) res("");
+    else waiters.push(res);
+  });
+  const ask = (banner) => { process.stdout.write(banner); return nextLine(); };
+  let stopped = false;
+  let busy = false;
+
+  async function tick() {
+    if (stopped || busy) return;
+    const item = (pendingItems.get(userId) ?? []).find((i) => i.needsResolution && !i._cli);
+    if (!item) return;
+    item._cli = true;
+    busy = true;
+    const bar = "\n" + "━".repeat(70) + "\n";
+    try {
+      if (item.kind === "confirm_action") {
+        const a = (await ask(`${bar}🟡  CONFIRM (y/N)\n${item.text}${bar}> `)).trim().toLowerCase();
+        const yes = a === "y" || a === "yes";
+        deliverToTask(userId, item.taskId, yes
+          ? "Yes, go ahead with that action."
+          : "No — do NOT do that action. Leave it unsubmitted and move on / wrap up.");
+      } else if (item.kind === "checkpoint") {
+        const a = (await ask(`${bar}🟢  DONE — [enter] to finish, or type a follow-up\n${item.text}${bar}> `)).trim();
+        if (a) deliverToTask(userId, item.taskId, a);
+        else finishTask(userId, item.taskId);
+      } else {
+        const a = (await ask(`${bar}❓  QUESTION\n${item.text}${bar}> `)).trim();
+        deliverToTask(userId, item.taskId, a || "(no answer given — use your best judgment, or skip this field/step)");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  const timer = setInterval(() => void tick().catch(() => {}), 400);
+  return () => { stopped = true; clearInterval(timer); rl.close(); };
+}
+
 // Run directly: node agent.js "your task here" — uses a fixed local dev userId since there's no
 // real session to authenticate outside the app/server flow.
 if (import.meta.url === `file://${process.argv[1]}`) {
   const prompt = process.argv.slice(2).join(" ") || "Go to example.com and tell me the page title.";
   const devUserId = process.env.DEV_USER_ID || "local-dev";
   const startedAt = Date.now();
+  const stopResolver = startCliResolver(devUserId);
+  const done = (code) => { stopResolver?.(); process.exit(code); };
   runTask(devUserId, prompt).then((final) => {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
     console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);
+    done(0);
+  }).catch((e) => {
+    console.error("\n--- error ---\n", e);
+    done(1);
   });
 }

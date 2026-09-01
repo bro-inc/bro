@@ -121,9 +121,14 @@ export async function collectIdentity(userId, { type, label, identityFields, sec
 
 // --- wallet sheet: load_saved_card's two steps (see agent.js's resolveLoadSavedCard) ---
 
-export async function pickCard(userId, { cards }, taskId) {
-  return request(userId, "wallet_pick_card", { cards }, taskId);
-  // -> { cancelled: true } | { pick: <label> } | { addNew: true }
+// No `cards` payload anymore — the phone is the only place cards actually live now (see
+// CardVaultPlugin.kt), so it reads its own list rather than being handed one. A pick now also
+// carries the real decrypted card directly: CardVaultPlugin's useCard does the biometric-gated
+// decrypt as part of the SAME native tap, so there's no separate server-side decrypt round trip
+// left to make (the old getCard/phoneUnlockAesKey step this replaced).
+export async function pickCard(userId, taskId) {
+  return request(userId, "wallet_pick_card", {}, taskId);
+  // -> { cancelled: true } | { pick: <label>, brand, last4, card: {...} } | { addNew: true }
 }
 
 // The sheet validates client-side (Luhn/expiry/CVV/zip — same rules as wallet.js's own
@@ -145,12 +150,23 @@ export async function collectCard(userId, { previousCard, error } = {}, taskId) 
 // decides when to surface them and resolves them by reasoning over the whole conversation, not a
 // rigid per-request answer round trip. See project.md.
 
-// --- phone.js's passphrase gate — structurally a secret prompt, not a wallet browse/pick step,
-// so it gets its own type even though it renders as a simple secure field. ---
-
-export async function unlockPhone(userId, reason) {
-  const { value } = await request(userId, "unlock_phone", { reason });
-  return value;
+// Fired once — from agent.js's report_credential_result(kind: "card", success: true) — to
+// actually persist a freshly-collected card on-device now that it's confirmed to have worked
+// (see CardVaultPlugin.kt/handleSaveCard's own comments for why this doesn't happen at collection
+// time). Deliberately timed out rather than left to `request()`'s normal no-timeout wait: every
+// other wallet round trip gates something the task is genuinely stuck on, so waiting forever for a
+// real human action is correct — this one is pure bookkeeping after the money already moved, and
+// BroBackgroundService.kt's handleWalletMessage delivers it best-effort, silently, with no
+// cache-and-notify fallback if the WebView isn't alive right now. Timing out just means "didn't
+// get saved for next time," never a failed transaction — so a task calling this should treat a
+// timeout the same as success and move on, not retry or surface it as an error.
+const SAVE_CARD_TIMEOUT_MS = 8_000;
+export async function saveCardOnDevice(userId, { label, card }, taskId) {
+  const result = await Promise.race([
+    request(userId, "wallet_save_card", { label, card }, taskId),
+    new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), SAVE_CARD_TIMEOUT_MS)),
+  ]);
+  return result;
 }
 
 // No args -> close every connection (process shutdown); pass a userId to close just theirs.

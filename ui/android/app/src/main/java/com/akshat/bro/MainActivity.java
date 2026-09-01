@@ -13,6 +13,7 @@ public class MainActivity extends BridgeActivity {
     // plugins and the webview.
     registerPlugin(BroBackgroundPlugin.class);
     registerPlugin(WakeWordPlugin.class);
+    registerPlugin(CardVaultPlugin.class);
     super.onCreate(savedInstanceState);
 
     // RECORD_AUDIO backs both the webview's getUserMedia() mic (app.js) and

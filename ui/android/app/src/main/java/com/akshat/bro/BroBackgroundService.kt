@@ -58,8 +58,8 @@ import java.util.concurrent.TimeUnit
  * This replaces the old ask_questions/confirm_action-based protocol entirely — those never
  * round-trip through bridge.js anymore (see bridge.js's own comment: ask_user/request_confirmation
  * are folded into agent.js's mainAgentTurn/pendingItems voice queue now). Only two message shapes
- * arrive on /bridge unprompted: a wallet-type or unlock_phone request (bridge.js's request(), always
- * needs the real app open — handleWalletMessage below, UNCHANGED from before) and a proactive
+ * arrive on /bridge unprompted: a wallet-type request (bridge.js's request() — almost all need the
+ * real app open, see handleWalletMessage below; wallet_save_card is the one silent exception) and a proactive
  * main_reply/main_reply_error (a background task checking in on its own). Everything else is a
  * direct reply to a user_message this service itself sent, matched up by id.
  *
@@ -723,6 +723,17 @@ class BroBackgroundService : Service() {
   // --- Wallet handoff: always needs the real app — unchanged from before ------------------------
 
   private fun handleWalletMessage(id: String, type: String, payload: JSONObject) {
+    // wallet_save_card is the one wallet_* message that's genuinely silent — CardVaultPlugin's
+    // addCard needs no biometric/UI at all (see its own header), it's just persisting a card that
+    // already, definitely worked a moment ago. Speaking a prompt or surfacing a "needs your
+    // attention" notification for it would be pure noise: there's nothing to attend to, and if
+    // delivery fails (WebView not alive right now) the real transaction already succeeded either
+    // way — worst case is just not remembering this card for next time, not a lost purchase. Best
+    // effort only, no cache-and-notify fallback.
+    if (type == "wallet_save_card") {
+      BroBackgroundPlugin.forwardBridgeMessage(id, type, payload.toString())
+      return
+    }
     val prompt = walletPrompt(type)
     speak(prompt)
     val delivered = BroBackgroundPlugin.forwardBridgeMessage(id, type, payload.toString())
@@ -735,9 +746,11 @@ class BroBackgroundService : Service() {
   }
 
   private fun walletPrompt(type: String): String = when (type) {
+    // wallet_pick_card also covers what used to be a separate unlock_phone step — biometric
+    // decrypt now happens as part of the same on-device tap (see CardVaultPlugin.kt), not a
+    // second round trip, so there's nothing left for unlock_phone to prompt about.
     "wallet_pick_card", "wallet_collect_card" -> "I need you to pick a card from your wallet. Open the Bro app."
     "wallet_pick_login", "wallet_confirm_default_login", "wallet_collect_identity" -> "I need you to pick your login in the app. Open Bro."
-    "unlock_phone" -> "I need you to unlock your phone in the Bro app."
     else -> "I need you in the Bro app for a second."
   }
 

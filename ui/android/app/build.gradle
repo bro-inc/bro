@@ -56,6 +56,9 @@ dependencies {
     // network response with no need to know its length or read it all first.
     implementation "androidx.media3:media3-exoplayer:1.4.1"
     implementation "androidx.media3:media3-datasource:1.4.1"
+    // CardVaultPlugin: on-device card storage, biometric-gated decrypt via AndroidKeyStore — see
+    // that file's own header for why this replaced phone.js's server-side passphrase gate.
+    implementation "androidx.biometric:biometric:1.1.0"
 }
 
 apply from: 'capacitor.build.gradle'

@@ -22,6 +22,14 @@ const BroBackground = registerPlugin("BroBackground");
 // the app happens to be open when it fires.
 const WakeWord = registerPlugin("WakeWord");
 
+// On-device card vault (Android only for now — see CardVaultPlugin.kt for the full reasoning):
+// cards are generated, stored, AND decrypted entirely on this device, gated by a real
+// hardware-backed biometric prompt for every decrypt, no exceptions. Replaces the old
+// phone.js/wallet.js server-side design, where the server held both the ciphertext and the
+// passphrase-wrapped key and did the actual decrypt math itself — see handlePickCard/
+// handleCollectCard below for what changed.
+const CardVault = registerPlugin("CardVault");
+
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
 // plugin's own docs, even for the native iOS/Android flows (it's used as the "server client
 // ID" so the resulting idToken is verifiable). Nothing here works until this is real. This MUST
@@ -822,7 +830,15 @@ const BRAND_SKIN = { visa: 'visa-purple', mastercard: 'pastel', amex: 'gold', di
 const BRAND_LABEL = { visa: 'VISA', mastercard: 'MASTERCARD', amex: 'AMEX', discover: 'DISCOVER', unknown: 'CARD' };
 
 // --- wallet_pick_card: pick a saved card or add a new one -----------------------------------
-function handlePickCard({ cards }) {
+// No longer takes `cards` from the server — the server doesn't hold any card data at all anymore
+// (see CardVaultPlugin.kt's header). This device is the only source of truth for what's saved, so
+// the list comes from CardVault.listCards() (metadata only, no decrypt) right here. Picking a row
+// triggers CardVault.useCard(label), which fires a real biometric prompt and — only on success —
+// returns the actual decrypted card; `finish` below forwards whatever that resolves to (a real
+// card, or { cancelled: true } if the prompt was declined/failed) straight back to the server as
+// this whole call's result, so a tap-to-use is genuinely one round trip end to end.
+async function handlePickCard() {
+  const { cards } = await CardVault.listCards();
   return new Promise((resolve) => {
     function finish(payload) {
       closeSheet();
@@ -863,7 +879,23 @@ function handlePickCard({ cards }) {
 
     document.getElementById('sheetCancel').onclick = () => finish({ cancelled: true });
     document.getElementById('rowAddCard').onclick = () => finish({ addNew: true });
-    sheetBody.querySelectorAll('[data-pick]').forEach((el) => (el.onclick = () => finish({ pick: el.dataset.pick })));
+    // One tap = one biometric prompt + decrypt, in a single native round trip — see this
+    // function's own header. `busy` guards against a fast double-tap firing two concurrent
+    // prompts (the system only really supports one at a time anyway).
+    let busy = false;
+    sheetBody.querySelectorAll('[data-pick]').forEach((el) => {
+      el.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          finish(await CardVault.useCard({ label: el.dataset.pick }));
+        } catch (e) {
+          finish({ cancelled: true });
+        } finally {
+          busy = false;
+        }
+      };
+    });
   });
 }
 
@@ -1003,6 +1035,12 @@ function handleCollectCard({ previousCard, error } = {}) {
     nameInput.addEventListener('input', () => { updatePreview(); validate(); });
     zipInput.addEventListener('input', () => { zipInput.value = zipInput.value.replace(/[^\d-]/g, ''); validate(); });
 
+    // Deliberately does NOT persist to CardVault here — same "not saved until it's actually
+    // worked" property the old server-side design had (see agent.js's report_credential_result):
+    // a mistyped or declined card shouldn't earn a permanent spot on-device just for having been
+    // typed once. This only resolves the plaintext straight back for THIS task's immediate use;
+    // handleSaveCard (below) is what actually calls CardVault.addCard, fired only once
+    // report_credential_result(success: true) confirms it really worked.
     submitBtn.onclick = () => {
       if (submitBtn.disabled) return;
       const digits = numberInput.value.replace(/\D/g, '');
@@ -1036,35 +1074,24 @@ function handleCollectCard({ previousCard, error } = {}) {
   });
 }
 
-// --- unlock_phone: passphrase prompt ---------------------------------------------------------
-function handleUnlockPhone({ reason }) {
-  return new Promise((resolve) => {
-    const isSetup = reason === 'set';
-    openSheet(
-      `
-      <div class="sheet-header"><div class="title">${isSetup ? 'Set Up Card Storage' : 'Unlock Wallet'}</div></div>
-      <div class="unlock-copy">${
-        isSetup
-          ? "This passphrase will be required every time a saved card is actually used — it's separate from anything else and is never stored anywhere the backend can read on its own."
-          : 'A saved card is about to be used. Enter your phone passphrase to allow it — never stored, asked fresh every time.'
-      }</div>
-      <div class="form-wrap">
-        <input class="field-input" id="passphrase" type="password" placeholder="Passphrase" autocomplete="off">
-        <button class="sheet-btn-primary" id="submitUnlock">${isSetup ? 'Set passphrase' : 'Unlock'}</button>
-      </div>
-    `,
-      { onCancel: () => finish('') },
-    );
-
-    const input = document.getElementById('passphrase');
-    function finish(value) {
-      closeSheet();
-      resolve({ value });
-    }
-    document.getElementById('submitUnlock').onclick = () => finish(input.value);
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value); });
-    input.focus();
+// --- wallet_save_card: persist a just-verified card on-device -------------------------------
+// Fired only once agent.js's report_credential_result(kind: "card", success: true) confirms a
+// freshly-collected card actually worked — see handleCollectCard's own comment for why this
+// isn't called at collection time. No UI, no biometric (same public-key-encrypt-only reasoning
+// as CardVault.addCard itself) — this just needs to finish before the caller reports back.
+async function handleSaveCard({ label, card }) {
+  await CardVault.addCard({
+    label,
+    brand: getCardBrand(card.cardNumber),
+    last4: String(card.cardNumber).slice(-4),
+    expiryMonth: Number(card.expiryMonth),
+    expiryYear: Number(card.expiryYear),
+    cardNumber: card.cardNumber,
+    cvv: card.cvv,
+    name: card.name,
+    zip: card.zip,
   });
+  return {};
 }
 
 // --- ask_user: sequential free-text questions -------------------------------------------------
@@ -1098,9 +1125,9 @@ const HANDLERS = {
   wallet_collect_identity: handleCollectIdentity,
   wallet_pick_card: handlePickCard,
   wallet_collect_card: handleCollectCard,
+  wallet_save_card: handleSaveCard,
   ask_questions: handleAskQuestions,
   confirm_action: handleConfirmAction,
-  unlock_phone: handleUnlockPhone,
 };
 
 function connectBridge(sessionToken) {

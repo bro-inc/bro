@@ -824,18 +824,27 @@ function drainTaskInbox(taskId) {
 // conversation if that fits, wait for a better moment, or (when proactively pinged because the
 // user's gone idle) decide whether it's actually worth surfacing right now.
 //
-// An item leaves this list one of two ways. `checkpoint`/`question` (kind, below): `tell_task`/
-// `finish_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a real answer to
-// it (unblocks its promise) and finish_task ends it. `wallet_notice` (kind, below) is different:
-// nothing the main agent says or does can resolve one — it's not blocked on tell_task at all, it's
-// blocked on bridge.js's own request()/wallet-sheet round trip, resolved the instant a real human
-// taps through it on their phone (picking a saved credential, or typing a new one, is tap-only by
+// An item leaves this list one of three ways, one per kind (below). `checkpoint`/`question`:
+// `tell_task`/`finish_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a
+// real answer to it (unblocks its promise) and finish_task ends it. `wallet_pending` is the
+// opposite of passive: load_login/load_saved_card no longer fire the real phone round trip the
+// instant a sub-agent calls them (confirmed directly as a real bug, by request, before building
+// this: two tasks calling load_login close together used to just race for the same phone sheet —
+// openSheet's overlay is one singleton element, the second call silently overwrites the first's,
+// leaving its promise hanging forever) — they park here instead, genuinely inert, until the main
+// agent's own unlock_wallet tool call actually starts the deferred flow (waitForWalletGate/
+// unlockWallet below). Only THEN does the real request reach the phone, at which point it becomes
+// a `wallet_notice`: nothing the main agent says or does can resolve one of those — it's blocked
+// on bridge.js's own request()/wallet-sheet round trip, resolved the instant a real human taps
+// through it on their phone (picking a saved credential, or typing a new one, is tap-only by
 // design — the same reasoning as the phone-passphrase decrypt gate — never resolvable by voice).
 // This list's job for a wallet_notice is purely ANNOUNCEMENT: let the main agent know one is
 // happening right now so it CAN mention "check your phone" if that fits, same judgment call as
 // every other item; addWalletNotice/withWalletNotice below add and remove these tied directly to
 // the real bridge.js round trip's own lifetime, never to anything the main agent does.
-export const pendingItems = new Map(); // userId -> array of { taskId, kind, text, askedAt, resolve, needsResolution, mentioned }
+export const pendingItems = new Map(); // userId -> array of { taskId, kind, text, askedAt, resolve, needsResolution, mentioned, run? }
+// `run` only exists on wallet_pending items — the deferred flow unlock_wallet actually starts;
+// see waitForWalletGate's own comment.
 const dndUsers = new Set(); // userId currently in do-not-disturb — set by the app, see server.js's "set_dnd"
 
 // Set true only by an explicit "client_idle" ping (server.js, sent from ui/conversation the
@@ -896,6 +905,50 @@ function waitForCheckpoint(userId, taskId, text) {
   });
 }
 
+// Gates load_login/load_saved_card behind an explicit main-agent decision instead of firing the
+// real phone round trip the instant a sub-agent calls them — confirmed directly as a real bug,
+// by request, before building this: two tasks each calling load_login close together used to just
+// race for the same phone sheet (openSheet's overlay is one singleton element — the second call
+// silently overwrites the first's, leaving its promise hanging forever, no error, no timeout).
+// `run` is the actual deferred flow (a closure over resolveLoadLogin/resolveLoadSavedCard and
+// their args) — stashed here rather than re-derived later, so releasing the gate (unlock_wallet,
+// below) is just calling it, nothing to reconstruct. Kept in the SAME pending-item queue as
+// checkpoints/questions (one fresh item shown per turn) specifically so concurrent wallet needs
+// across tasks queue up naturally through machinery that already exists, rather than needing a
+// second, parallel ordering scheme. needsResolution: true for the same reason questions/
+// checkpoints set it — the person saying something relevant (or the main agent's own proactive
+// judgment) is what's expected to eventually release this.
+function waitForWalletGate(userId, taskId, text, run) {
+  return new Promise((resolve) => {
+    enqueueVoiceItem(userId, { taskId, kind: "wallet_pending", text, askedAt: null, resolve, needsResolution: true, run });
+  });
+}
+
+// The main agent's unlock_wallet tool (see MAIN_AGENT_TOOLS) lands here — finds the matching
+// wallet_pending item, removes it, and actually starts the real flow (item.run()) it was holding.
+// Deliberately NOT awaited here: unlock_wallet is a "go ahead, this is starting now" ack to the
+// main agent's own turn, not a wait for the whole phone interaction to finish (which could take
+// however long a real human takes to look at their phone) — same non-blocking shape as run_task.
+// The eventual real result reaches the originally-blocked load_login/load_saved_card call via
+// item.resolve once the deferred flow actually completes, whatever that ends up being (a loaded
+// card, a cancelled pick, a newly-collected identity) — this function itself only ever reports
+// whether the gate was successfully released, not what came of it.
+function unlockWallet(userId, taskId) {
+  const items = pendingItems.get(userId) ?? [];
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind === "wallet_pending");
+  if (idx === -1) return { status: "error", error: "No pending wallet request for that task." };
+  const [item] = items.splice(idx, 1);
+  // .catch, not just .then — confirmed directly as a real risk before shipping: bridge.js's
+  // request() rejects outright (e.g. "No app connected") rather than returning an {error} object
+  // on some failure paths. An unhandled rejection here would never call item.resolve at all,
+  // leaving the sub-agent's load_login/load_saved_card call blocked forever with no way out —
+  // same silent-hang class of bug as maybeSurfaceNow's own unguarded await. Resolving with a
+  // plain {error} object instead keeps the sub-agent's own existing error handling in play (it
+  // already knows how to react to a load_login/load_saved_card error) rather than an unrecoverable hang.
+  item.run().then(item.resolve, (e) => item.resolve({ error: `Wallet request failed: ${e?.message ?? e}` }));
+  return { status: "started" };
+}
+
 // Announces that a task is currently sitting in a real bridge.js round trip waiting on the phone's
 // wallet sheet (see pendingItems' own header comment for why this is a different `kind` from
 // checkpoint/question) — no `resolve`, no `needsResolution`: this item is never touched by
@@ -939,9 +992,12 @@ async function withWalletNotice(userId, taskId, text, fn) {
 const finishedByMainAgent = new Set();
 function finishTask(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
-  // Excludes wallet_notice on purpose — it has no `resolve` at all (see that kind's own comment),
-  // so grabbing one here instead of a real checkpoint would crash on `item.resolve(...)` below.
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice");
+  // Excludes wallet_notice (no `resolve` at all, see that kind's own comment — would crash below)
+  // and wallet_pending (has a `resolve`, but calling it here would splice the item out WITHOUT
+  // ever calling it — item.kind !== "checkpoint" below just returns without resolving — leaving
+  // the sub-agent's load_login/load_saved_card call hanging forever, silently. unlock_wallet is
+  // the only thing allowed to resolve a wallet_pending item.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice" && i.kind !== "wallet_pending");
   if (idx === -1) return { status: "error", error: "No pending item for that task." };
   const [item] = items.splice(idx, 1);
   if (item.kind === "checkpoint") {
@@ -1022,6 +1078,13 @@ function describePendingItems(items, proactive) {
           `FYI you can casually mention if it fits ("hey, check your phone for that login") — not something you ` +
           `need to track or follow up on.`;
       }
+      if (item.kind === "wallet_pending") {
+        return `- task ${item.taskId} ${item.text} (waiting ${waitedSec}s) — nothing has reached their phone yet. ` +
+          `tell_task/finish_task do NOT apply here at all; call unlock_wallet(${JSON.stringify(item.taskId)}) when ` +
+          `it's actually the right moment, and say something about it in that SAME reply ("hey, add your login for ` +
+          `${item.text.replace(/^needs /, "")} on your phone") — releasing it silently defeats the point. If ` +
+          `another task's wallet request is already active, it's fine to just let this one wait its turn.`;
+      }
       return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
         `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
         `...) with what to actually tell it.`;
@@ -1037,11 +1100,17 @@ function describePendingItems(items, proactive) {
   }
 
   if (stale.length) {
-    const staleLines = stale.map((item) =>
-      item.kind === "wallet_notice"
-        ? `- task ${item.taskId} ${item.text} — still waiting on the phone, resolves itself, nothing for you to call.`
-        : `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`
-    );
+    const staleLines = stale.map((item) => {
+      if (item.kind === "wallet_notice") {
+        return `- task ${item.taskId} ${item.text} — still waiting on the phone, resolves itself, nothing for you to call.`;
+      }
+      if (item.kind === "wallet_pending") {
+        return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
+          `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment, mentioning it in ` +
+          `that same reply.`;
+      }
+      return `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
+    });
     lines.push(`Already mentioned, still not resolved, for your own context:\n${staleLines.join("\n")}`);
   }
 
@@ -1074,8 +1143,11 @@ async function maybeSurfaceNow(userId) {
 // iteration to see.
 function deliverToTask(userId, taskId, message) {
   const items = pendingItems.get(userId) ?? [];
-  // Same wallet_notice exclusion as finishTask above, same reason.
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice");
+  // Same exclusions as finishTask above, same reasons — resolving a wallet_pending item with a
+  // plain string here (instead of unlock_wallet actually running its deferred flow) would hand
+  // the sub-agent's load_login/load_saved_card call a bare string as its "result" and the real
+  // phone round trip would just never happen.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice" && i.kind !== "wallet_pending");
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
     item.resolve(message);
@@ -1143,15 +1215,37 @@ const MAIN_AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "unlock_wallet",
+      description:
+        "Release a task's login/payment request so it can actually go to the phone now, by task id — you'll see " +
+        "it in your own context as a pending item tagged 'on your phone.' Nothing happens on the phone until you " +
+        "call this; a task calling load_login/load_saved_card just waits, silently, until you decide it's the " +
+        "right moment — this is what stops two tasks from fighting over the same phone screen at once. Always " +
+        "say something about it in the SAME reply you call this in (\"hey, add your Nvidia Workday login on your " +
+        "phone\") — releasing it silently defeats the point, since nothing else tells the user it's happening. " +
+        "This only starts the request; it doesn't wait for them to actually finish it, so don't describe it as " +
+        "done in your reply, just that it's ready for them now.",
+      parameters: {
+        type: "object",
+        properties: { task_id: { type: "string" } },
+        required: ["task_id"],
+      },
+    },
+  },
 ];
 
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
-// tiny next to runTask's own loop: four tools (run_task, tell_task, finish_task, reply — see its
-// own description for why it's a tool call rather than plain response content), no browser/wallet
-// TOOLS at all, so it stays fast and free to keep talking while any number of delegated tasks work
-// in the background — it does know, in prose only (see systemLines below), that tasks handle
-// logins/payments themselves via the wallet, so it never hallucinates a credential blocker that
-// doesn't exist; it just can't act on any of that directly. `history`: [{role, content},
+// tiny next to runTask's own loop: run_task, tell_task, finish_task, unlock_wallet, plus reply
+// itself (plain response content, not a tool call — see MAIN_AGENT_TOOLS' own history for why).
+// No general browser/wallet access — it can't read a card, pick a login, or drive a page —
+// unlock_wallet is a narrow exception: a pure gate that lets an already-blocked task's wallet
+// request actually reach the phone, nothing more (see waitForWalletGate's own comment for why
+// that gate exists at all). It does otherwise know, in prose only (see systemLines below), that
+// tasks handle logins/payments themselves via the wallet, so it never hallucinates a credential
+// blocker that doesn't exist. `history`: [{role, content},
 // ...] — the client's own record of the conversation, sent fresh every call (nothing is persisted
 // server-side across turns); `message` is null for a proactive call (see maybeSurfaceNow above).
 // `directednessCheckNeeded` is true only for an
@@ -1174,13 +1268,15 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
 
   const systemLines = [
     "You're Bro, a friendly, natural voice assistant the user talks to like a person — most turns are just " +
-      "talking back, plain spoken reply text, no tool call needed. You have three tools for when something " +
+      "talking back, plain spoken reply text, no tool call needed. You have four tools for when something " +
       "actually needs doing: run_task, for anything that actually needs doing (booking, checking a real site, " +
       "filling out a form) — call it and it runs in the background, you'll hear back separately once it needs " +
       "something or finishes, never wait on it here or claim it's done before you know that; tell_task, for " +
       "sending a message to a specific already-running task (resolving something it's waiting on, or just " +
-      "redirecting/informing one that's still working on its own); and finish_task, for closing out a pending " +
-      "item once you're done with it — see its own description for when that's actually appropriate. Always give " +
+      "redirecting/informing one that's still working on its own); finish_task, for closing out a pending " +
+      "item once you're done with it — see its own description for when that's actually appropriate; and " +
+      "unlock_wallet, for releasing a task's login/payment request to the phone once it's actually the right " +
+      "moment — see its own description, and the pending-item notes below, for how that works. Always give " +
       "a reply, in the same response as any tool call(s) you make — a tool call is silent on its own, your reply " +
       "is the only thing actually spoken out loud. If the user asks for more than one separate thing at once, " +
       "call run_task once per thing. Keep every reply short and conversational — plain spoken words, no markdown, " +
@@ -1221,9 +1317,11 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "user a task is stuck on a login or payment, and never say anything implying you'd need their password or " +
       "card yourself — that's already handled, just dispatch the task normally like anything else. A saved login " +
       "reuses automatically with no interruption at all; a new one gets collected safely on their phone, not by " +
-      "you asking for it in words. A pending item below tagged as being on their phone is exactly that moment — " +
-      "it resolves itself the instant they deal with it there, not through anything you say or do, so at most " +
-      "mention it in passing (\"check your phone for that login\") if it fits, never chase or repeat it.",
+      "you asking for it in words. Two different pending-item states show up below for this, and they need " +
+      "opposite handling: one is WAITING ON YOU to release it (call unlock_wallet and mention it in that same " +
+      "reply — see that item's own text and unlock_wallet's description); the other is already active on their " +
+      "phone and resolves itself with no action from you at all, just an optional casual mention. Each item's own " +
+      "text below says which one it is — don't guess, read it.",
     "The person you're talking to is fully voice-only — no screen, hands-free, they can never see a task's browser " +
       "or any page it's on. Never relay a task's progress by telling them to look at, check, or glance at anything " +
       "except their phone specifically for a login/payment (the one real exception — that's the phone app itself, " +
@@ -1335,6 +1433,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       if (call.function.name === "finish_task") {
         const finished = finishTask(userId, args.task_id);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(finished) });
+        continue;
+      }
+
+      if (call.function.name === "unlock_wallet") {
+        const started = unlockWallet(userId, args.task_id);
+        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(started) });
         continue;
       }
 
@@ -1868,8 +1972,17 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "search") return webSearch(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
-  if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
-  if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
+  // Both gated behind the main agent's unlock_wallet now, not fired immediately — see
+  // waitForWalletGate's own comment for why (concurrent tasks were racing for the same phone
+  // sheet). The actual resolveLoadSavedCard/resolveLoadLogin call only ever runs once that gate
+  // opens; until then this just blocks, same as ask_user/a checkpoint would.
+  if (name === "load_saved_card") {
+    return waitForWalletGate(userId, taskId, "needs a payment method", () => resolveLoadSavedCard(taskId, userId));
+  }
+  if (name === "load_login") {
+    const site = siteKeyFromUrl(await currentUrl(taskId, userId));
+    return waitForWalletGate(userId, taskId, `needs a login for ${site}`, () => resolveLoadLogin(taskId, userId, args));
+  }
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
   if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);

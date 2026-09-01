@@ -13,11 +13,8 @@ import {
   saveIdentity,
   listIdentitiesByType,
   describeIdentity,
-  listCards,
-  getCard,
-  saveCard,
 } from "./wallet.js";
-import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, notify } from "./bridge.js";
+import { confirmDefaultLogin, pickLogin, collectIdentity, pickCard, collectCard, saveCardOnDevice, notify } from "./bridge.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -41,7 +38,7 @@ const CARD_FIELDS = {
 // that populate and consume them.
 //
 // CARD_TTL_MS bounds how long the decrypted plaintext can sit in this process's memory after
-// the phone unlocks it via the private key (getCard, wallet.js) — a real gap otherwise: without
+// the phone unlocks it (CardVaultPlugin.kt's biometric-gated useCard) — a real gap otherwise: without
 // this, activeCard only ever got cleared in runTask's `finally`, meaning a card unlocked early
 // in a task stayed in memory for however long the REST of the task took, possibly many more
 // turns/minutes, not just the few seconds actually needed to fill six fields. This doesn't
@@ -160,19 +157,24 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
   // by backing out to the card list and picking it again should start blank, not carry a stale
   // failure reason from a card the user has already moved past.
   while (true) {
-    const cards = listCards(userId);
-    const pick = await pickCard(userId, { cards }, taskId);
+    // No `cards` sent in — the phone reads its own list now (CardVaultPlugin.kt's listCards).
+    // A pick already comes back with the real card attached: useCard's biometric-gated decrypt
+    // happens as part of the SAME native tap, one round trip, not a separate unlock step after.
+    const pick = await withWalletNotice(userId, taskId, "needs a payment method picked on your phone", () => pickCard(userId, taskId));
 
     if (pick.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
     if (pick.addNew) {
       // Deliberately NOT saved yet — see report_credential_result below. A card only earns a
-      // spot in the wallet once it's actually been used successfully; until then it just sits in
+      // spot on-device once it's actually been used successfully; until then it just sits in
       // activeCard (pendingAdd flags it as unverified) so type_saved can still fill it in.
-      // setPendingCard, not setActiveCard — this card was never decrypted via the phone (nothing
-      // to unlock, it was just typed into the add-card form), so CARD_TTL_MS's short clock
-      // doesn't apply; it lives for the task's duration until verified.
-      const collected = await collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {}, taskId);
+      // setPendingCard, not setActiveCard — nothing was decrypted here (it was just typed into
+      // the add-card form), so CARD_TTL_MS's short clock doesn't apply; it lives for the task's
+      // duration until verified.
+      const collected = await withWalletNotice(
+        userId, taskId, "needs a new card added on your phone",
+        () => collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {}, taskId),
+      );
       prefill = null; // used once — a subsequent loop back to "add new" starts blank
       if (collected.cancelled) continue; // back to the card list, not stuck on this form
       setPendingCard(taskId, { label: collected.label, card: collected.card, pendingAdd: true });
@@ -181,24 +183,21 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
       };
     }
 
-    const picked = cards.find((c) => c.label === pick.pick);
-    // getCard prompts live for the phone passphrase (see phone.js) — this is the actual
-    // zero-knowledge gate: nothing about the backend/WALLET_MASTER_KEY can produce this card's
-    // real value without it, and it only ever happens right here, after a real human pick.
     // setActiveCard (not a raw .set) starts the CARD_TTL_MS clock right now — the plaintext
-    // doesn't get to sit in memory for however long the rest of the task takes.
-    setActiveCard(taskId, { label: picked.label, card: await getCard(userId, picked.label) });
+    // doesn't get to sit in memory for however long the rest of the task takes. pick.card is
+    // already real, decrypted plaintext — CardVaultPlugin's useCard only ever resolves this
+    // shape after a real biometric success; there's no separate decrypt step left to call here.
+    setActiveCard(taskId, { label: pick.pick, card: pick.card });
     return {
-      result: `Loaded card "${picked.label}" (${picked.brand} ending ${picked.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
+      result: `Loaded card "${pick.pick}" (${pick.brand} ending ${pick.last4}). Use type_saved to fill any of: ${Object.keys(CARD_FIELDS).join(", ")} — pass them all in one call.`,
     };
   }
 }
 
 // Always shows the picker, even with exactly one card saved or zero — so "add a new card" is
 // always reachable and a wrong-guess tool call never forces a real choice out of the human.
-// The picker itself now lives in the wallet sheet (pickCard/collectCard, bridge.js) — this just
-// hands it the same data listCards(userId) always returned, plus the plaintext expiry (see
-// wallet.js).
+// The picker itself lives entirely on-device now (pickCard/collectCard, bridge.js, backed by
+// CardVaultPlugin.kt) — this is just the entry point into pickOrAddCard below.
 async function resolveLoadSavedCard(taskId, userId) {
   return pickOrAddCard(taskId, userId);
 }
@@ -253,7 +252,11 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 
   if (siteLogin?.default) {
     const entry = getIdentity(userId, siteLogin.default);
-    if (entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }, taskId))) {
+    const confirmed = entry && (await withWalletNotice(
+      userId, taskId, `needs you to confirm a saved login for ${site} on your phone`,
+      () => confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }, taskId),
+    ));
+    if (confirmed) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
       return { result: loginResultMessage(entry, labelFor(entry.type)) };
     }
@@ -263,7 +266,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
   for (const p of known) for (const c of listIdentitiesByType(userId, p.type)) candidateKeys.add(c.key);
   const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(userId, key) })).filter((c) => c.entry);
 
-  const pick = await pickLogin(userId, {
+  const pick = await withWalletNotice(userId, taskId, `needs a login picked for ${site} on your phone`, () => pickLogin(userId, {
     site,
     candidates: candidates.map((c) => ({
       key: c.key,
@@ -276,7 +279,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
       label: `Add ${LOGIN_PROVIDERS[p.type].label} account`,
       buttonLabel: p.label,
     })),
-  }, taskId);
+  }, taskId));
 
   if (pick.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
 
@@ -289,12 +292,15 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 
   const providerPicked = known.find((p) => p.type === pick.addNew);
   const provider = LOGIN_PROVIDERS[providerPicked.type];
-  const values = await collectIdentity(userId, {
-    type: providerPicked.type,
-    label: provider.label,
-    identityFields: provider.identityFields,
-    secretFields: provider.secretFields,
-  }, taskId);
+  const values = await withWalletNotice(
+    userId, taskId, `needs a new ${provider.label} login for ${site} added on your phone`,
+    () => collectIdentity(userId, {
+      type: providerPicked.type,
+      label: provider.label,
+      identityFields: provider.identityFields,
+      secretFields: provider.secretFields,
+    }, taskId),
+  );
   // Deliberately NOT saved yet — see report_credential_result below. A freshly-added identity
   // only earns a spot in the wallet (and a site link) once it's actually signed in successfully;
   // until then `key` is null and pendingAdd carries everything needed to retry or persist later.
@@ -360,8 +366,8 @@ async function resolveRequestConfirmation(taskId, userId, { summary }) {
 // page — the gate that decides whether it ever reaches the wallet at all. Only applies to
 // something load_login/load_saved_card's "add new" branch just collected this task (marked by
 // `pendingAdd` on the active entry, set above) — reusing an already-saved identity/card never
-// needs this, only first-time use does. On success, THIS is where saveIdentity/saveCard actually
-// run — a credential earns wallet persistence by working, not just by being typed once. On
+// needs this, only first-time use does. On success, THIS is where saveIdentity/saveCardOnDevice
+// actually run — a credential earns wallet persistence by working, not just by being typed once. On
 // failure, the exact same form reopens pre-filled with what was just entered plus `reason`
 // (shown to the user as the failure text, and pre-filled so a typo is a one-field fix, not a
 // restart) — see collectIdentity/collectCard's previousValues/previousCard+error params
@@ -402,9 +408,16 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
     if (!active?.pendingAdd) return { error: 'No newly-added card is pending verification — report_credential_result only applies right after load_saved_card\'s "add new" branch.' };
 
     if (success) {
-      await saveCard(userId, active.label, active.card);
+      // Best-effort, timed — see saveCardOnDevice's own comment for why a timeout here is NOT
+      // treated as a failure: the payment already went through either way, this is purely
+      // "remember it for next time," not something worth blocking or retrying the actual task on.
+      const saved = await saveCardOnDevice(userId, { label: active.label, card: active.card }, taskId);
       setActiveCard(taskId, { label: active.label, card: active.card });
-      return { result: "Saved — this card is now in the wallet for next time." };
+      return {
+        result: saved?.timedOut
+          ? "Payment succeeded. Saving this card on the phone for next time didn't finish in time, though — not a problem for this task, just means it might need to be added again next time."
+          : "Saved — this card is on the phone for next time.",
+      };
     }
 
     // pickOrAddCard, not a direct collectCard call — reopens the form pre-filled with the
@@ -811,15 +824,17 @@ function drainTaskInbox(taskId) {
 // conversation if that fits, wait for a better moment, or (when proactively pinged because the
 // user's gone idle) decide whether it's actually worth surfacing right now.
 //
-// An item leaves this list one way: `tell_task`/`finish_task` — a checkpoint/question has a
-// sub-agent genuinely blocked and waiting, so tell_task delivers a real answer to it (unblocks its
-// promise) and finish_task ends it.
-//
-// load_login/load_saved_card are deliberately NOT part of this — those still go straight through
-// bridge.js's own request()/wallet-sheet flow unchanged, because picking a real saved credential is
-// tap-only by design (the phone-passphrase decrypt gate), never resolvable by voice. tell_task can
-// still CANCEL one of those via the sub-agent's own pendingAdd/report_credential_result flow, but
-// that's the sub-agent's own existing logic reacting to a tell_task inbox message, not this list.
+// An item leaves this list one of two ways. `checkpoint`/`question` (kind, below): `tell_task`/
+// `finish_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a real answer to
+// it (unblocks its promise) and finish_task ends it. `wallet_notice` (kind, below) is different:
+// nothing the main agent says or does can resolve one — it's not blocked on tell_task at all, it's
+// blocked on bridge.js's own request()/wallet-sheet round trip, resolved the instant a real human
+// taps through it on their phone (picking a saved credential, or typing a new one, is tap-only by
+// design — the same reasoning as the phone-passphrase decrypt gate — never resolvable by voice).
+// This list's job for a wallet_notice is purely ANNOUNCEMENT: let the main agent know one is
+// happening right now so it CAN mention "check your phone" if that fits, same judgment call as
+// every other item; addWalletNotice/withWalletNotice below add and remove these tied directly to
+// the real bridge.js round trip's own lifetime, never to anything the main agent does.
 export const pendingItems = new Map(); // userId -> array of { taskId, kind, text, askedAt, resolve, needsResolution, mentioned }
 const dndUsers = new Set(); // userId currently in do-not-disturb — set by the app, see server.js's "set_dnd"
 
@@ -881,6 +896,39 @@ function waitForCheckpoint(userId, taskId, text) {
   });
 }
 
+// Announces that a task is currently sitting in a real bridge.js round trip waiting on the phone's
+// wallet sheet (see pendingItems' own header comment for why this is a different `kind` from
+// checkpoint/question) — no `resolve`, no `needsResolution`: this item is never touched by
+// tell_task/finish_task, only ever removed by the function this returns, which the caller is
+// expected to run once the real round trip actually settles (see withWalletNotice below).
+// Deliberately NOT keyed to the wallet request's `type` (confirm/pick/collect) — the main agent
+// doesn't need to know which wallet step is happening, only that one is, and that it's on the
+// phone; the text passed in already carries whatever's actually worth saying about it.
+function addWalletNotice(userId, taskId, text) {
+  const item = { taskId, kind: "wallet_notice", text, askedAt: null };
+  enqueueVoiceItem(userId, item);
+  return () => {
+    const items = pendingItems.get(userId);
+    if (!items) return;
+    const idx = items.indexOf(item);
+    if (idx !== -1) items.splice(idx, 1);
+  };
+}
+
+// Wraps one real bridge.js wallet round trip (confirmDefaultLogin/pickLogin/collectIdentity/
+// pickCard/collectCard) with an addWalletNotice/remove pair tied directly to that round trip's own
+// lifetime — added right before it starts, removed the instant it settles, success or not. try/
+// finally (not .then/.catch) so a cancelled pick or a thrown error still cleans the notice up, same
+// as any other resource-cleanup pattern in this file.
+async function withWalletNotice(userId, taskId, text, fn) {
+  const done = addWalletNotice(userId, taskId, text);
+  try {
+    return await fn();
+  } finally {
+    done();
+  }
+}
+
 // The main agent's "I'm done dealing with this" call — works on any pending item by taskId. For a
 // real checkpoint, this is also the ONLY thing that actually closes a task's browser session (other
 // than hitting MAX_TURNS or a thrown error — see resolveEndTaskCheckpoint/mainAgentTurn's own
@@ -891,7 +939,9 @@ function waitForCheckpoint(userId, taskId, text) {
 const finishedByMainAgent = new Set();
 function finishTask(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
-  const idx = items.findIndex((i) => i.taskId === taskId);
+  // Excludes wallet_notice on purpose — it has no `resolve` at all (see that kind's own comment),
+  // so grabbing one here instead of a real checkpoint would crash on `item.resolve(...)` below.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice");
   if (idx === -1) return { status: "error", error: "No pending item for that task." };
   const [item] = items.splice(idx, 1);
   if (item.kind === "checkpoint") {
@@ -938,9 +988,10 @@ function describePendingItems(items, proactive) {
   // marked it stale forever — it'd never get a real introduction on a later turn either.
   // Structurally excluding the extra one from context entirely, not just discouraging it in prompt
   // wording, is what actually fixes both problems at once: one real thing per turn, and the
-  // deferred one still gets shown fresh, in full, whenever its turn comes. Every pending item is a
-  // checkpoint or a real question — both genuinely need a resolution, so both get capped the same
-  // way; there's no separate "announcement" kind that skips this.
+  // deferred one still gets shown fresh, in full, whenever its turn comes. Applies uniformly across
+  // every kind, including wallet_notice (see its own comment) — even though a wallet_notice doesn't
+  // need the main agent to DO anything, it still only ever gets ONE turn's worth of "here's
+  // something new" framing, same as a checkpoint/question would.
   const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
   // The rest (everything past index 0) is deliberately left OUT of both `fresh` and `stale` below —
   // not shown anywhere this turn, not marked mentioned, genuinely invisible — rather than folded
@@ -965,6 +1016,12 @@ function describePendingItems(items, proactive) {
           `know there's nothing more (they said so, or it's unambiguous) — call tell_task(${JSON.stringify(item.taskId)}, ` +
           `...) to keep it going with whatever comes back.`;
       }
+      if (item.kind === "wallet_notice") {
+        return `- task ${item.taskId} ${item.text} (started ${waitedSec}s ago) — this resolves itself the moment ` +
+          `they actually do it on their phone, there's nothing for you to call tell_task/finish_task on. Just an ` +
+          `FYI you can casually mention if it fits ("hey, check your phone for that login") — not something you ` +
+          `need to track or follow up on.`;
+      }
       return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
         `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
         `...) with what to actually tell it.`;
@@ -981,7 +1038,9 @@ function describePendingItems(items, proactive) {
 
   if (stale.length) {
     const staleLines = stale.map((item) =>
-      `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`
+      item.kind === "wallet_notice"
+        ? `- task ${item.taskId} ${item.text} — still waiting on the phone, resolves itself, nothing for you to call.`
+        : `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`
     );
     lines.push(`Already mentioned, still not resolved, for your own context:\n${staleLines.join("\n")}`);
   }
@@ -1015,7 +1074,8 @@ async function maybeSurfaceNow(userId) {
 // iteration to see.
 function deliverToTask(userId, taskId, message) {
   const items = pendingItems.get(userId) ?? [];
-  const idx = items.findIndex((i) => i.taskId === taskId);
+  // Same wallet_notice exclusion as finishTask above, same reason.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice");
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
     item.resolve(message);
@@ -1088,8 +1148,10 @@ const MAIN_AGENT_TOOLS = [
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
 // tiny next to runTask's own loop: four tools (run_task, tell_task, finish_task, reply — see its
 // own description for why it's a tool call rather than plain response content), no browser/wallet
-// surface at all, so it stays fast and free to keep talking while any number of
-// delegated tasks work in the background. `history`: [{role, content},
+// TOOLS at all, so it stays fast and free to keep talking while any number of delegated tasks work
+// in the background — it does know, in prose only (see systemLines below), that tasks handle
+// logins/payments themselves via the wallet, so it never hallucinates a credential blocker that
+// doesn't exist; it just can't act on any of that directly. `history`: [{role, content},
 // ...] — the client's own record of the conversation, sent fresh every call (nothing is persisted
 // server-side across turns); `message` is null for a proactive call (see maybeSurfaceNow above).
 // `directednessCheckNeeded` is true only for an
@@ -1154,6 +1216,19 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "the answer genuinely isn't established yet. Several parallel branches often ask the same thing (three job " +
       "applications all wanting work authorization, expected salary, notice period) — the user answers once and " +
       "you forward it to the rest.",
+    "Background tasks can handle logins and payments entirely on their own — a wallet, not you — including SSO/" +
+      "institutional ones (a school or work email + password, same as any other login underneath). Never tell the " +
+      "user a task is stuck on a login or payment, and never say anything implying you'd need their password or " +
+      "card yourself — that's already handled, just dispatch the task normally like anything else. A saved login " +
+      "reuses automatically with no interruption at all; a new one gets collected safely on their phone, not by " +
+      "you asking for it in words. A pending item below tagged as being on their phone is exactly that moment — " +
+      "it resolves itself the instant they deal with it there, not through anything you say or do, so at most " +
+      "mention it in passing (\"check your phone for that login\") if it fits, never chase or repeat it.",
+    "The person you're talking to is fully voice-only — no screen, hands-free, they can never see a task's browser " +
+      "or any page it's on. Never relay a task's progress by telling them to look at, check, or glance at anything " +
+      "except their phone specifically for a login/payment (the one real exception — that's the phone app itself, " +
+      "not a browser). If a task's own update happens to phrase something that way, describe it in words instead " +
+      "when you relay it, don't repeat the phrasing as-is.",
   ];
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1460,7 +1535,7 @@ const tools = [
         "type_saved. Do NOT call this if the checkout already shows an existing payment method on file (e.g. a " +
         "card ending in some digits, saved to that site directly, not one you filled in this task) alongside an " +
         "option to add a new one — ask_user which one to use first; only call this if the answer is to add a new " +
-        "one from the wallet. Always pauses to let the person at the terminal pick which saved card to use (or " +
+        "one from the wallet. Always pauses to let them pick which saved card to use, on their phone (or " +
         "add a new one, or cancel) — never resolves silently even if only one card is saved. No args.",
       parameters: { type: "object", properties: {}, required: [] },
     },
@@ -1878,10 +1953,11 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
+        "The person you're doing this for is fully voice-only and can NEVER see this browser, this page, or any screen showing what you're doing — hands-free, no display, ever. Every ask_user question, checkpoint, and end_task summary has to describe what's actually there in words (option names, prices, what a field currently shows) — never phrase anything as if they can look at, glance at, or check the page themselves ('does this look right?', 'check the page', 'take a look'). The one real exception is the wallet's own phone-native forms (picking/adding a login or card) — that's a different surface, the phone app itself, not this browser, and IS something they physically look at and tap. " +
         "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself. Reading a field back the same way (el.value, outerHTML, or exec_js on/near it) is redacted too and won't tell you anything — check for a validation state instead (an \"invalid\"/error class or message near it) to know whether it was accepted. " +
         "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop and call report_credential_result(success: false) with what you saw, rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. report_credential_result's retry path (a corrected value, retyped normally) is the right next step, not a workaround. " +
-        "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Never assume success just because nothing errored — check the actual page (an error banner, a declined charge, still on the login page). " +
+        "After your first type_saved + submit attempt on a credential, whether it worked or not, always call report_credential_result with the real outcome — that's what actually saves a freshly-added login/card to the wallet on success, or reopens the form with your reason on failure. Check the actual page for an error (a decline banner, a validation message, still stuck on the login/payment form) — if there isn't one, that's success, report it as such; you don't need to wait for a full order-confirmation page or a final receipt, just the absence of an actual error right after submitting. " +
         "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task even if checkout might come next — that's not your call to anticipate). Your tab/session stays open either way. " +
         "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
         "You know everything about what's happening behind the scenes — which tools you're using, what a snapshot or grep turned up, how many turns this has taken — but none of that is for your friend to hear, that's just for you. Just tell them what they need to know, like a real person would. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph — it's fine to text like it, short lines, not full formal sentences, not too gen-z either, just normal and casual. Here's an example to follow: " +

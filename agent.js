@@ -2315,7 +2315,7 @@ function benchReport(totalMs) {
 
 // `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
 // wallet.js/phone.js/tools.js. taskId (below) is still what scopes in-memory task state
-// (activeCard/activeIdentity, tools.js's pages/sensitiveRefs/etc.) — the two ids answer
+// (activeCard/activeIdentity, tools.js's pages/sensitiveValues/etc.) — the two ids answer
 // different questions ("which person" vs. "which single run of the agent loop") and both are
 // threaded through everywhere they're needed rather than trying to derive one from the other.
 // `history`: prior turns of this same "Hey Jarvis" conversation ([{role: "user"|"assistant",
@@ -2328,7 +2328,7 @@ function benchReport(totalMs) {
 // standalone whenever history is empty (BroBackgroundService.swift's start_task message doesn't
 // send history yet — same fallback covers that unmodified).
 // `taskId`: scopes this one run's in-memory state (activeCard/activeIdentity here,
-// tools.js's pages/sensitiveRefs) — not a registry entry anywhere, just an identifier threaded
+// tools.js's pages/sensitiveValues) — not a registry entry anywhere, just an identifier threaded
 // through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
 // bottom of this file and any other caller that doesn't need to generate its own.
 // `depth`: 0 for a normal top-level task (spawned by the main agent), > 0 for a child of a

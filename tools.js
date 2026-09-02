@@ -52,28 +52,21 @@ async function getOrCreateContextId(userId) {
   return context.id;
 }
 
-// Refs the wallet has typed a secret into this task, e.g. after type_saved({ ref: "e6",
-// field: "password" }). takeSnapshot strips these on every future read — see the redaction
-// pass below. Never cleared mid-task (a ref that held a secret once stays redacted even if
-// the page's own JS mutates that field later) and dropped entirely when the task's page closes.
-const sensitiveRefs = new Map();
-
-export function markRefSensitive(taskId, ref) {
-  if (!sensitiveRefs.has(taskId)) sensitiveRefs.set(taskId, new Set());
-  sensitiveRefs.get(taskId).add(ref);
-}
-
-// The actual plaintext values typed via typeSecret this task — NOT just which refs held them.
-// Hit directly: redactSnapshot below only ever blanked the single ariaSnapshot line carrying a
-// tracked ref's own `[ref=...]:` tag, but a masked/formatted input (Stripe, VGS, any "MM / YY"-
-// style field) commonly re-renders its value as a CHILD node in the same tree — e.g.
-//   - textbox "Card expiration date" [ref=f77e3]: [ref line, correctly blanked]
-//     - text: 07 / 20                              <- separate node, sailed straight through
-// A full card number leaked the identical way. Line/ref-based redaction can't see this coming —
-// there's no way to enumerate every shape a site might re-render a value in. Scrubbing every
-// tool result for the literal secret VALUES themselves (this Map), regardless of where or how
-// they show up in the output, is the only redaction that doesn't depend on guessing the DOM
-// shape right. Cleared in closePage like sensitiveRefs.
+// The actual plaintext values typed via typeSecret this task — this, not ref-tracking, is what
+// redaction actually runs on. An earlier version also tracked which REFS had secrets typed into
+// them and blanked those lines specifically — dropped, by request, once it was clear that pass
+// was doing nothing the plaintext scan below wasn't already doing more reliably: ref numbers get
+// reassigned on every snapshot even when nothing changed (see takeSnapshot's own note), so a
+// tracked ref can't even be trusted to still identify the same field on a later snapshot, while
+// this Map's values match on the literal text regardless of which ref (if any) currently carries
+// it. It also independently explains why line/ref-based redaction was never enough on its own: a
+// masked/formatted input (Stripe, VGS, any "MM / YY"-style field) commonly re-renders its value
+// as a CHILD node in the same tree —
+//   - textbox "Card expiration date" [ref=f77e3]: [a ref-based pass would only blank this line]
+//     - text: 07 / 20                              <- separate node, sails straight through
+// Scrubbing every tool result for the literal secret VALUES themselves, regardless of where or
+// how they show up in the output, is the only redaction that doesn't depend on guessing the DOM
+// shape right. Cleared in closePage.
 const sensitiveValues = new Map();
 
 export function markValueSensitive(taskId, value) {
@@ -87,11 +80,12 @@ export function markValueSensitive(taskId, value) {
   sensitiveValues.get(taskId).add(String(value));
 }
 
-// Scrubs literal occurrences of every secret value typed this task out of `text` — the backstop
-// beneath redactSnapshot's ref-based pass, and the ONLY redaction exec_js results get at all
-// (exec_js has no concept of "refs," it's arbitrary JS, so ref-based redaction can't apply to it
-// to begin with — hit directly: the model queried `input.value` straight off a card field via
-// exec_js and got the real number back, a completely separate leak path from the snapshot one).
+// Scrubs literal occurrences of every secret value typed this task out of `text` — this is what
+// redactSnapshot actually runs (see its own comment for why there's no ref-based pass any more),
+// and it's also the ONLY redaction exec_js results get, for the same reason: exec_js has no
+// concept of "refs" at all, it's arbitrary JS — hit directly: the model queried `input.value`
+// straight off a card field via exec_js and got the real number back, a completely separate leak
+// path from the snapshot one, that only a value-based (not ref-based) scrub can catch either way.
 // Digit-only secrets (card numbers, CVVs, zips) also match with whitespace/dashes between
 // digits, since that's exactly how a page commonly re-renders a typed number ("4242424242424242"
 // typed -> "4242 4242 4242 4242" shown).
@@ -346,7 +340,6 @@ export async function currentUrl(taskId, userId) {
 
 export async function closePage(taskId) {
   lastSnapshotPath.delete(taskId);
-  sensitiveRefs.delete(taskId);
   sensitiveValues.delete(taskId);
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
@@ -563,56 +556,17 @@ export function filterInteractive(text) {
 // captured" without the model having to track and pass two file paths itself.
 const lastSnapshotPath = new Map();
 
-// Strips the value off any line showing `[ref=eN]: value` where eN is either (a) tracked as
-// sensitive for this task — the wallet typed a secret into it via type_saved, see
-// markRefSensitive — or (b) resolves right now to a real <input type="password">, checked
-// live off the DOM rather than trusted from the snapshot text itself (a page can't fake
-// type="password", only the browser grants it).
-//
-// (a) is the primary path and matches on ref alone, not on the line's accessible role —
-// every field type_saved has ever typed into (username, password, card-number, cvv,
-// expiry, name, zip) gets caught here regardless of what role the page happens to expose it
-// under. (b) is only a backstop for whatever the wallet never touched — browser autofill, a
-// password the model guessed itself against instructions — so it's fine for that check to
-// stay scoped to textbox/searchbox-shaped lines, since nothing else is a plausible password
-// input anyway. Confirmed directly against ariaSnapshot: it returns live input values
-// verbatim, dots/masking are a rendering-only browser affordance the accessibility tree
-// ignores, so without this a wallet-typed credential would round-trip straight back into
-// the model's context on the very next snapshot/diff call.
-async function redactSnapshot(root, taskId, snap) {
-  const tracked = sensitiveRefs.get(taskId) ?? new Set();
-  // [^\n]* everywhere, and [ \t]* (not \s*) after the colon — \s matches newlines too, which
-  // let a parent line with no value of its own (e.g. "- generic [ref=f1e1]:", just a
-  // container marker) swallow the *entire next line*, including its [ref=...], into what
-  // this regex thought was line 1's "value". That silently skipped the next ref from ever
-  // being checked at all — caught by testing a field rendered under a role other than
-  // textbox/searchbox next to another field, not by inspection.
-  const allRefLines = [...snap.matchAll(/^([^\n]*)\[ref=([a-z0-9]+)\](:[ \t]*[^\n]*)?$/gm)];
-  if (allRefLines.length === 0) return snap;
-
-  const checks = await Promise.all(
-    allRefLines.map(async ([fullLine, , ref, valuePart]) => {
-      if (!valuePart) return false; // nothing shown for this ref — nothing to redact
-      if (tracked.has(ref)) return true;
-      if (!/\btextbox\b|\bsearchbox\b/.test(fullLine)) return false; // (b) only makes sense for input-shaped lines
-      return root
-        .locator(`aria-ref=${ref}`)
-        .evaluate((el) => el.type === "password")
-        .catch(() => false);
-    }),
-  );
-
-  let out = snap;
-  allRefLines.forEach(([fullLine, prefix, ref], i) => {
-    if (!checks[i]) return;
-    out = out.replace(fullLine, `${prefix}[ref=${ref}]: [hidden — credential]`);
-  });
-  // Backstop beneath the ref-line pass above — see redactSecretValues/markValueSensitive. Catches
-  // a masked field re-rendering its value as a child node (a different line, no ref of its own)
-  // that the ref-line pass has no way to know is part of the same redacted subtree.
-  out = redactSecretValues(taskId, out);
-  // Card number / CVV: hash-equality redaction — see redactCardValues/markCardValueSensitive.
-  return redactCardValues(taskId, out);
+// Redaction is plaintext-only now — no ref-based line matching at all. There used to be a
+// ref-based pass here too (blank any line whose ref either had a secret typed into it, or
+// resolved live to a real type="password" input) — dropped, by request, once it was clear it
+// wasn't worth keeping: the tracked-ref half was fully redundant with the plaintext pass below
+// for anything we ourselves typed (see sensitiveValues' own comment for why plaintext is the
+// more reliable of the two anyway — ref numbers get reassigned on every snapshot), and the
+// live type="password" half only ever covered a narrower, separately-accepted case (a password
+// we never typed ourselves, e.g. autofill) not considered worth the extra live-DOM check per
+// snapshot. `redactSecretValues`/`redactCardValues` (below) are the whole redaction pass now.
+function redactSnapshot(taskId, snap) {
+  return redactCardValues(taskId, redactSecretValues(taskId, snap));
 }
 
 // Strips per-element `- /url: ...` lines out of an ariaSnapshot. Confirmed directly against a
@@ -645,7 +599,7 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
     }
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
-  let snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
+  let snap = stripHrefLines(redactSnapshot(taskId, rawSnap));
   // Redaction/href-stripping run on the full tree first — filtering only restructures/prunes
   // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
   // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
@@ -846,12 +800,12 @@ export async function execJs(taskId, userId, { ref, js, frame, timeout = 5000 } 
   }
 }
 
-// exec_js has no concept of "refs" — it's arbitrary JS, so redactSnapshot's ref-based pass
-// can't apply here at all. This is the only redaction exec_js results get, and it's the one that
-// matters most: hit directly, the model read `input.value` straight off a card-number field via
-// exec_js (`el.value`, and separately a page-level query reading every input's `.value` in a
-// frame) and got the real digits back — a completely different, unfiltered path back into its
-// context than the snapshot leak above. `result` can be any JSON-shaped value, not just a
+// This is the only redaction exec_js results get — the same plaintext/hash-based scrub
+// redactSnapshot itself runs, applied here directly. Confirmed directly as the one that matters
+// most: the model read `input.value` straight off a card-number field via exec_js (`el.value`,
+// and separately a page-level query reading every input's `.value` in a frame) and got the real
+// digits back — a completely different, unfiltered path back into its context than the snapshot
+// leak above. `result` can be any JSON-shaped value, not just a
 // string, so this round-trips it through JSON to scrub nested structures; if scrubbing somehow
 // breaks the JSON (a redacted value happened to sit inside something unparseable), this fails
 // CLOSED — a generic error, never the unredacted original — rather than silently letting a
@@ -901,13 +855,13 @@ export async function typeText(taskId, userId, { ref, text, pressEnter = false, 
 // --- typeSecret: same real-CDP-keystroke path as typeText, but for wallet-resolved values.
 // Called from agent.js's type_saved handler with a value pulled straight out of wallet.js —
 // this function's caller is the only place that value ever exists as a string; it's not
-// logged, not put in a tool result, and the ref gets marked sensitive so every later
-// snapshot/diff redacts it even after this call returns. ---
+// logged, not put in a tool result, and the value gets marked sensitive so every later
+// snapshot/diff/exec_js result redacts it even after this call returns, wherever it shows up,
+// not tied to this one ref. ---
 
 export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 5000, hashOnly = false } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
-  markRefSensitive(taskId, ref);
   // hashOnly (agent.js: card-number/CVV specifically) never puts the plaintext into
   // sensitiveValues at all — only its HMAC digest goes into cardSecretHashes. Everything else
   // (expiry, zip, name) keeps the plaintext-match path, which is fine for those.

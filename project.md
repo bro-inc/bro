@@ -226,26 +226,23 @@ links `siteLogins` to whatever domain it's actually standing on when it fires, w
 click-through/redirect login is the credential domain, not necessarily the original site the
 sign-in started on — there's no discovery call to have captured that distinction.
 
-Field-level redaction (`redactSnapshot` in `tools.js`) works on two layers, because ref
-numbers get reassigned on every snapshot even when nothing changed (so a ref alone can't be
-trusted to still identify the same field on a later snapshot): a tracked-ref pass blanks any
-line whose ref was typed into via `type_saved` this task, plus a live check for any untracked
-`type="password"` field; underneath that, an unconditional plaintext pass
-(`redactSecretValues`) scans the whole snapshot text for the literal typed value and blanks it
-wherever it appears, regardless of which ref currently carries it. That second pass is what
-actually makes reassignment safe — it doesn't depend on ref tracking at all. `type_saved` does
-not clear a field before typing into it; the model is expected to know from context (e.g. a
-retry) whether a field needs clearing first and do it itself.
+Field-level redaction is plaintext-only, not ref-based — `redactSnapshot`/exec_js's own
+redaction (`tools.js`) both just scan the full text for literal occurrences of every value
+`typeSecret` has typed this task (`sensitiveValues`) and blank them, regardless of where or
+under which ref they show up. Ref numbers get reassigned on every snapshot even when nothing
+changed, so a ref-based check can't reliably re-identify the same field later anyway — the
+plaintext match doesn't have that problem, since it doesn't depend on ref identity at all.
+`type_saved` does not clear a field before typing into it; the model is expected to know from
+context (e.g. a retry) whether a field needs clearing first and do it itself.
 
-`exec_js`'s only protection against reading a tracked field's real content is
-`redactSecretValuesDeep` (`tools.js`) — an exact-substring match against the known plaintext,
-scrubbing whatever the JS returns. That's a backstop against a literal, untransformed read, not
-a guarantee: a transform (reversed, encoded, hashed) or a comparison query (length, a
+This plaintext match is also the entire protection `exec_js` has against reading a credential
+field's real content, and it's a real limit, not a guarantee: it only catches a literal,
+untransformed read. A transform (reversed, encoded, hashed) or a comparison query (length, a
 char-by-char guess) returns something that was never the tracked string itself, so there's
-nothing for the substring match to catch. This is accepted as a structural limit, not something
-considered closed — the actual boundary is the model never having a legitimate reason to
-attempt it, reinforced directly on both `exec_js`'s and `type_saved`'s own tool descriptions as
-a hard rule, not a soft suggestion.
+nothing for the match to catch — this is an accepted, open structural gap. The actual boundary
+is the model never having a legitimate reason to attempt it, reinforced as a hard rule on both
+`exec_js`'s and `type_saved`'s own tool descriptions — a prompt-level deterrent, not a
+technical fix, since none exists that doesn't also block legitimate DOM access.
 
 Not yet re-verified live against a real SSO flow.
 

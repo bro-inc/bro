@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -176,6 +179,49 @@ class BroBackgroundService : Service() {
     prefs = getSharedPreferences(PENDING_PREFS, Context.MODE_PRIVATE)
     createNotificationChannel()
     tts = TextToSpeech(this) { status -> ttsReady = status == TextToSpeech.SUCCESS }
+    registerNetworkLogging()
+  }
+
+  // Independent, OS-level signal for whether the network actually dropped — added specifically to
+  // stop guessing. A TTS reply once appeared to finish streaming server-side but never resolved
+  // client-side, and there was no way to tell whether the network itself was the cause or
+  // something in the app's own HTTP/player stack was — this settles that question directly instead
+  // of inferring it from the absence of other logs. `connectivityManager`/`networkCallback` held
+  // as fields so onDestroy can unregister — leaking a registered callback past the service's own
+  // lifetime would just be a slow, silent resource leak for no further diagnostic value.
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+  private fun registerNetworkLogging() {
+    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    connectivityManager = cm
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        remoteLog("network: onAvailable ($network)")
+      }
+      override fun onLost(network: Network) {
+        remoteLog("network: onLost ($network) — this is the real OS-level 'network is gone' signal, not inferred")
+      }
+      override fun onUnavailable() {
+        remoteLog("network: onUnavailable")
+      }
+      // Deliberately not logged on every call — capability changes (signal strength jitter etc.)
+      // fire constantly under normal conditions and would flood diag.log for no diagnostic value.
+      // Only the two flags actually relevant to "can this device do a sustained network read right
+      // now" are logged, and only when the answer might explain a stall: bandwidth throttled to
+      // near-zero, or the OS itself flagging the connection as validated/not.
+      override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+        val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val notMetered = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        if (!validated) remoteLog("network: onCapabilitiesChanged — NOT validated ($network), notMetered=$notMetered")
+      }
+    }
+    networkCallback = callback
+    try {
+      cm.registerDefaultNetworkCallback(callback)
+    } catch (e: Exception) {
+      remoteLog("network: failed to register connectivity callback", e)
+    }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -210,6 +256,7 @@ class BroBackgroundService : Service() {
     if (::tts.isInitialized) tts.shutdown()
     try { ttsPlayer?.release() } catch (e: Exception) { /* already released */ }
     ttsPlayer = null
+    networkCallback?.let { try { connectivityManager?.unregisterNetworkCallback(it) } catch (e: Exception) { /* already unregistered */ } }
     if (instance === this) instance = null
     super.onDestroy()
   }
@@ -262,7 +309,13 @@ class BroBackgroundService : Service() {
    *  push. Safe to call repeatedly — the server's clientIdle Set is idempotent. */
   private fun enterIdle() {
     isIdle = true
-    bridgeWs?.send(JSONObject().put("type", "client_idle").toString())
+    // bridgeWs?.send is a silent no-op if the socket happens to be null right now (reconnecting,
+    // or torn down) — added while debugging a real live gap: a pending item once sat unspoken for
+    // minutes with nothing anywhere to explain why, and "did enterIdle() even get called" vs "did
+    // it get called but the send silently swallowed" used to be indistinguishable from outside
+    // this function. Logging the actual send outcome, not just the call, closes that gap.
+    val sent = bridgeWs?.send(JSONObject().put("type", "client_idle").toString()) ?: false
+    remoteLog("enterIdle — client_idle ${if (sent) "sent" else "NOT sent (bridgeWs is null)"}")
     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
       .notify(NOTIF_ID, buildOngoingNotification(idleNotificationText()))
   }
@@ -272,6 +325,7 @@ class BroBackgroundService : Service() {
    *  — see enterIdle's own comment on why there's no mic hand-off involved either way. */
   private fun enterActive() {
     isIdle = false
+    remoteLog("enterActive")
     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
       .notify(NOTIF_ID, buildOngoingNotification("Bro is responding…"))
   }
@@ -465,7 +519,10 @@ class BroBackgroundService : Service() {
    *  (unconditionally, so nothing regresses for on-device debugging); the POST is fire-and-forget
    *  and never throws, same as its JS counterpart — a dead/not-yet-open connection here should
    *  never crash the thing it's trying to describe. */
-  private fun remoteLog(message: String, t: Throwable? = null) {
+  // Not private — TtsHttpDataSource (a separate class, see that file) calls this directly via
+  // BroBackgroundService.instance, so its own network-read logging lands in the same diag.log
+  // timeline as everything else, not a second, disconnected log stream.
+  fun remoteLog(message: String, t: Throwable? = null) {
     if (t != null) android.util.Log.e("BroBackground", message, t) else android.util.Log.i("BroBackground", message)
     if (apiBase.isBlank()) return
     val full = if (t != null) "$message — ${t}" else message
@@ -634,8 +691,17 @@ class BroBackgroundService : Service() {
     }
 
     consideredStart = transcript.length
+    // A genuinely EMPTY reply is a deliberate "nothing to say" from the main agent, not a broken
+    // response — see agent.js's own pending-item handling. Confirmed directly as a real bug, by
+    // request: `.ifBlank { "…" }` below used to still get spoken through speak() regardless,
+    // producing an audible blip for what was supposed to be true silence.
+    if (replyText.isBlank()) {
+      history.put(JSONObject().put("role", "user").put("content", userText))
+      finishTurn()
+      return
+    }
     checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
-    speak(replyText.ifBlank { "…" }) {
+    speak(replyText) {
       history.put(JSONObject().put("role", "user").put("content", userText))
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
       finishTurn()
@@ -656,8 +722,13 @@ class BroBackgroundService : Service() {
     }
     val replyText = msg.optString("reply")
     if (replyText.trim() == NOT_FOR_ME) { finishTurn(); return } // shouldn't happen for a proactive push, but stay silent rather than guess
+    // Same deliberate-silence handling as handleCheckpointReply above — an empty reply here should
+    // now be rare in practice (maybeSurfaceNow only ever fires this with a real pending item, which
+    // always produces a real nudge — see agent.js's buildProactiveNudge), but still correct to
+    // handle rather than speak a literal "…" for it.
+    if (replyText.isBlank()) { finishTurn(); return }
     checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
-    speak(replyText.ifBlank { "…" }) {
+    speak(replyText) {
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
       finishTurn()
     }
@@ -734,13 +805,26 @@ class BroBackgroundService : Service() {
       BroBackgroundPlugin.forwardBridgeMessage(id, type, payload.toString())
       return
     }
+    // No longer speaks unconditionally — confirmed directly as a real, live bug, by request:
+    // this fired on every wallet message regardless of whether the app was even open, so when it
+    // was (the normal case — same conversation the main agent's own reply just came from), the
+    // user heard TWO separate voice lines land within milliseconds of each other: the main
+    // agent's own spoken reply (server-side, via mainAgentTurn -> /tts) and this hardcoded prompt
+    // (also via /tts, see speak()'s own comment — NOT just the on-device fallback voice), talking
+    // over each other. The main agent already says something natural about it in the same turn it
+    // releases a wallet request (see unlock_wallet's own description in agent.js) — this had
+    // nothing left to add in that case, it was pure duplication. Only genuinely useful when the
+    // app ISN'T open to receive the delivered message at all, which is exactly what `delivered`
+    // already distinguishes — so `speak` moved into that branch, alongside the notification it already needed there.
     val prompt = walletPrompt(type)
-    speak(prompt)
     val delivered = BroBackgroundPlugin.forwardBridgeMessage(id, type, payload.toString())
     if (!delivered) {
       // No JS listener attached (app not open) — cache it so app.js's consumePendingRequest()
-      // picks it back up the moment the app opens, and let the notification carry the rest.
+      // picks it back up the moment the app opens, and let the notification (+ this fallback
+      // voice line, since there's no conversational reply to have already covered it) carry the
+      // rest.
       cachePendingRequest(id, type, payload)
+      speak(prompt)
       showNeedsAttentionNotification(prompt)
     }
   }
@@ -808,6 +892,8 @@ class BroBackgroundService : Service() {
    *  than audit and fix every call site, this one function guarantees its own correct thread. */
   @UnstableApi
   private fun fetchAndPlayFishTts(text: String, onDone: (() -> Unit)?) { handler.post {
+    val utteranceStartedAtMs = System.currentTimeMillis()
+    remoteLog("fetchAndPlayFishTts: starting playback attempt for ${text.length} chars")
     val player = ExoPlayer.Builder(this).build()
     ttsPlayer = player
     // Cleans up player state WITHOUT reporting done — used on an error path that's about to hand
@@ -821,10 +907,12 @@ class BroBackgroundService : Service() {
       try { player.release() } catch (e: Exception) { /* already released */ }
     }
     fun finish() {
+      remoteLog("fetchAndPlayFishTts: finish() — ${System.currentTimeMillis() - utteranceStartedAtMs}ms since playback attempt started")
       cleanup()
       onDone?.invoke()
     }
     fun fallBackToSystemTts() {
+      remoteLog("fetchAndPlayFishTts: falling back to system TTS — ${System.currentTimeMillis() - utteranceStartedAtMs}ms since playback attempt started")
       cleanup()
       speakSystemTts(text, onDone) // this one utterance still deserves to be heard, even late
     }
@@ -833,11 +921,24 @@ class BroBackgroundService : Service() {
         AudioAttributes.Builder().setUsage(C.USAGE_ASSISTANT).setContentType(C.AUDIO_CONTENT_TYPE_SPEECH).build(),
         /* handleAudioFocus= */ false, // matches the old MediaPlayer path, which never requested focus either
       )
+      // Every state logged, not just ENDED — added while chasing a real, confirmed-live gap: a
+      // reply the server confirmed it fully streamed apparently never reached STATE_ENDED on this
+      // device, and there was previously zero visibility into what state it WAS actually in
+      // (still buffering? stuck ready-but-not-playing? never got past idle?) — this closes that.
+      fun stateName(state: Int) = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> "UNKNOWN($state)"
+      }
       player.addListener(object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+          remoteLog("ExoPlayer onIsPlayingChanged($isPlaying)")
           if (isPlaying) assistantSpeaking = true
         }
         override fun onPlaybackStateChanged(state: Int) {
+          remoteLog("ExoPlayer onPlaybackStateChanged(${stateName(state)})")
           if (state == Player.STATE_ENDED) finish()
         }
         override fun onPlayerError(error: PlaybackException) {

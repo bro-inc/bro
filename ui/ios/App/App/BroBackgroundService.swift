@@ -277,17 +277,28 @@ final class BroBackgroundService: NSObject {
 
   // MARK: - Wallet handoff: always needs the real app
 
+  // No longer speaks unconditionally — confirmed directly as a real, live bug, by request (same
+  // one hit on Android — see BroBackgroundService.kt's own comment): this fired on every wallet
+  // message regardless of whether the app was even open, so when it was (the normal case), the
+  // user heard two separate voice lines land within milliseconds of each other — the main
+  // agent's own spoken reply and this hardcoded prompt, talking over each other. The main agent
+  // already says something natural about it in the same turn it releases a wallet request (see
+  // unlock_wallet's own description in agent.js) — nothing left for this to add there. Only
+  // genuinely useful when the app isn't open to receive the delivered message at all, which
+  // `delivered` already distinguishes — so `speak` moved into that branch.
   private func handleWalletMessage(id: String, type: String, payload: [String: Any]) {
     let prompt = walletPrompt(for: type)
-    speak(prompt)
     let delivered = BroBackgroundPlugin.forwardBridgeMessage(id: id, type: type, payload: payload)
     if delivered {
       NSLog("[BroBackground] wallet message (\(type)) delivered live to foregrounded app")
     } else {
       // No JS listener attached (app not open) — cache it so app.js's consumePendingRequest()
-      // picks it back up the moment the app opens, and let the notification carry the rest.
+      // picks it back up the moment the app opens, and let the notification (+ this fallback
+      // voice line, since there's no conversational reply to have already covered it) carry the
+      // rest.
       NSLog("[BroBackground] wallet message (\(type)) — app not open, caching + notifying")
       cachePendingRequest(id: id, type: type, payload: payload)
+      speak(prompt)
       showNeedsAttentionNotification(prompt)
     }
   }

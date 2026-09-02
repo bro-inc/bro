@@ -16,47 +16,44 @@
 // another person's request, by construction, not by convention.
 //
 // Two namespaces now, because they scope differently:
-//   - `identities` — keyed by "type:identityValue" (e.g.
-//     "google_oauth:mundra.akshat1218@gmail.com"), NOT by domain. A Google account is a reusable
-//     sign-in method used across many sites, not owned by any one of them, so it's stored once and
-//     referenced everywhere — this is what un-defers the old per-account gap (two Google accounts
-//     are just two identity rows now, not one slot fighting over accounts.google.com).
+//   - `identities` — keyed by "credentialDomain:identifierValue" (e.g.
+//     "accounts.google.com:mundra.akshat1218@gmail.com"), NOT by the site that first linked to
+//     it and NOT by any display title. A sign-in method (an OAuth account, an SSO/NetID) is
+//     reusable across many sites, not owned by any one of them, so it's stored once keyed on
+//     wherever it's actually verified and referenced everywhere — this is what makes two
+//     different sites that redirect through the same IdP resolve to the same row, and what keeps
+//     two different model-generated titles for the same real credential from ever forking into
+//     two rows (see identityKey below).
 //   - `siteLogins` — keyed by domain (siteKeyFromUrl), just a thin pointer: which identities
 //     have been used at this site before, and which one is the default. No credential data
 //     lives here, only references into `identities`.
 //
-// PROVIDERS (below) is a small hardcoded table, not stored data — it's what lets the wallet
-// show a real logo and ask the right one/two/three questions for "add new X" without ever
-// having to visit the provider's actual page first. Two field lists per provider:
-// `identityFields` (what's shown in the UI — email, username, phone) and `secretFields`
-// (what actually gets typed into the real login form — password, or a username+password
-// pair for SSO). `email_otp`/`phone_otp` have no secretFields at all: there's nothing to
-// store, a fresh code is requested every time, which is also why they're structurally
-// unresolvable by type_saved. Kept as two separate providers rather than one generic "otp"
-// type specifically so the wallet always shows the identity labeled as what it actually is
-// (an email vs. a phone number) instead of a vague "code" entry — a real UX complaint hit
-// directly: a single combined-identifier login page ("Enter phone number or email") was
-// being forced into `email_otp` even when the value was a phone number. `load_login`'s tool
-// description now tells the model to offer both as separate picker rows on a page like that,
-// rather than guessing one.
+// There used to be a hardcoded PROVIDERS table here — one entry per known sign-in method
+// (google_oauth, sso, email_otp, ...) declaring its exact field list up front, so the wallet
+// could show the right form without ever visiting the real page first. Deleted: it meant every
+// new sign-in method (a new SSO IdP, a new OAuth provider) needed a dev to add a table entry
+// before the agent could handle it at all. The model reads the page live instead, so identities
+// are no longer typed by a fixed enum:
 //
-// `clickThrough: true` marks providers whose secretFields do NOT belong on the current page
-// at all — "Continue with Google" is a button, not a form; its password field only exists on
-// accounts.google.com, reached after a real click and page navigation. Without this flag, a
-// real bug was hit directly: the model asked for the Google password, then just typed it into
-// whatever field was nearest on the *original* site instead of ever clicking through — the
-// confirmation message load_login returns branches on this flag specifically so that can't
-// happen (see agent.js's resolveLoadLogin).
-export const PROVIDERS = {
-  password: { label: "Password", logo: "🔒", identityFields: ["username"], secretFields: ["password"] },
-  google_oauth: { label: "Google", logo: "🔴", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
-  apple_oauth: { label: "Apple", logo: "⚪", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
-  github_oauth: { label: "GitHub", logo: "⚫", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
-  microsoft_oauth: { label: "Microsoft", logo: "🟦", identityFields: ["email"], secretFields: ["password"], clickThrough: true },
-  sso: { label: "SSO", logo: "🏢", identityFields: ["email"], secretFields: ["username", "password"], clickThrough: true },
-  email_otp: { label: "Email", logo: "✉️", identityFields: ["email"], secretFields: [] },
-  phone_otp: { label: "Phone number", logo: "📱", identityFields: ["phone"], secretFields: [] },
-};
+//   - There's always exactly one identifier field (email, username, phone, NetID — whatever the
+//     page actually asks for first). It's never a secret; the model types it directly, in the
+//     open, as soon as it's visible.
+//   - Nothing is asked in advance about what comes after it. The model waits for an actual
+//     secret-shaped field to render (password, one-time code, security answer) before treating
+//     this as a save-worthy identity at all — see save_login/resolveSaveLogin in agent.js. A
+//     one-time code is itself never saved even though it's secret-shaped (a fresh one is always
+//     required) — same as the old email_otp/phone_otp having no secretFields, just decided live
+//     now instead of by a fixed type.
+//   - `clickThrough: true` still exists per-identity (asserted by the model per page, not looked
+//     up from a table) — marks identities whose secret field(s) live on a DIFFERENT page reached
+//     by clicking a button first (any OAuth-style or SSO redirect), not the current one. Same bug
+//     this originally fixed still applies: without it, a click-through secret gets typed into the
+//     wrong page's nearest field instead of the one it actually belongs to.
+//
+// No icon bucket for now — every identity shows the same generic lock icon in the wallet sheet.
+// A closed icon-type set was tried and pulled back out deliberately: it's a UI-only concern, not
+// worth the model having to classify every option into one of a handful of buckets before this
+// is even proven out. Can come back later without touching the identity shape at all.
 
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
@@ -131,39 +128,74 @@ export function siteKeyFromUrl(url) {
   }
 }
 
-// --- identities (per-user, provider-scoped — see PROVIDERS above) ---
+// --- identities (per-user, keyed on domain + identifier — see the note above) ---
 
-// "type:identityValue", e.g. "google_oauth:mundra.akshat1218@gmail.com" — keyed on the
-// identity field alone (never the secret), so the same real-world account always resolves to
-// the same row no matter which site it's being linked from.
-function identityKey(type, values) {
-  const provider = PROVIDERS[type];
-  if (!provider) throw new Error(`Unknown provider type "${type}". Known: ${Object.keys(PROVIDERS).join(", ")}.`);
-  return `${type}:${values[provider.identityFields[0]]}`;
+// "domain:identifierValue", e.g. "accounts.google.com:mundra.akshat1218@gmail.com" — keyed on
+// where the credential is actually collected/verified plus the one identifier value (never the
+// secret), NOT on which site first linked to it and NOT on any freeform title the model came up
+// with. This is what makes reuse work correctly: two different titles generated on two different
+// occasions for the same real IdP+identifier ("SSO" vs. "University login") still collapse to
+// the same row, the same way google_oauth used to regardless of display label.
+function identityKey(domain, identifierValue) {
+  return `${domain}:${identifierValue}`;
 }
 
 export function getIdentity(userId, key) {
   return loadStore(userId).identities[key] || null;
 }
 
-// `values` must cover every identityField + secretField for this provider type (email_otp has
-// no secretFields, so just the identity fields there). Returns the key so the caller can link
-// it to a site and set it active for the task immediately.
-export function saveIdentity(userId, type, values) {
+// `entry`: { domain, title, clickThrough, identifierField: {name, value}, secrets: {name: value,
+// ...} }. `domain` is the page that actually collects/verifies the credential (the IdP for a
+// click-through identity, the site itself otherwise) — see identityKey above for why that's the
+// key, not the title. Returns the key so the caller can link it to a site and set it active for
+// the task immediately.
+export function saveIdentity(userId, entry) {
   const store = loadStore(userId);
-  const key = identityKey(type, values);
-  store.identities[key] = { type, ...values, savedAt: new Date().toISOString() };
+  const key = identityKey(entry.domain, entry.identifierField.value);
+  store.identities[key] = { ...entry, savedAt: new Date().toISOString() };
   saveStore(userId, store);
   return key;
 }
 
-// All identities of one provider type this user has, across every site they've ever used it at
-// — this is what lets "add new Google" on a second site offer your existing Google identity
-// instead of asking you to retype the password, the same way a wallet doesn't ask you to
-// re-enter a card you already have just because a new merchant accepts it.
-export function listIdentitiesByType(userId, type) {
+// Every identity this user has saved, across every site they've ever used one at — this is what
+// lets "add new" on a second site offer an existing identity instead of asking to retype the
+// password, the same way load_saved_card doesn't filter cards by merchant either. No bucketing
+// by kind (no icon field to bucket on) — every saved identity is a candidate everywhere; the
+// picker itself is what makes a wrong one a one-tap non-issue, not filtering it out up front.
+export function listIdentities(userId) {
+  return Object.entries(loadStore(userId).identities).map(([key, entry]) => ({ key, ...entry }));
+}
+
+// What agent.js's list_saved_logins tool actually returns to the model — never a secret, just
+// enough to decide (and for load_login to later resolve unambiguously). Two things make an
+// identity worth surfacing on a given site: `clickThrough` (an OAuth/SSO-style identity is
+// portable by construction — see agent.js's note on why `global` collapsed into this same flag
+// rather than being tracked separately) or having actually been used at THIS site before
+// (`siteLogins[site].used`, which also covers a plain, non-portable username+password pair that
+// only ever makes sense on the one site it was saved for). No matching logic beyond that — no
+// title/type classification to decide whether a global identity actually applies to what a new
+// site is offering; the model reads `title` itself and reasons about it directly.
+export function listReusableIdentities(userId, site) {
+  const store = loadStore(userId);
+  const usedKeys = new Set(store.siteLogins[site]?.used ?? []);
+  return Object.entries(store.identities)
+    .filter(([key, entry]) => entry.clickThrough || usedKeys.has(key))
+    .map(([key, entry]) => ({
+      title: entry.title,
+      id: entry.identifierField.value,
+      clickThrough: !!entry.clickThrough,
+      usedAtThisSite: usedKeys.has(key),
+    }));
+}
+
+// Resolves what load_login(title, id) actually needs to activate — matched on exactly the pair
+// list_saved_logins handed the model back, not on the wallet's own domain-keyed identity key
+// (the model never sees that key at all). Returns every match, plural — callers decide what to
+// do with more than one (agent.js errors back to the model rather than guessing, since a title
+// collision between two genuinely different credentials is possible, if unlikely).
+export function findIdentitiesByTitleAndId(userId, title, id) {
   return Object.entries(loadStore(userId).identities)
-    .filter(([, entry]) => entry.type === type)
+    .filter(([, entry]) => entry.title === title && entry.identifierField.value === id)
     .map(([key, entry]) => ({ key, ...entry }));
 }
 
@@ -200,9 +232,7 @@ export function deleteSiteLogin(userId, site) {
 
 // Display string for pickers/confirmations — logo + identity value, never the secret.
 export function describeIdentity(entry) {
-  const provider = PROVIDERS[entry.type];
-  const idValue = entry[provider.identityFields[0]];
-  return `${provider.logo} ${provider.label} — ${idValue}`;
+  return `${entry.title} — ${entry.identifierField.value}`;
 }
 
 // Cards used to live here too (encrypted at rest, decrypted via phone.js's server-side passphrase

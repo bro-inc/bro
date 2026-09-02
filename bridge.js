@@ -1,6 +1,6 @@
 // Replaces prompts.js. prompts.js was terminal scaffolding to get agent.js/wallet.js working
 // fast (readline) — this is the real thing it was always standing in for: every
-// human-in-the-loop gate (load_login, load_saved_card, ask_user, request_confirmation, plus
+// human-in-the-loop gate (ask_user_login, load_saved_card, ask_user, request_confirmation, plus
 // phone.js's passphrase prompt) now round-trips over a WebSocket to the app UI instead of
 // stdin. agent.js/wallet.js/phone.js don't otherwise change — they call named functions here
 // exactly like they called prompts.js's, just with structured payloads instead of pre-formatted
@@ -90,32 +90,28 @@ function request(userId, type, payload, taskId) {
   });
 }
 
-// --- wallet sheet: load_login's three steps (see agent.js's resolveLoadLogin) ---
+// --- wallet sheet: ask_user_login's one step (see agent.js's resolveAskUserLogin) ---
+//
+// `confirmDefaultLogin`/`pickLogin` (the site-default confirm and existing-identity picker
+// steps) used to live here too — removed along with the `load_login` tool itself: both were
+// phone-sheet tap flows, and there's no path back to a saved identity right now for either to
+// operate on (see agent.js's note above resolveAskUserLogin). Rebuild voice-first, not as these
+// same two functions, when that reuse path comes back.
 
-// Step 1, only when a site has a saved default: two rows, "Use this" / "No, choose another" —
-// rendered inside the wallet sheet, not the question dropdown (this is a wallet decision, not a
-// generic agent question).
-export async function confirmDefaultLogin(userId, { site, identityLabel, providerType }, taskId) {
-  const { value } = await request(userId, "wallet_confirm_default_login", { site, identityLabel, providerType }, taskId);
-  return value === true;
-}
-
-// Step 2: "Login to {site}" — identities already used here or matching a supported provider
-// (most-recent-used first, sheet renders the ordering), plus one "Add {Provider} account" row
-// per provider the current page actually supports. `candidates`/`addRows` are pre-shaped so the
-// UI never has to know about wallet.js's PROVIDERS table itself.
-export async function pickLogin(userId, { site, candidates, addRows }, taskId) {
-  return request(userId, "wallet_pick_login", { site, candidates, addRows }, taskId);
-  // -> { cancelled: true } | { pick: <identity key> } | { addNew: <provider type> }
-}
-
-// Step 3 (only on "add new"): one field per identityField + secretField the provider declares.
-// The sheet builds the form from this list — nothing provider-specific is hardcoded client-side.
-// `previousValues`/`error` are set on a retry after report_credential_result(success: false,
-// reason) — see agent.js: the sheet pre-fills the form with what was just typed and shows the
-// failure reason instead of starting the whole add-account flow over from a blank form.
-export async function collectIdentity(userId, { type, label, identityFields, secretFields, previousValues, error }, taskId) {
-  const { values } = await request(userId, "wallet_collect_identity", { type, label, identityFields, secretFields, previousValues, error }, taskId);
+// Fired from ask_user_login (agent.js, behind the same wallet_pending gate as pickCard below —
+// see waitForWalletGate), once an actual secret-shaped field is visible mid-sign-in — not
+// immediately when the sub-agent first notices a sign-in page, since there's no fixed field
+// list to ask for up front. `identityFields` carries the identifier field NAME only when it
+// hasn't been collected yet (the sheet asks for it); when the sub-agent already asked the human
+// for it and typed it onto the real page itself, `identityFields` is empty and the sheet only
+// asks for `secretFields` — the identifier is folded into the saved identity either way, just
+// not re-shown to the human when it's already known. `previousValues` is set when the model
+// passed `last: true` (a retry) — the sheet pre-fills the form with what was just typed so a
+// typo is a one-field fix, not a restart. No `error` prop — a failure has no dedicated tool call
+// at all any more (see agent.js's resolveAddToWallet), the reason is just spoken by the main
+// agent as whatever `context` the model's next ask_user_login call supplied, not shown here.
+export async function collectIdentity(userId, { label, identityFields, secretFields, previousValues }, taskId) {
+  const { values } = await request(userId, "wallet_collect_identity", { label, identityFields, secretFields, previousValues }, taskId);
   return values;
 }
 
@@ -134,13 +130,14 @@ export async function pickCard(userId, taskId) {
 // The sheet validates client-side (Luhn/expiry/CVV/zip — same rules as wallet.js's own
 // validateExpiry/validateCvv/validateZip/luhnCheck, mirrored in ui so it can retry inline
 // without a round trip per keystroke) and only resolves once a fully valid card comes back.
-// `previousCard`/`error` — same retry-prefill shape as collectIdentity above, driven by
-// report_credential_result(kind: "card", success: false, reason) in agent.js. Can also resolve
-// `{ cancelled: true }` now — a "back" out of the form to the card list, for when the card that
-// was just entered (or just failed) isn't the one to keep fighting with; agent.js's
-// pickOrAddCard loops back to pickCard on that outcome rather than being stuck on this form.
-export async function collectCard(userId, { previousCard, error } = {}, taskId) {
-  const result = await request(userId, "wallet_collect_card", { previousCard, error }, taskId);
+// No pre-fill/`error` on a retry — unlike the login side, a card retry (agent.js's
+// pickOrAddCard, called fresh via load_saved_card again) just starts blank, by request; simpler
+// than carrying the same `last`-style pre-fill machinery for cards too. Can also resolve
+// `{ cancelled: true }` — a "back" out of the form to the card list, for when the card that was
+// just entered (or just failed) isn't the one to keep fighting with; agent.js's pickOrAddCard
+// loops back to pickCard on that outcome rather than being stuck on this form.
+export async function collectCard(userId, taskId) {
+  const result = await request(userId, "wallet_collect_card", {}, taskId);
   return result.cancelled ? { cancelled: true } : { label: result.label, card: result.card };
 }
 
@@ -150,7 +147,7 @@ export async function collectCard(userId, { previousCard, error } = {}, taskId) 
 // decides when to surface them and resolves them by reasoning over the whole conversation, not a
 // rigid per-request answer round trip. See project.md.
 
-// Fired once — from agent.js's report_credential_result(kind: "card", success: true) — to
+// Fired once — from agent.js's add_to_wallet({ kind: "card" }) — to
 // actually persist a freshly-collected card on-device now that it's confirmed to have worked
 // (see CardVaultPlugin.kt/handleSaveCard's own comments for why this doesn't happen at collection
 // time). Deliberately timed out rather than left to `request()`'s normal no-timeout wait: every

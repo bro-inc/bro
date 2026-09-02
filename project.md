@@ -35,15 +35,18 @@ only collapses the tool-call round trip, not the underlying keystrokes — it st
 real click+type operations, just from one model turn instead of N. Returns a per-field
 ok/error outcome rather than failing the whole call on the first miss, so a stale ref or a
 popup stealing focus only needs that one field re-snapshotted and retried, not the whole
-form re-typed. `load_saved_card()` and `load_login({providers})` always show a picker (even
-with one saved option, or none) so a card/identity can be selected, added, or the flow
-cancelled, before any field is used — there's no separate discovery call, the picker itself
-is the discovery mechanism for both. `ask_user({questions})` asks a batch of plain-text
-questions over `bridge.js`'s `/bridge` round trip — quantities, dates, which linked account,
-a one-time code, or anything else that isn't a login/payment method (those go through
-`load_login`/`load_saved_card` instead); `ui/conversation` speaks these and answers them by
-voice (see its own section below). `request_confirmation({summary})` is a general pre-commit
-gate (Book/Pay/Submit/Confirm/Send, not just payments) — declining stops the task.
+form re-typed. `load_saved_card()` always shows a picker (even with one saved option, or
+none) so a card can be selected, added, or the flow cancelled, before any field is used —
+there's no separate discovery call, the picker itself is the discovery mechanism. Logins
+have no picker at all right now (see the Login flow section) — `ask_user_login({title,
+clickThrough, idField, secretFields})` is the one login tool, gated behind `unlock_wallet` the
+same as `load_saved_card`, called once a secret field is visible. `ask_user({questions})` asks
+a batch of plain-text questions over
+`bridge.js`'s `/bridge` round trip — quantities, dates, which linked account, a one-time
+code, which sign-in option to use, or anything else that isn't a payment method (those go
+through `load_saved_card` instead); `ui/conversation` speaks these and answers them by voice
+(see its own section below). `request_confirmation({summary})` is a general pre-commit gate
+(Book/Pay/Submit/Confirm/Send, not just payments) — declining stops the task.
 
 `runTask` (`agent.js`) is a plain single-task-flow: run the tool loop until `end_task` (or a
 bare no-tool-call reply, treated the same) produces a real result, close the browser
@@ -117,7 +120,7 @@ Not done: an actual mobile app / push-notification + biometric flow (currently a
 `askSecret` prompt stands in for "the phone"); multi-card/multi-user phone-passphrase
 management if this ever serves more than one person; and the login/identity side still uses
 the older `WALLET_MASTER_KEY`-only model by design (unattended browsing needs to work with
-nobody present, so it can't get this same treatment — see PROVIDERS/`load_login` above).
+nobody present, so it can't get this same treatment — see `ask_user_login` above).
 
 Two more real gaps identified and reasoned through (the phone unlocking a card is not the
 end of the exposure — the backend still momentarily holds the plaintext to actually type it,
@@ -147,46 +150,104 @@ at all; that part is structurally unavoidable given this architecture, not a bug
   (issuer-enforced, not app-enforced) is still the strongest available mitigant, discussed
   but not implemented.
 
-Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
-(`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
-verified directly (same identity reused across two sites without retyping the secret,
-per-site default resolves correctly). Two real live runs against Uber/Google surfaced three
-bugs, all fixed since — none re-verified live yet, that's the next real test:
+Login flow: fully dynamic now, no hardcoded provider table. There used to be a `PROVIDERS`
+enum in `wallet.js` (`password`, `google_oauth`, `sso`, `email_otp`, ...) declaring each
+provider's exact field list up front — deleted, because every new sign-in method (a new SSO
+IdP, a new OAuth provider) needed a dev to add a table entry before the agent could handle
+it. The model now reads each sign-in page live instead, governed by one principle rather
+than a type enum: **there's always exactly one identifier field, and it's never a secret —
+type it directly, in the open, the moment it's visible; only once an actual secret-shaped
+field (password, one-time code, security answer) renders does this become a save-worthy
+identity at all.** A one-time code is itself never saved even though it's secret-shaped (a
+fresh one is always required) — decided live per field now, not by a fixed
+`email_otp`/`phone_otp` type.
 
-1. The model guessed provider type `"password"` off a page that only showed a single
-   identity field + Continue, before any password field was actually visible — Uber's real
-   flow decides password vs. OTP only on the next screen. `load_login`'s tool description
-   now tells the model not to commit to `"password"` until a password field is actually on
-   screen.
-2. That same ambiguous field ("Enter phone number or email") was being forced into
-   `email_otp` even when the value was a phone number — a real UX complaint (the picker
-   showed "email code" for what might be a phone login). Added `phone_otp` as its own
-   `PROVIDERS` entry, labeled plainly ("Email" / "Phone number", not the OTP mechanism).
-   The full "don't guess password too early" paragraph was cut down to trust the model to
-   pass every plausible option and let the picker sort it out — but that regressed live: the
-   model (DeepSeek) went right back to guessing `"password"` for a bare "phone number or
-   email" + Continue field with no password input anywhere on screen. Trusting it fully
-   didn't hold up in practice, so one clause is back (not the paragraph): `"password"` means
-   an actual password field is visible right now, a bare identity field with just a
-   Continue/Next button isn't one yet.
-3. Picking "Continue with Google" then typing the Google password/email typed them straight
-   into the *original* site's own form instead of ever clicking through, because
-   `load_login`'s confirmation message didn't say where those fields actually belonged.
-   Fixed with a `clickThrough` flag on `PROVIDERS` (true for every OAuth-style + `sso`
-   entry) and a branched message (`loginResultMessage` in `agent.js`) that explicitly
-   sequences "click this button first, only type on the page it lands on" for those
-   providers, vs. "type directly here" for `password`. This bug also had a root cause one
-   layer down in `tools.js`: Google's sign-in opened a genuinely new browser tab/window, and
-   the click-through fix above would have kept targeting the original, now-stale tab either
-   way. `tools.js` tracked exactly one `Page` per task with no popup awareness at all —
-   fixed with `page.on("popup", ...)` tracking (page-scoped deliberately, not
-   context-level — the LOCAL_CDP_URL context is the real shared browser profile, and a
-   context-level listener would reassign the task's active page for a popup opened by a
-   totally unrelated tab), including reverting back to the opener when the popup closes
-   itself (Google's common pattern on successful sign-in). This is also what makes "click
-   whichever already-signed-in Google account" actually reachable — that click was always
-   supposed to just work as plain browsing, but had nothing to click on since the popup
-   wasn't tracked at all.
+One tool implements a brand-new (or retried) login: `ask_user_login({title, clickThrough,
+idField: {name, value?}, secretFields, context, last?})` — a human-in-the-loop gate, same
+class as `ask_user`/`load_saved_card`. There's no separate discovery/picker tool for a new
+credential — the model just reads the sign-in page itself: if it offers more than one option
+(password, Google, SSO, ...), it asks which one via plain `ask_user`, out loud, before doing
+anything else; with only one option, it just proceeds.
+
+`idField.value` is what makes the same tool cover both real shapes a login can take, not two
+separate tools:
+- **Single-page** (identifier + a secret field both visible together, e.g. Instagram's
+  username/email/phone + password): call `ask_user_login` with `idField: {name}` — no
+  `value` — the moment the secret field is visible. The vault screen asks for *both* the
+  identifier and the secret(s) together.
+- **Multi-page** (identifier-only screen, then a redirect to where the secret actually is,
+  e.g. SSO): `ask_user` the human for the identifier value out loud, type it directly onto
+  the real page yourself (still not a secret, still done in the open, not through the vault),
+  keep going until the secret field renders, THEN call `ask_user_login` with `idField: {name,
+  value}` already filled in. The vault screen does NOT re-ask for the identifier in this case
+  — only the secret field(s) — but the identifier is still folded into the saved identity
+  either way, so it's there for `load_login` to reuse next time (see below).
+
+`context` (required) is the exact text the main agent says, close to verbatim, before
+releasing the `wallet_pending`/`unlock_wallet` gate — first-time collection ("logging into
+Instagram") and a retry ("that didn't work, wrong password — pulling it back up") are just
+different `context` strings on the same call, no branching anywhere for which case it is.
+`last: true` pre-fills the form from whatever's currently active for this task (the fields
+from the attempt that just failed), so a retry is a one-field fix rather than a full retype.
+
+**Saved-login reuse.** `load_login` is the reuse mechanism: `list_saved_logins()` (no args)
+returns every reusable identity — every global (click-through) identity, since an OAuth/SSO
+login redirects to the same real IdP no matter which site sent you there, plus every identity
+already used specifically at the current site before (this also covers a plain, non-portable
+username+password pair) — as plain `{title, id, clickThrough, usedAtThisSite}` data, never a
+secret, safe for the model to read directly. There's no matching/classification logic
+deciding whether a global identity applies to what the current page is offering (no icon/type
+bucket exists to match on) — the model reads `title` itself and reasons about it (e.g.
+matching a saved "GitHub" identity to a button worded "Sign in with GitHub" even though the
+phrasing differs). If one clearly applies, the model can ask the human out loud, or just
+decide for itself and call `load_login(title, id)` silently, no announcement either way —
+reusing an already-trusted credential isn't treated as a new trust decision. `load_login`
+resolves the exact `(title, id)` pair against the wallet (`findIdentitiesByTitleAndId` in
+`wallet.js`), errors back to the model on zero or multiple matches rather than guessing, and
+— unlike `ask_user_login`/`load_saved_card` — is NOT routed through the `wallet_pending`/
+`unlock_wallet` gate at all: no phone interaction, no pause, straight server-side decrypt and
+activate, the same trust level `WALLET_MASTER_KEY` already implies for the rest of the wallet
+file. `ask_user_login`'s tool description says explicitly to check `list_saved_logins` first
+— it's only for a genuinely new credential (or a retry of one).
+
+`add_to_wallet({kind: "login" | "card"})` is the only thing that persists a freshly-collected
+credential — called once sign-in/payment is confirmed to have actually worked. There's no
+failure counterpart: if it didn't work, nothing gets called at all — the model just tells the
+user what happened and calls `ask_user_login`/`load_saved_card` again to retry. A credential
+earns a spot in the wallet by working, not by being typed once.
+
+Wallet identities are keyed on `credentialDomain:identifierValue` (`identityKey`/
+`saveIdentity` in `wallet.js`), not on provider type or on the site that first linked to
+it — this is what makes the same identity reusable across every site that redirects through
+the same place (two different UW sites both hitting `weblogin.washington.edu` resolving to
+one saved identity, not two), and what keeps two different model-generated titles for the
+same real credential from ever forking into two rows. One known approximation: `ask_user_login`
+links `siteLogins` to whatever domain it's actually standing on when it fires, which for a
+click-through/redirect login is the credential domain, not necessarily the original site the
+sign-in started on — there's no discovery call to have captured that distinction.
+
+Field-level redaction (`redactSnapshot` in `tools.js`) works on two layers, because ref
+numbers get reassigned on every snapshot even when nothing changed (so a ref alone can't be
+trusted to still identify the same field on a later snapshot): a tracked-ref pass blanks any
+line whose ref was typed into via `type_saved` this task, plus a live check for any untracked
+`type="password"` field; underneath that, an unconditional plaintext pass
+(`redactSecretValues`) scans the whole snapshot text for the literal typed value and blanks it
+wherever it appears, regardless of which ref currently carries it. That second pass is what
+actually makes reassignment safe — it doesn't depend on ref tracking at all. `type_saved` does
+not clear a field before typing into it; the model is expected to know from context (e.g. a
+retry) whether a field needs clearing first and do it itself.
+
+`exec_js`'s only protection against reading a tracked field's real content is
+`redactSecretValuesDeep` (`tools.js`) — an exact-substring match against the known plaintext,
+scrubbing whatever the JS returns. That's a backstop against a literal, untransformed read, not
+a guarantee: a transform (reversed, encoded, hashed) or a comparison query (length, a
+char-by-char guess) returns something that was never the tracked string itself, so there's
+nothing for the substring match to catch. This is accepted as a structural limit, not something
+considered closed — the actual boundary is the model never having a legitimate reason to
+attempt it, reinforced directly on both `exec_js`'s and `type_saved`'s own tool descriptions as
+a hard rule, not a soft suggestion.
+
+Not yet re-verified live against a real SSO flow.
 
 Needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER=grok`),
 `WALLET_MASTER_KEY` (any long random string — encrypts the wallet), plus either
@@ -231,7 +292,7 @@ via `bb.sessions.list()` right after, not left dangling.
 
 Real login into this persistent context (e.g. signing into a Google account so future
 sessions skip that step entirely) has to be done by a real terminal session, not this one —
-`ask_user`/`load_login`'s email/password prompts need an actual human typing at a real TTY;
+`ask_user`/`ask_user_login`'s email/password prompts need an actual human typing at a real TTY;
 non-interactive invocations here just read empty piped input and auto-cancel any picker.
 Run `LOCAL_CDP_URL= node --env-file=.env agent.js "go to accounts.google.com and sign in to
 my Google account"` directly in your own terminal (the leading `LOCAL_CDP_URL=` override
@@ -248,18 +309,14 @@ task's tab explicitly (`page.close()`) before disconnecting Playwright's remote 
 alone leaves it (and every `spawn_parallel` child's tab) open in the real browser. Other
 unrelated tabs in the profile are of course untouched.
 
-The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
-directly derives the encryption key — no per-user derivation yet). One encrypted file,
-`data/wallet/wallet.enc.json` (gitignored), AES-256-GCM, scrypt-derived key. Three
-namespaces: `identities` (global, keyed by `"type:identityValue"` — e.g.
-`"google_oauth:name@gmail.com"` — not by domain, since a sign-in method is reused across
-sites the same way a card is), `siteLogins` (keyed by domain, a thin pointer holding which
-identity keys have been used at that site and which one is the default — no credential data
-lives here), and `cards` (keyed by a label you choose, unchanged). This un-defers what used
-to be a known gap: two Google accounts used to fight over one `accounts.google.com` slot;
-now they're just two `identities` rows, and any site can point its default at either one.
-New cards are validated at entry (Luhn checksum, expiry not already past, CVV length
-matched to detected brand, zip format) the same way a password manager does —
+The wallet (`wallet.js`) is per-user: one encrypted file per user
+(`data/wallet/<safe userId>.enc.json`, gitignored), AES-256-GCM, key scrypt-derived from
+`WALLET_MASTER_KEY` combined with the userId — see the Login flow section above for the
+`identities`/`siteLogins` namespace shapes and current identity keying. `cards` may still
+exist as an inert leftover key in an old wallet file — nothing server-side reads or writes
+it any more, card storage moved fully on-device (`CardVaultPlugin.kt`, see Card/payment flow
+above). New cards are validated at entry (Luhn checksum, expiry not already past, CVV
+length matched to detected brand, zip format) the same way a password manager does —
 typo-catching only, not proof the card is real/active/funded. No `type="password"` guard on
 which fields `type_saved` will type into (removed by design — the risk direction is a page
 faking a field as a credential target, not the tool typing into the wrong one; a redaction
@@ -267,44 +324,18 @@ pass in `takeSnapshot` still independently blanks any live `input[type="password
 regardless of which tool touched it, as defense in depth on top of the tracked-ref
 redaction).
 
-`PROVIDERS` (in `wallet.js`) is a small hardcoded table — logo, `identityFields`,
-`secretFields` — for the handful of branded sign-in methods (`password`, `google_oauth`,
-`apple_oauth`, `github_oauth`, `microsoft_oauth`) plus two generic-icon fallbacks that cover
-everything else without needing per-institution knowledge: `sso` (identity = org email,
-secrets = username + password — nearly all enterprise/school IdPs collapse to this
-underneath their branding) and `email_otp` (identity = email, no secrets at all — a fresh
-code every time, nothing to store). Adding a provider is never a page visit: it's exactly
-`provider.identityFields.concat(provider.secretFields)` asked in order, same as
-`collectNewCard`.
-
-`load_login({providers})` replaces the old `sites`/`authMethod`/`list_saved_fields`
-machinery in one tool, mirroring `load_saved_card` exactly — no separate discovery call,
-the picker is the discovery mechanism. `providers` is whatever sign-in options the model
-actually read off the current page (type + exact button label), so "add new X" only ever
-offers methods the site actually supports. Flow: if the site has a saved default identity,
-ask "use this?" (one yes/no, the common case) — otherwise, or on "no", show every identity
-already used at this site *plus* any other wallet identity matching one of the site's
-supported provider types (so a Google identity added on one site shows up unprompted on the
-next site that also offers Google, no retyping — verified directly against `wallet.js`:
-linking the same identity key to two different domains needs the secret typed exactly
-once), plus one "Add new X" row per supported provider. Picking "add new" asks exactly that
-provider's fields and saves+links it as a reusable identity; picking an existing one just
-links it. Sets the task's active identity either way, consumed by `type_saved`'s
-`email`/`username`/`password` fields the same way `load_saved_card` feeds its card fields.
-
 Google/Apple/GitHub sign-in is **not** treated as unsupported — "Continue with Google" is
-just one more provider row in `load_login`'s picker, clicked once selected/added like any
-other UI element. The only real stop condition is something genuinely out-of-band that
-can't be clicked or typed through at all — a CAPTCHA, or a passkey/biometric prompt. An
-OTP code is not out-of-band in that sense: `email_otp` is a normal provider (identity =
-email, no stored secret), and the code itself is collected each time via plain `ask_user`
-— structurally unresolvable by `type_saved` since it has no field for it, so nothing has to
-tell the model not to try.
+just one more sign-in option, clicked once the model decides (or the user says) to use it,
+like any other UI element. The only real stop condition is something genuinely out-of-band
+that can't be clicked or typed through at all — a CAPTCHA, or a passkey/biometric prompt. A
+one-time code is not out-of-band in that sense: it's collected each time via plain
+`ask_user`, never a `ask_user_login` secretField, so nothing has to tell the model not to try
+saving it.
 
-The system prompt itself carries almost none of this — trimmed to one sentence (never type
-a credential via exec_js, since a snapshot would leak it straight back) since the tool
-descriptions already say the rest: which tool to call when, when to ask, what to do on a
-payment/login page.
+The system prompt itself carries almost none of the login logic — trimmed to one sentence
+(never type a credential via exec_js, since a snapshot would leak it straight back) since
+the tool description (`ask_user_login`) already says the rest: which tool to call when, when to
+ask, what to do on a payment/login page.
 
 ## File workspace — applying to jobs (`files.js`)
 A per-user flat file store so the agent can carry a résumé/cover letter between sites: save
@@ -410,8 +441,9 @@ runs it eventually (not built yet).
   matches newlines, which let a parent line with no value of its own (e.g. a plain container
   marker ending in `:`) swallow the entire next line, including its own ref, into what looked
   like the first line's "value" — also caught by testing, not by inspection.
-- `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards`,
-  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Card secrets specifically
+- `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards` —
+  the last an inert leftover key, see Current State), plus the Luhn/expiry/CVV/zip
+  validators. No provider table any more — see the Login flow section. Card secrets specifically
   use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
   going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
   split exists and what it actually proves against a compromised backend.
@@ -443,10 +475,10 @@ runs it eventually (not built yet).
 - `agent.js` — two agents. `runTask` (the sub-agent) is the tool-call loop against the configured
   provider, with console logging of every tool call and result (never the resolved secret value
   itself) so a run can be watched live in the terminal (`node agent.js "<prompt>"`). Tracks which
-  card and which sign-in identity are active per task (`load_saved_card`/`load_login` set them,
-  `type_saved`'s card-field/identity-field branches consume them). Imports wallet's `PROVIDERS` as
-  `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS` const for the
-  DeepSeek/Grok model config. The file tools (`list_files`/`upload_file`/`shell`) are thin
+  card and which sign-in identity are active per task (`load_saved_card`/`ask_user_login`
+  set them, `type_saved`'s card-field/identity-field branches consume them). `agent.js` has its
+  own unrelated `PROVIDERS` const for the DeepSeek/Grok model config — nothing to do with logins.
+  The file tools (`list_files`/`upload_file`/`shell`) are thin
   wrappers over `files.js`/`tools.js` in `dispatch`, same shape as the rest. `mainAgentTurn` (the
   main agent) is the small conversational loop that fields every user turn and owns the
   `pendingItems` state described above — see that section for the full design.
@@ -463,9 +495,10 @@ Android not added yet.
 
 Design pulled directly from `~/Desktop/bromockup/` (not in the repo): light lavender
 background (`#f1eefb`), deep indigo/violet accent (`#5b3fe5`), white rounded sheets with a
-soft purple-tinted shadow — the same visual language as the account-picker/payment-picker
-mockups, which map directly onto the already-working `load_login`/`load_saved_card`
-backend tools. Font is the system font (`-apple-system` — real SF Pro on iOS, matching the
+soft purple-tinted shadow — the same visual language as the original payment-picker mockups,
+which maps onto the still-working `load_saved_card` backend tool (the account-picker sheet
+these mockups also covered no longer has a backend counterpart — see the Login flow section).
+Font is the system font (`-apple-system` — real SF Pro on iOS, matching the
 mockups; Roboto fallback on Android, an honest cross-platform choice rather than trying to
 license/bundle SF Pro for a platform Apple doesn't intend it for).
 
@@ -486,11 +519,12 @@ Web client ID is required by this plugin on every platform, including native iOS
 used as the "server client ID" so the resulting ID token is verifiable). Real Google OAuth
 never yields the account's actual password — only an ID token/session
 (`{idToken, email, displayName, ...}`, confirmed directly against the plugin's own type
-definitions) — this is a real, not-yet-resolved mismatch with `wallet.js`'s current
-`PROVIDERS.google_oauth` shape (`secretFields: ["password"]`), which assumes a typed
-password exists to store. Saving this app login into the wallet should likely mean just
-the email as the identity with no password, same as any first-time site login the backend
-agent hasn't needed a password for yet.
+definitions) — this is a real, not-yet-resolved mismatch: saving this app login into the
+wallet as a `ask_user_login`-style identity would mean just the email, no secretFields at all,
+which the current flow never triggers on its own (nothing gates it — see the Login flow
+section — since it only ever fires once an actual secret-shaped field is visible, and this
+sign-in never shows one). Whether/how this app-identity sign-in should land in the wallet
+at all, distinct from a site login the backend agent performs, is still an open question.
 
 Not built: any backend API for the app to actually reach the browser-agent backend at all
 (`saveToWallet` in `app.js` is a logging stub, deliberately not guessing an endpoint shape
@@ -636,8 +670,9 @@ result already delivered through the checkpoint.
 **Pending items — one flat list, not a queue.** `pendingItems` (`agent.js`): every user's array of
 `{taskId, kind, text, askedAt, resolve, needsResolution, mentioned}`. Four kinds: `checkpoint`
 (a task reported back and is waiting), `ask_user` (a task is genuinely blocked on a question),
-`wallet_pending` (a task's `load_login`/`load_saved_card` call is waiting for `unlock_wallet` to
-actually release it to the phone), and `self_ask` (the main agent's own `flag_question` call — no
+`wallet_pending` (a task's `load_saved_card`/`ask_user_login` call is waiting for
+`unlock_wallet` to actually release it to the phone), and `self_ask` (the main agent's own
+`flag_question` call — no
 `taskId`, no real `Promise` behind it, pure gating; see below). An item leaves the list via
 `tell_task`/`finish_task`/`unlock_wallet` actually resolving it — except `self_ask`, which clears
 itself unconditionally the moment the next reactive turn arrives, since nothing's actually paused
@@ -694,7 +729,7 @@ item list the model was actually shown, ground truth for "did it really see this
 'nothing pending'," not an inference from its own claims). `tasks.log` is every background task's
 own internals, same per-turn shape, tagged by taskId — kept separate so debugging the main agent
 never means scrolling past a task's own dozens of browsing steps. A genuinely blocking task call
-(`ask_user`/`request_confirmation`/`load_login`/`load_saved_card`) also logs
+(`ask_user`/`request_confirmation`/`ask_user_login`/`load_saved_card`) also logs
 `tool_call_blocking_start` immediately, before `dispatch()` awaits it — otherwise a turn that calls
 one of these had no log line at all documenting the call even happened until it resolved, which
 could be never.

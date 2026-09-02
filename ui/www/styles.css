@@ -742,19 +742,6 @@ button, input {
 
 .add-row .label img, .add-row .label svg { width: 16px; height: 16px; flex-shrink: 0; }
 
-/* Shown on a retry after report_credential_result(success: false, reason) — see
-   handleCollectIdentity/handleCollectCard in app.js. The model's real, page-grounded reason,
-   not a generic "something went wrong". */
-.form-error {
-  background: #fdeceb;
-  border: 1px solid #f6c9c5;
-  color: #a4302a;
-  font-size: 13.5px;
-  line-height: 1.4;
-  border-radius: 12px;
-  padding: 10px 12px;
-  margin: 0 2px 14px;
-}
 
 .form-wrap { padding: 2px 2px 0; }
 

@@ -882,6 +882,14 @@ export async function typeText(taskId, userId, { ref, text, pressEnter = false, 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout }); // real click to focus, same trust concern as typing
+    // No baked-in select-all/clear here — tried keyboard-shortcut clearing twice (first
+    // Control+a, then Home/Shift+End when that turned out to be a Mac-vs-Linux keybinding
+    // mismatch — Control+a isn't select-all in a macOS-hosted Chrome text field, it's "move to
+    // start of line") and pulled both back out, by request: a fixed keystroke sequence baked into
+    // this primitive is exactly the kind of thing that silently behaves differently across
+    // machines/frameworks, and the failure mode (prepending or appending onto a wrong value
+    // instead of replacing it) is invisible from here. The model is expected to know whether a
+    // field actually needs clearing first from context (e.g. a retry) and do it itself.
     await locator.pressSequentially(text, { delay: 30, timeout });
     if (pressEnter) await locator.press("Enter", { timeout });
     return { result: "typed" };
@@ -908,6 +916,7 @@ export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout });
+    // No baked-in clear here either — same reasoning as typeText above.
     await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {

@@ -46,6 +46,9 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ConnectivityManager.registerDefaultNetworkCallback (BroBackgroundService's
+         registerNetworkLogging) — a normal, non-runtime permission, no user prompt needed. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Real mic capture for the auto-listen loop (BroBackgroundService) — same justification as
          app.js's getUserMedia prompt, just the background/native path instead of the foreground
          WebView path. -->

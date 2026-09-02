@@ -32,14 +32,30 @@ class TtsHttpDataSource(private val client: OkHttpClient, private val request: R
   private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
   private var openedUri: Uri? = null
 
+  // Total bytes actually read across this open() — logged at EOF/close/error so a stalled
+  // playback's last log line shows exactly how much (if any) audio actually arrived before it
+  // stopped, not just "it stopped somewhere."
+  private var totalRead: Long = 0
+  private var readCount: Int = 0
+  private val openedAtMs = System.currentTimeMillis()
+
   // Runs on ExoPlayer's own internal loading thread, never the main thread — blocking here is
   // exactly as safe as OkHttp's enqueue() callback thread was for the old download-first path.
   override fun open(dataSpec: DataSpec): Long {
     openedUri = dataSpec.uri
     transferInitializing(dataSpec)
+    BroBackgroundService.instance?.remoteLog("tts-datasource: open() calling")
     val newCall = client.newCall(request)
     call = newCall
-    val response = newCall.execute()
+    val response = try {
+      newCall.execute()
+    } catch (e: Exception) {
+      // Confirmed directly as a real gap while debugging a stuck-forever playback: nothing here
+      // used to log a network-level failure at all — added while chasing why a reply's audio
+      // seemingly finished streaming server-side but never resolved client-side.
+      BroBackgroundService.instance?.remoteLog("tts-datasource: newCall.execute() threw — ${e.javaClass.simpleName}: ${e.message}")
+      throw e
+    }
     if (!response.isSuccessful) {
       response.close()
       throw IOException("TTS request failed: HTTP ${response.code}")
@@ -53,14 +69,38 @@ class TtsHttpDataSource(private val client: OkHttpClient, private val request: R
     input = body.byteStream()
     val contentLength = body.contentLength()
     bytesRemaining = if (contentLength >= 0) contentLength else C.LENGTH_UNSET.toLong()
+    BroBackgroundService.instance?.remoteLog("tts-datasource: open() succeeded, contentLength=$contentLength")
     transferStarted(dataSpec)
     return bytesRemaining
   }
 
   override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
     if (length == 0) return 0
-    val read = input?.read(buffer, offset, length) ?: -1
-    if (read == -1) return C.RESULT_END_OF_INPUT
+    val read = try {
+      input?.read(buffer, offset, length) ?: -1
+    } catch (e: Exception) {
+      // The read() this catches is the actual blocking network call — if this throws (a real
+      // SocketTimeoutException, a connection reset, anything), that's a genuine, confirmable
+      // network-level failure, as opposed to silently hanging with nothing to show for it.
+      BroBackgroundService.instance?.remoteLog(
+        "tts-datasource: read() threw after ${System.currentTimeMillis() - openedAtMs}ms, " +
+          "totalRead=$totalRead bytes over $readCount reads — ${e.javaClass.simpleName}: ${e.message}"
+      )
+      throw e
+    }
+    readCount++
+    if (read == -1) {
+      BroBackgroundService.instance?.remoteLog(
+        "tts-datasource: EOF reached after ${System.currentTimeMillis() - openedAtMs}ms, totalRead=$totalRead bytes over $readCount reads"
+      )
+      return C.RESULT_END_OF_INPUT
+    }
+    totalRead += read
+    // Heartbeat every 20 reads, not every single one — enough to see "still actively receiving
+    // data" vs. a real gap in the timeline without flooding diag.log for every audio chunk.
+    if (readCount % 20 == 0) {
+      BroBackgroundService.instance?.remoteLog("tts-datasource: still reading — totalRead=$totalRead bytes over $readCount reads")
+    }
     if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= read
     bytesTransferred(read)
     return read
@@ -76,6 +116,7 @@ class TtsHttpDataSource(private val client: OkHttpClient, private val request: R
   override fun getUri(): Uri? = openedUri
 
   override fun close() {
+    BroBackgroundService.instance?.remoteLog("tts-datasource: close() — totalRead=$totalRead bytes over $readCount reads, ${System.currentTimeMillis() - openedAtMs}ms since open")
     try { input?.close() } catch (e: Exception) { /* already closed */ }
     input = null
     try { responseBody?.close() } catch (e: Exception) { /* already closed */ }

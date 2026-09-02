@@ -327,14 +327,25 @@ async function handleMainReplyMessage(msg) {
     armNextTurn();
     return;
   }
-  await sayAndWait(msg.reply || "…");
+  // A genuinely EMPTY reply (msg.reply === "") is a deliberate "nothing to say" from the main
+  // agent — see agent.js's own silence-placeholder handling, which now lets it correctly say
+  // nothing when nothing's actually pending, rather than always filling proactive silence with
+  // something. Confirmed directly as a real bug, by request: `|| "…"` below used to treat that
+  // the same as a genuinely MISSING reply (null/undefined — a broken response), so intentional
+  // silence still got spoken as a literal "…" through sayAndWait, producing an audible blip for
+  // what was supposed to be true silence. Only a truly missing reply falls back to "…" now.
+  if (msg.reply === "") {
+    armNextTurn();
+    return;
+  }
+  await sayAndWait(msg.reply ?? "…");
   // Stay listening for ANSWER_WINDOW_MS after ANY reply now — not just ones that happen to end in
   // "?" or leave a task item open (openItemPending). A natural back-and-forth doesn't require
   // literally being asked something to keep going; per request, always give a real window to
   // reply without needing the wake word again. `pendingQuestionAt` is set right here, after
   // sayAndWait's own `await` — i.e. once playback has actually finished, not from whenever the
   // reply text arrived or started playing (sayAndWait already blocks on full TTS playback).
-  pendingQuestion = msg.reply || "…";
+  pendingQuestion = msg.reply ?? "…";
   pendingQuestionAt = performance.now();
   log(`[turntaking] answer window opened for ${ANSWER_WINDOW_MS / 1000}s — playback finished, now listening without needing the wake word`);
   armNextTurn();

@@ -160,7 +160,11 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
     // No `cards` sent in — the phone reads its own list now (CardVaultPlugin.kt's listCards).
     // A pick already comes back with the real card attached: useCard's biometric-gated decrypt
     // happens as part of the SAME native tap, one round trip, not a separate unlock step after.
-    const pick = await withWalletNotice(userId, taskId, "needs a payment method picked on your phone", () => pickCard(userId, taskId));
+    // Called directly now, no wallet_notice wrapper — the main agent already said its one thing
+    // about this when it called unlock_wallet (see waitForWalletGate); everything from here on is
+    // silent, resolved purely by touch, until the whole flow actually finishes. See pendingItems'
+    // own header comment for why a second, per-step announcement layer on top of that was wrong.
+    const pick = await pickCard(userId, taskId);
 
     if (pick.cancelled) return { error: "User cancelled card selection — do not proceed with payment." };
 
@@ -171,10 +175,7 @@ async function pickOrAddCard(taskId, userId, { retryOf } = {}) {
       // setPendingCard, not setActiveCard — nothing was decrypted here (it was just typed into
       // the add-card form), so CARD_TTL_MS's short clock doesn't apply; it lives for the task's
       // duration until verified.
-      const collected = await withWalletNotice(
-        userId, taskId, "needs a new card added on your phone",
-        () => collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {}, taskId),
-      );
+      const collected = await collectCard(userId, prefill ? { previousCard: prefill.card, error: prefill.reason } : {}, taskId);
       prefill = null; // used once — a subsequent loop back to "add new" starts blank
       if (collected.cancelled) continue; // back to the card list, not stuck on this form
       setPendingCard(taskId, { label: collected.label, card: collected.card, pendingAdd: true });
@@ -250,12 +251,14 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
   const labelFor = (type) => known.find((p) => p.type === type)?.label;
   const siteLogin = getSiteLogin(userId, site);
 
+  // Every phone round trip below is called directly now, no wallet_notice wrapper — the main
+  // agent already said its one thing about this when it called unlock_wallet (see
+  // waitForWalletGate); everything from here on is silent, resolved purely by touch, however many
+  // internal steps it actually takes, until the whole flow finishes. See pendingItems' own header
+  // comment for why a second, per-step announcement layer on top of that was wrong.
   if (siteLogin?.default) {
     const entry = getIdentity(userId, siteLogin.default);
-    const confirmed = entry && (await withWalletNotice(
-      userId, taskId, `needs you to confirm a saved login for ${site} on your phone`,
-      () => confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }, taskId),
-    ));
+    const confirmed = entry && (await confirmDefaultLogin(userId, { site, identityLabel: describeIdentity(entry), providerType: entry.type }, taskId));
     if (confirmed) {
       activeIdentity.set(taskId, { key: siteLogin.default, identity: entry });
       return { result: loginResultMessage(entry, labelFor(entry.type)) };
@@ -266,7 +269,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
   for (const p of known) for (const c of listIdentitiesByType(userId, p.type)) candidateKeys.add(c.key);
   const candidates = [...candidateKeys].map((key) => ({ key, entry: getIdentity(userId, key) })).filter((c) => c.entry);
 
-  const pick = await withWalletNotice(userId, taskId, `needs a login picked for ${site} on your phone`, () => pickLogin(userId, {
+  const pick = await pickLogin(userId, {
     site,
     candidates: candidates.map((c) => ({
       key: c.key,
@@ -279,7 +282,7 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
       label: `Add ${LOGIN_PROVIDERS[p.type].label} account`,
       buttonLabel: p.label,
     })),
-  }, taskId));
+  }, taskId);
 
   if (pick.cancelled) return { error: "User cancelled sign-in selection — do not proceed with login." };
 
@@ -292,15 +295,12 @@ async function resolveLoadLogin(taskId, userId, { providers = [] } = {}) {
 
   const providerPicked = known.find((p) => p.type === pick.addNew);
   const provider = LOGIN_PROVIDERS[providerPicked.type];
-  const values = await withWalletNotice(
-    userId, taskId, `needs a new ${provider.label} login for ${site} added on your phone`,
-    () => collectIdentity(userId, {
-      type: providerPicked.type,
-      label: provider.label,
-      identityFields: provider.identityFields,
-      secretFields: provider.secretFields,
-    }, taskId),
-  );
+  const values = await collectIdentity(userId, {
+    type: providerPicked.type,
+    label: provider.label,
+    identityFields: provider.identityFields,
+    secretFields: provider.secretFields,
+  }, taskId);
   // Deliberately NOT saved yet — see report_credential_result below. A freshly-added identity
   // only earns a spot in the wallet (and a site link) once it's actually signed in successfully;
   // until then `key` is null and pendingAdd carries everything needed to retry or persist later.
@@ -356,7 +356,7 @@ function resolveListFiles(taskId, userId) {
 // natural-language resolution the main agent relayed (e.g. "yes, go ahead" or "no, try a
 // different theatre") and reads it itself rather than a pre-parsed boolean.
 async function resolveRequestConfirmation(taskId, userId, { summary }) {
-  log("confirmation_requested", summary);
+  taskLog(taskId, "confirmation_requested", summary);
   const spoken = `${summary} Ask them to confirm yes or no.`;
   const message = await waitForVoiceResolution(userId, taskId, "confirm_action", spoken);
   return { result: message };
@@ -376,7 +376,7 @@ async function resolveReportCredentialResult(taskId, userId, { kind, success, re
   // The UI only ever shows a generic "check your details" message on failure (deliberately —
   // the model's raw reason is often verbose/technical), so this is the one place the real reason
   // is still visible, for debugging.
-  log("credential_result", { kind, success, reason });
+  taskLog(taskId, "credential_result", { kind, success, reason });
 
   if (kind === "login") {
     const active = activeIdentity.get(taskId);
@@ -519,6 +519,32 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// Every real completion call — mainAgentTurn's loop, runTask's loop, plainChat — goes through
+// this instead of calling `llm.chat.completions.create` directly. Used to also wrap each call in a
+// 15s timeout + one retry, added after a task sat stuck in total silence for 6+ minutes with no
+// error, no log line, nothing. Removed again — by request — after that same timeout killed a
+// genuinely-still-working task (fighting a broken Python env + a big pip-install/PDF-parse tool
+// result, not actually hung) out from under itself. The real lesson: we never confirmed the
+// original silent-hang was actually an unbounded LLM call in the first place — that was a guess,
+// not a diagnosis — and neither the task loop nor the voice/main-agent loop has shown a real
+// unbounded hang since. A speculative fix for an unconfirmed cause isn't worth false-killing real,
+// slow-but-progressing work. If a genuine hang shows up again, diagnose that specific instance
+// first (this file's own logging — task_llm_call_attempt, main_agent_llm_call_attempt — makes a
+// real one easy to spot now) rather than reintroducing a blanket timeout on a guess.
+// `logger`/`label` still let the caller route each call's timing into the right log stream
+// (diag.log vs tasks.log) with the right tag — that visibility stays, only the timeout/retry
+// wrapping is gone. `signal` is unrelated to any of this — a real, deliberate external
+// cancellation (e.g. mainAgentTurn's own call superseded by new speech), passed straight through.
+async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
+  const startedAt = Date.now();
+  const res = await llm.chat.completions.create(
+    { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
+    { signal },
+  );
+  logger?.(`${label}_attempt`, { attempt: 1, ms: Date.now() - startedAt });
+  return res;
+}
+
 // Sentinel plainChat returns (verbatim, nothing else) when `pendingQuestion` is set and the
 // message doesn't read as a direct answer to it — see below. Exported so ui/conversation/main.js
 // checks against the same literal instead of a hardcoded copy drifting out of sync.
@@ -568,7 +594,7 @@ export async function plainChat(history, message, signal, pendingQuestion) {
     ...(Array.isArray(history) ? history : []),
     { role: "user", content: message },
   ];
-  const res = await llm.chat.completions.create({ model: provider.model, messages }, { signal });
+  const res = await callLlm({ model: provider.model, messages, signal, logger: log, label: "plain_chat_llm_call" });
   return res.choices[0]?.message?.content ?? "";
 }
 
@@ -612,12 +638,12 @@ function spawnTask(userId, taskId, prompt) {
     .then((result) => {
       untrackTask(userId, taskId);
       if (finishedByMainAgent.delete(taskId)) return;
-      log("task_ended_without_checkpoint", { taskId, result: String(result ?? "Done.") });
+      taskLog(taskId, "task_ended_without_checkpoint", { result: String(result ?? "Done.") });
     })
     .catch((e) => {
       untrackTask(userId, taskId);
       finishedByMainAgent.delete(taskId);
-      log("task_ended_without_checkpoint", { taskId, error: String(e.message ?? e) });
+      taskLog(taskId, "task_ended_without_checkpoint", { error: String(e.message ?? e) });
     });
 }
 
@@ -733,11 +759,11 @@ async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, d
     // Fire and forget — the worker talks back via reportToParent, not this promise. Kept only so
     // the parent's finally can await a clean shutdown.
     const p = runTask(userId, s.task, [], childId, depth + 1, label).catch((e) => {
-      log("worker_crashed", { childId, label, error: String(e?.message ?? e) });
+      taskLog(childId, "worker_crashed", { label, error: String(e?.message ?? e) });
     });
     workerPromises.get(parentTaskId).push(p);
   });
-  log("spawn_parallel", { parentTaskId, started: workerRoster(parentTaskId) });
+  taskLog(parentTaskId, "spawn_parallel", { started: workerRoster(parentTaskId) });
 
   return {
     started: [...reg.values()].filter((w) => w.status === "running").map((w) => w.label),
@@ -824,24 +850,24 @@ function drainTaskInbox(taskId) {
 // conversation if that fits, wait for a better moment, or (when proactively pinged because the
 // user's gone idle) decide whether it's actually worth surfacing right now.
 //
-// An item leaves this list one of three ways, one per kind (below). `checkpoint`/`question`:
+// An item leaves this list one of two ways, one per kind (below). `checkpoint`/`question`:
 // `tell_task`/`finish_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a
-// real answer to it (unblocks its promise) and finish_task ends it. `wallet_pending` is the
-// opposite of passive: load_login/load_saved_card no longer fire the real phone round trip the
-// instant a sub-agent calls them (confirmed directly as a real bug, by request, before building
-// this: two tasks calling load_login close together used to just race for the same phone sheet —
-// openSheet's overlay is one singleton element, the second call silently overwrites the first's,
-// leaving its promise hanging forever) — they park here instead, genuinely inert, until the main
-// agent's own unlock_wallet tool call actually starts the deferred flow (waitForWalletGate/
-// unlockWallet below). Only THEN does the real request reach the phone, at which point it becomes
-// a `wallet_notice`: nothing the main agent says or does can resolve one of those — it's blocked
-// on bridge.js's own request()/wallet-sheet round trip, resolved the instant a real human taps
-// through it on their phone (picking a saved credential, or typing a new one, is tap-only by
-// design — the same reasoning as the phone-passphrase decrypt gate — never resolvable by voice).
-// This list's job for a wallet_notice is purely ANNOUNCEMENT: let the main agent know one is
-// happening right now so it CAN mention "check your phone" if that fits, same judgment call as
-// every other item; addWalletNotice/withWalletNotice below add and remove these tied directly to
-// the real bridge.js round trip's own lifetime, never to anything the main agent does.
+// real answer to it (unblocks its promise) and finish_task ends it. `wallet_pending` is different:
+// load_login/load_saved_card no longer fire the real phone round trip the instant a sub-agent
+// calls them (confirmed directly as a real bug, by request, before building this: two tasks
+// calling load_login close together used to just race for the same phone sheet — openSheet's
+// overlay is one singleton element, the second call silently overwrites the first's, leaving its
+// promise hanging forever) — they park here instead, genuinely inert, until the main agent's own
+// unlock_wallet tool call actually starts the deferred flow (waitForWalletGate/unlockWallet
+// below), releasing the ONE thing worth saying about it in that same reply ("hey, go pick a card
+// for your DoorDash order"). Once released, the real phone interaction runs entirely silently —
+// no matter how many internal steps it takes (confirm-default, pick, collect-new) — until it
+// actually finishes, at which point the deferred flow's real result reaches the sub-agent's
+// original load_login/load_saved_card call directly. There used to be a second kind here
+// (wallet_notice) announcing each of those internal steps as its own event — deleted outright,
+// by request, after confirming directly it was the actual mechanism behind a single login flow
+// getting mentioned 3-5 times over: once unlock_wallet has said its one thing, everything after
+// that is resolved purely by touch, and nothing should be said again until it's done.
 export const pendingItems = new Map(); // userId -> array of { taskId, kind, text, askedAt, resolve, needsResolution, mentioned, run? }
 // `run` only exists on wallet_pending items — the deferred flow unlock_wallet actually starts;
 // see waitForWalletGate's own comment.
@@ -860,25 +886,63 @@ const dndUsers = new Set(); // userId currently in do-not-disturb — set by the
 const clientIdle = new Set(); // userId currently believed idle, per its own last ping
 
 export function setClientIdle(userId) {
+  log("client_idle_received", { userId }); // real receipt, not just the flag flipping — see maybeSurfaceNow's own logging for what happens next
   clientIdle.add(userId);
   // Confirmed directly as a real bug: setting the flag alone does nothing if the item was already
   // sitting in the queue before this ping arrived (the common case) — nothing else was going to
   // come along and re-check it. This ping has to actively retry, not just leave a note for some
   // other, unrelated event to stumble onto later.
-  maybeSurfaceNow(userId);
+  //
+  // Not awaited — maybeSurfaceNow is async and this call site never has been. Confirmed directly
+  // as a real, live gap while investigating why a pending item once sat unspoken for minutes with
+  // nothing in diag.log to explain it: an unhandled rejection here (or inside maybeSurfaceNow's
+  // own un-guarded mainAgentTurn call) leaves zero trace — no crash, no log line, just silence.
+  // .catch here is a last-resort net; maybeSurfaceNow's own try/catch (below) is expected to catch
+  // the actual failure first and log it with real context.
+  maybeSurfaceNow(userId).catch((e) => log("client_idle_unhandled_error", { userId, error: String(e?.stack ?? e) }));
 }
 
-// Server-side mirror of the FULL conversation, same shape as what the client itself keeps (see
-// ui/conversation/main.js's own `history` — user/assistant text only, no tool-call internals) and
-// normally sent fresh with every reactive "user_message" call. A proactive turn (maybeSurfaceNow)
-// has no client request to source that from — it's server-initiated — so without this it saw
-// nothing before this session started responding to it: no earlier user turns, nothing beyond its
-// own last couple of proactive replies. Kept in sync from mainAgentTurn itself: a reactive call
-// overwrites it with the client's just-sent history (the authoritative copy) plus this turn's own
-// exchange; a proactive call appends its own reply on top, so two proactive turns close together
-// (e.g. two tasks finishing seconds apart) still have memory of each other instead of repeating the
-// first one's framing from scratch. Unbounded, matching the client's own history — see its comment.
-const lastKnownHistory = new Map(); // userId -> [{role, content}, ...]
+// Server-side, RAW conversation history for the main agent — real API message objects (assistant
+// messages with their actual `tool_calls` array intact, `role: "tool"` results after each one),
+// the same convention runTask's own `messages` already uses for a task's whole lifetime. This
+// replaced a plain-text-only version (`{role, content}` pairs, tool-call internals stripped) after
+// confirmed directly, by request, tracing a real live bug: mainAgentTurn rebuilt its message array
+// from that stripped text every single call, so even in a conversation where it had genuinely
+// called unlock_wallet/run_task minutes earlier, the array it handed back to the model never
+// contained a single example of itself having done so — structurally indistinguishable from a
+// conversation that has never used tool calling at all, which measurably biased the model toward
+// treating the whole exchange as plain chat and just narrating actions instead of calling them
+// (main_agent_turn logs showed this compounding within one conversation, not a one-off flake).
+// Keeping the real objects instead is what runTask has always done and — going by task-log's own
+// track record — is markedly more reliable.
+//
+// The `history` param mainAgentTurn still accepts (the client's own plain-text log — see
+// ui/conversation/main.js) is now only a ONE-TIME SEED, used solely when this map has nothing yet
+// for a userId (a fresh process, right after a restart, before this user's first turn) — a
+// graceful bootstrap into the old plain-text-only behavior for exactly one turn, not an ongoing
+// substitute. Every turn after that reads/writes this map exclusively, for both reactive and
+// proactive calls alike — a proactive turn (maybeSurfaceNow) needs no separate bridging mechanism
+// anymore (there used to be a bespoke `lastKnownHistory` just for that; deleted, this replaces it).
+//
+// Trimmed, unlike the old unbounded plain-text version — real tool payloads (full JSON args/
+// results) are much heavier than a line of chat text, so unbounded growth here is a real cost, not
+// just a hypothetical one. See trimMainAgentHistory's own comment for how trimming stays
+// API-safe (never severing a tool_calls message from its matching tool-result messages).
+const mainAgentHistory = new Map(); // userId -> [ {role, content, tool_calls?}, {role:"tool", ...}, ... ]
+
+// Keeps mainAgentHistory bounded without ever leaving a `role: "tool"` message whose matching
+// `tool_calls` assistant message got trimmed away — the OpenAI-compatible API rejects that shape
+// outright. Only ever cuts at a `role: "user"` message (a genuine turn boundary — nothing earlier
+// in a turn ever depends on it), scanning forward from the target length to the next one instead of
+// slicing blind.
+const MAIN_AGENT_HISTORY_CAP = 60;
+function trimMainAgentHistory(messages) {
+  if (messages.length <= MAIN_AGENT_HISTORY_CAP) return messages;
+  const dropCount = messages.length - MAIN_AGENT_HISTORY_CAP;
+  let cut = dropCount;
+  while (cut < messages.length && messages[cut].role !== "user") cut++;
+  return messages.slice(cut);
+}
 
 export function setDnd(userId, on) {
   if (on) dndUsers.add(userId);
@@ -949,38 +1013,14 @@ function unlockWallet(userId, taskId) {
   return { status: "started" };
 }
 
-// Announces that a task is currently sitting in a real bridge.js round trip waiting on the phone's
-// wallet sheet (see pendingItems' own header comment for why this is a different `kind` from
-// checkpoint/question) — no `resolve`, no `needsResolution`: this item is never touched by
-// tell_task/finish_task, only ever removed by the function this returns, which the caller is
-// expected to run once the real round trip actually settles (see withWalletNotice below).
-// Deliberately NOT keyed to the wallet request's `type` (confirm/pick/collect) — the main agent
-// doesn't need to know which wallet step is happening, only that one is, and that it's on the
-// phone; the text passed in already carries whatever's actually worth saying about it.
-function addWalletNotice(userId, taskId, text) {
-  const item = { taskId, kind: "wallet_notice", text, askedAt: null };
-  enqueueVoiceItem(userId, item);
-  return () => {
-    const items = pendingItems.get(userId);
-    if (!items) return;
-    const idx = items.indexOf(item);
-    if (idx !== -1) items.splice(idx, 1);
-  };
-}
-
-// Wraps one real bridge.js wallet round trip (confirmDefaultLogin/pickLogin/collectIdentity/
-// pickCard/collectCard) with an addWalletNotice/remove pair tied directly to that round trip's own
-// lifetime — added right before it starts, removed the instant it settles, success or not. try/
-// finally (not .then/.catch) so a cancelled pick or a thrown error still cleans the notice up, same
-// as any other resource-cleanup pattern in this file.
-async function withWalletNotice(userId, taskId, text, fn) {
-  const done = addWalletNotice(userId, taskId, text);
-  try {
-    return await fn();
-  } finally {
-    done();
-  }
-}
+// wallet_notice (a per-step "hey, a phone round trip is happening right now" announcement inside
+// confirmDefaultLogin/pickLogin/collectIdentity/pickCard/collectCard) used to live here, wrapping
+// each one — deleted outright, by request, after confirming directly it was actively wrong, not
+// just noisy: wallet_pending/unlock_wallet (see waitForWalletGate) already deliver the ONE real
+// announcement moment ("hey, go pick a card for your DoorDash order") when the main agent releases
+// the gate. Everything after that is resolved purely by touch, silently, however many internal
+// steps the flow actually takes — a second layer re-announcing each of those steps as if it were
+// its own new thing was the real mechanism behind a login flow getting mentioned 3-5 times over.
 
 // The main agent's "I'm done dealing with this" call — works on any pending item by taskId. For a
 // real checkpoint, this is also the ONLY thing that actually closes a task's browser session (other
@@ -992,12 +1032,11 @@ async function withWalletNotice(userId, taskId, text, fn) {
 const finishedByMainAgent = new Set();
 function finishTask(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
-  // Excludes wallet_notice (no `resolve` at all, see that kind's own comment — would crash below)
-  // and wallet_pending (has a `resolve`, but calling it here would splice the item out WITHOUT
-  // ever calling it — item.kind !== "checkpoint" below just returns without resolving — leaving
-  // the sub-agent's load_login/load_saved_card call hanging forever, silently. unlock_wallet is
-  // the only thing allowed to resolve a wallet_pending item.
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice" && i.kind !== "wallet_pending");
+  // Excludes wallet_pending — it has a `resolve`, but calling it here would splice the item out
+  // WITHOUT ever calling it (item.kind !== "checkpoint" below just returns without resolving),
+  // leaving the sub-agent's load_login/load_saved_card call hanging forever, silently.
+  // unlock_wallet is the only thing allowed to resolve a wallet_pending item.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending");
   if (idx === -1) return { status: "error", error: "No pending item for that task." };
   const [item] = items.splice(idx, 1);
   if (item.kind === "checkpoint") {
@@ -1033,106 +1072,118 @@ function enqueueVoiceItem(userId, item) {
 // background fact (still resolvable via tell_task/finish_task whenever the actual answer comes in,
 // however many turns later that takes), not something nudging toward a repeat mention. No "don't
 // repeat yourself" wording needed for that — simply not framing it as new is enough.
-function describePendingItems(items, proactive) {
+// Resolution-mode only now — by request, after tracing a real, reproduced hallucination directly:
+// this used to also carry the "say it now, naturally" directive for whichever item was freshest,
+// competing with (and losing to) recency — the model's own LAST message was generic silence
+// filler, while the actual question sat here, earlier in the system prompt, and got missed twice
+// in a row despite being correctly present (confirmed via main_agent_pending_context logs both
+// times). That directive moved entirely to a one-time nudge message mainAgentTurn builds fresh
+// for whichever single item just got marked `mentioned` below, placed as the LAST message instead
+// — maximum recency, built from the item's own real text/kind, not a generic placeholder. This
+// function's only remaining job is telling the model what's still outstanding and what to do once
+// an answer actually comes back (tell_task/finish_task/unlock_wallet) — never a "say this" push.
+// Fresh vs already-mentioned items no longer need different wording as a result — both render the
+// same way now — but the ONE-per-turn pacing on flipping `mentioned` is unchanged and still
+// matters: it's what keeps maybeSurfaceNow (see its own comment) nudging one thing at a time.
+function describePendingItems(items) {
   if (!items.length) return null;
-  // At most ONE fresh item is ever shown per turn, oldest first — the rest stay completely OUT of
-  // context this turn, still unmentioned, so a later turn can introduce them properly instead of
-  // never getting a real chance to. Confirmed directly as a real gap, by request: a soft "use your
-  // own judgment, don't stack two questions" instruction wasn't enough — with two live items, a
-  // turn asked about BOTH at once, and since `mentioned` flips true the moment an item is merely
-  // SHOWN (not the moment it's actually voiced), simply hoping the model would defer one still
-  // marked it stale forever — it'd never get a real introduction on a later turn either.
-  // Structurally excluding the extra one from context entirely, not just discouraging it in prompt
-  // wording, is what actually fixes both problems at once: one real thing per turn, and the
-  // deferred one still gets shown fresh, in full, whenever its turn comes. Applies uniformly across
-  // every kind, including wallet_notice (see its own comment) — even though a wallet_notice doesn't
-  // need the main agent to DO anything, it still only ever gets ONE turn's worth of "here's
-  // something new" framing, same as a checkpoint/question would.
   const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
-  // The rest (everything past index 0) is deliberately left OUT of both `fresh` and `stale` below —
-  // not shown anywhere this turn, not marked mentioned, genuinely invisible — rather than folded
-  // into the "already mentioned" stale bucket, which would be a real, separate bug: that bucket's
-  // own framing says "already mentioned," which would be false for something never actually shown.
-  const fresh = freshAll.slice(0, 1);
-  const stale = items.filter((item) => item.mentioned);
+  if (freshAll.length) freshAll[0].mentioned = true; // this turn's one nudge-worthy item, if any
+  // Anything still unmentioned past that (a second, third... fresh item queued behind it) stays
+  // genuinely invisible here — not shown, not marked — so it gets its own real turn later instead
+  // of being buried under this one. Only items that have actually been shown (just-flipped above,
+  // or already mentioned on some earlier turn) appear at all.
+  const visible = items.filter((item) => item.mentioned);
+  if (!visible.length) return null;
 
-  const lines = [];
+  const lines = visible.map((item) => {
+    if (item.kind === "wallet_pending") {
+      return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
+        `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment — that's the ` +
+        `thing that actually sends it, only mention it out loud if you're calling it in that same response.`;
+    }
+    if (item.kind === "self_ask") {
+      // No taskId, no tell_task/finish_task — this isn't task-originated, see flagQuestion's own
+      // comment. It clears itself the moment a real reactive turn happens; nothing to call here.
+      return `- you asked: "${item.text}" — still waiting on their answer.`;
+    }
+    return `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
+  });
+  return `Pending, for your own context — resolve once you actually know the answer:\n${lines.join("\n")}`;
+}
 
-  if (fresh.length) {
-    const freshLines = fresh.map((item) => {
-      const waitedSec = Math.round((Date.now() - item.askedAt) / 1000);
-      item.mentioned = true; // shown now — never framed as "new" again after this
-      if (item.kind === "checkpoint") {
-        return `- task ${item.taskId} (reported back ${waitedSec}s ago, waiting): "${item.text}" — this is ` +
-          `hands-free, so once this tab closes there's no other way to reach it; default to keeping it open. ` +
-          `"Added to cart"/"added the entry" is rarely the whole job — ask something concrete and natural about ` +
-          `what's actually likely next for this specific task (checkout? another item? another edit?), not a ` +
-          `generic "anything else." Never call finish_task(${JSON.stringify(item.taskId)}) in the same turn you're ` +
-          `asking that — that closes the tab out from under your own question. Only call it once you actually ` +
-          `know there's nothing more (they said so, or it's unambiguous) — call tell_task(${JSON.stringify(item.taskId)}, ` +
-          `...) to keep it going with whatever comes back.`;
-      }
-      if (item.kind === "wallet_notice") {
-        return `- task ${item.taskId} ${item.text} (started ${waitedSec}s ago) — this resolves itself the moment ` +
-          `they actually do it on their phone, there's nothing for you to call tell_task/finish_task on. Just an ` +
-          `FYI you can casually mention if it fits ("hey, check your phone for that login") — not something you ` +
-          `need to track or follow up on.`;
-      }
-      if (item.kind === "wallet_pending") {
-        return `- task ${item.taskId} ${item.text} (waiting ${waitedSec}s) — nothing has reached their phone yet. ` +
-          `tell_task/finish_task do NOT apply here at all; call unlock_wallet(${JSON.stringify(item.taskId)}) when ` +
-          `it's actually the right moment, and say something about it in that SAME reply ("hey, add your login for ` +
-          `${item.text.replace(/^needs /, "")} on your phone") — releasing it silently defeats the point. If ` +
-          `another task's wallet request is already active, it's fine to just let this one wait its turn.`;
-      }
-      return `- task ${item.taskId} needs you to ask (pending ${waitedSec}s): "${item.text}" — the sub-agent is ` +
-        `genuinely blocked waiting on this. Once you know how to answer it, call tell_task(${JSON.stringify(item.taskId)}, ` +
-        `...) with what to actually tell it.`;
-    });
-    lines.push(
-      `Pending item from a background task — nothing has been said about this yet:\n${freshLines.join("\n")}\n\n` +
-      (proactive
-        ? "You're checking in proactively because it's been quiet for a while and this is still pending — decide " +
-          "for yourself whether it's actually worth bringing up right now."
-        : "Use your own judgment about whether this fits naturally into your reply right now, or whether it can " +
-          "wait for a better moment — never let it push out actually answering what was just said.")
-    );
+// Builds the one-time "say this now" nudge for whichever single item describePendingItems just
+// marked fresh (see its own comment for why this moved out of the system prompt) — per-kind,
+// mirroring the same real content that used to live in describePendingItems' fresh-item text.
+// Used on BOTH proactive and reactive turns now — confirmed directly as a real, live bug, by
+// request: describePendingItems flips `mentioned` the instant an item is shown, on every turn,
+// but this nudge used to only ever get attached on a proactive turn (built as the whole final
+// message). A REACTIVE turn that happened to run describePendingItems right when an item went
+// fresh still flipped it to `mentioned: true` — with nothing anywhere actually telling the model
+// to say it — so it silently became "already asked" without ever being asked, permanently
+// blocking every later proactive check-in too (hasActiveUnresolvedAsk never clears). Now every
+// turn that marks something fresh also carries this nudge, one way or another — see the two call
+// sites below for how it's attached differently reactive vs proactive. Persisted into
+// mainAgentHistory like any other message once this turn completes (no sanitizing/stripping, by
+// request) — the model is expected to correctly read it later as "a background task told me
+// this," the same way it already has to distinguish other injected content (e.g. "(the user just
+// said, mid-task): ..." in runTask's own loop) from real speech.
+function buildFreshItemNudge(item) {
+  if (item.kind === "checkpoint") {
+    return `(A background task just reported back: "${item.text}" — bring this up now, naturally, as part of ` +
+      `the conversation, and ask something concrete about what's actually next for it, not a generic "anything ` +
+      `else.")`;
   }
-
-  if (stale.length) {
-    const staleLines = stale.map((item) => {
-      if (item.kind === "wallet_notice") {
-        return `- task ${item.taskId} ${item.text} — still waiting on the phone, resolves itself, nothing for you to call.`;
-      }
-      if (item.kind === "wallet_pending") {
-        return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
-          `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment, mentioning it in ` +
-          `that same reply.`;
-      }
-      return `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
-    });
-    lines.push(`Already mentioned, still not resolved, for your own context:\n${staleLines.join("\n")}`);
+  if (item.kind === "wallet_pending") {
+    return `(A background task needs its login/payment released to your phone now — call ` +
+      `unlock_wallet(${JSON.stringify(item.taskId)}) in this same reply, and mention it naturally, something ` +
+      `like "hey, add your login for ${item.text.replace(/^needs /, "")} on your phone.")`;
   }
-
-  return lines.join("\n\n");
+  return `(A background task needs this asked now: "${item.text}" — ask it now, naturally, in your own words, ` +
+    `not a verbatim read-out of the quoted text, as a normal part of the conversation.)`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
 // time an item resolves (deliverToTask/finishTask). Only actually does anything if the client last
 // said it was genuinely idle (clientIdle) — otherwise this is a no-op, and the next real idle ping
 // (whenever the person's current exchange actually concludes) is what tries again.
-// `lastKnownHistory` (see its own comment) is what gives this the real conversation — same context
-// a reactive turn would have had — instead of starting from nothing every time.
+// mainAgentHistory (see its own comment) is what gives this the real conversation — same context a
+// reactive turn would have had, tool calls included — instead of starting from nothing every time.
 async function maybeSurfaceNow(userId) {
-  // Only an unmentioned item is a genuine "live notification" worth proactively checking in about
-  // — one that's already been mentioned and is just waiting on a resolution doesn't need a fresh
-  // proactive turn on its account (see describePendingItems's own comment).
-  if (!pendingItems.get(userId)?.some((i) => !i.mentioned)) return;
-  if (dndUsers.has(userId)) return;
-  if (!clientIdle.has(userId)) return; // not confirmed idle — wait for the next real ping instead of guessing
+  // Every guard logged with which one actually fired — added while debugging a real live gap: a
+  // pending item (a Duo MFA push, time-sensitive) sat completely unspoken for minutes with nothing
+  // anywhere to explain why. Before this, none of these branches left any trace at all — "did it
+  // never get called," "did it bail on a guard," and "did it throw" were all indistinguishable
+  // from the outside. Logged unconditionally (every call, not just the interesting ones) so the
+  // full sequence of attempts is visible in diag.log, not just the one that (maybe) worked.
+  const items = pendingItems.get(userId) ?? [];
+  const hasFreshItem = items.some((i) => !i.mentioned);
+  if (!hasFreshItem) { log("maybe_surface_now_skip", { userId, reason: "no_fresh_item" }); return; }
+  // Confirmed directly as a real gap, by request: without this, a fresh item could fire a
+  // proactive check-in while an EARLIER item was already asked and still sitting unresolved
+  // (mentioned: true, needsResolution: true — every kind sets this, see pendingItems' own
+  // comment) — piling a second thing onto the user on top of a question they haven't answered
+  // yet, instead of waiting for that one to actually resolve first. One outstanding ask at a
+  // time, same discipline describePendingItems already enforces for what's shown in a single
+  // turn (see its own comment), extended here to when a turn gets triggered at all.
+  const hasActiveUnresolvedAsk = items.some((i) => i.mentioned && i.needsResolution);
+  if (hasActiveUnresolvedAsk) { log("maybe_surface_now_skip", { userId, reason: "already_has_unresolved_ask" }); return; }
+  if (dndUsers.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "dnd" }); return; }
+  if (!clientIdle.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "not_confirmed_idle" }); return; }
   clientIdle.delete(userId); // consumed — about to occupy the conversation again
-  const { reply, taskIds } = await mainAgentTurn(userId, lastKnownHistory.get(userId) ?? [], null);
-  notify(userId, "main_reply", { reply, taskIds, proactive: true });
+  log("maybe_surface_now_firing", { userId });
+  // try/catch, not a bare await — confirmed directly as a real gap: nothing here used to catch a
+  // thrown error, so a failure would just vanish as an unhandled rejection with zero trace in
+  // diag.log, indistinguishable from "this branch was never reached at all." Whatever actually
+  // happened (a real answer, or a real error) is now always logged either way — no more silent
+  // third option.
+  try {
+    const { reply, taskIds } = await mainAgentTurn(userId, [], null);
+    log("maybe_surface_now_result", { userId, reply, taskIds });
+    notify(userId, "main_reply", { reply, taskIds, proactive: true });
+  } catch (e) {
+    log("maybe_surface_now_error", { userId, error: String(e?.stack ?? e) });
+  }
 }
 
 // The one place `tell_task` (the main agent's tool, see below) actually lands. If a pending item
@@ -1143,11 +1194,11 @@ async function maybeSurfaceNow(userId) {
 // iteration to see.
 function deliverToTask(userId, taskId, message) {
   const items = pendingItems.get(userId) ?? [];
-  // Same exclusions as finishTask above, same reasons — resolving a wallet_pending item with a
+  // Same exclusion as finishTask above, same reason — resolving a wallet_pending item with a
   // plain string here (instead of unlock_wallet actually running its deferred flow) would hand
   // the sub-agent's load_login/load_saved_card call a bare string as its "result" and the real
   // phone round trip would just never happen.
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_notice" && i.kind !== "wallet_pending");
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending");
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
     item.resolve(message);
@@ -1155,6 +1206,30 @@ function deliverToTask(userId, taskId, message) {
   }
   sendToTaskInbox(taskId, message);
   return { status: "queued_for_task" };
+}
+
+// Registers a question the MAIN agent itself just asked (not relayed from a task) as pending, for
+// gating purposes only — see flag_question's own tool description and mainAgentTurn's own comment
+// on where this clears. Unlike every other pendingItems entry, there's no real Promise behind
+// this (nothing is actually paused waiting on it — the main agent isn't a blocked async process
+// the way a task is), so `resolve`/`taskId` are both null and nothing ever calls .resolve() on it
+// — it just gets spliced out directly the moment the next reactive turn arrives. Created already
+// `mentioned: true`, not false: by the time this tool call resolves, the model is about to
+// produce (in this exact multi-round turn — see mainAgentTurn's own comment on why a tool-calling
+// completion always loops back for a fresh one) the actual spoken question, so there's no
+// separate "fresh, not yet shown" state to track the way task-originated items have.
+function flagQuestion(userId, question) {
+  if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  pendingItems.get(userId).push({
+    taskId: null,
+    kind: "self_ask",
+    text: question,
+    askedAt: Date.now(),
+    resolve: null,
+    needsResolution: true,
+    mentioned: true,
+  });
+  return { status: "flagged" };
 }
 
 const MAIN_AGENT_TOOLS = [
@@ -1235,6 +1310,32 @@ const MAIN_AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "flag_question",
+      description:
+        "Call this in the SAME response as any question of YOUR OWN — not one relayed from a background task, " +
+        "one you're asking directly out of your own judgment (e.g. the user's request was ambiguous and you " +
+        "need to know which of a few things they meant) — when it genuinely needs an answer before anything " +
+        "else should get said. Confirmed directly as a real bug, by request: without this, a proactive check-in " +
+        "(a wallet login, a different task's question) can barrel in moments later with zero gap for the user " +
+        "to actually answer what you just asked — same class of problem unlock_wallet's own gate already solves " +
+        "for task questions, just missing for your own. Not needed for small talk or a reply that doesn't " +
+        "actually require an answer to keep going. Resolves itself the instant the user says anything back — no " +
+        "separate call needed, nothing to close out.",
+      parameters: {
+        type: "object",
+        properties: {
+          question: {
+            type: "string",
+            description: "The question, in your own words — for your own later context only, doesn't need to match your actual spoken reply verbatim",
+          },
+        },
+        required: ["question"],
+      },
+    },
+  },
 ];
 
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
@@ -1265,18 +1366,28 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
   const items = pendingItems.get(userId) ?? [];
+  // A self_ask item (see flagQuestion's own comment) resolves the instant a real reactive turn
+  // arrives — unconditionally, not judged on whether this message actually answers it. The gate's
+  // only job was "give the user a real chance to respond before anything else gets said"; the
+  // moment a reactive turn fires, that's already true. No .resolve() to call — see flagQuestion.
+  if (message) {
+    const selfAskIdx = items.findIndex((i) => i.kind === "self_ask");
+    if (selfAskIdx !== -1) items.splice(selfAskIdx, 1);
+  }
 
   const systemLines = [
     "You're Bro, a friendly, natural voice assistant the user talks to like a person — most turns are just " +
-      "talking back, plain spoken reply text, no tool call needed. You have four tools for when something " +
+      "talking back, plain spoken reply text, no tool call needed. You have five tools for when something " +
       "actually needs doing: run_task, for anything that actually needs doing (booking, checking a real site, " +
       "filling out a form) — call it and it runs in the background, you'll hear back separately once it needs " +
       "something or finishes, never wait on it here or claim it's done before you know that; tell_task, for " +
       "sending a message to a specific already-running task (resolving something it's waiting on, or just " +
       "redirecting/informing one that's still working on its own); finish_task, for closing out a pending " +
-      "item once you're done with it — see its own description for when that's actually appropriate; and " +
+      "item once you're done with it — see its own description for when that's actually appropriate; " +
       "unlock_wallet, for releasing a task's login/payment request to the phone once it's actually the right " +
-      "moment — see its own description, and the pending-item notes below, for how that works. Always give " +
+      "moment — see its own description, and the pending-item notes below, for how that works; and " +
+      "flag_question, for any genuinely-needs-an-answer question of YOUR OWN (not one relayed from a task) — " +
+      "see its own description for why. Always give " +
       "a reply, in the same response as any tool call(s) you make — a tool call is silent on its own, your reply " +
       "is the only thing actually spoken out loud. If the user asks for more than one separate thing at once, " +
       "call run_task once per thing. Keep every reply short and conversational — plain spoken words, no markdown, " +
@@ -1317,11 +1428,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "user a task is stuck on a login or payment, and never say anything implying you'd need their password or " +
       "card yourself — that's already handled, just dispatch the task normally like anything else. A saved login " +
       "reuses automatically with no interruption at all; a new one gets collected safely on their phone, not by " +
-      "you asking for it in words. Two different pending-item states show up below for this, and they need " +
-      "opposite handling: one is WAITING ON YOU to release it (call unlock_wallet and mention it in that same " +
-      "reply — see that item's own text and unlock_wallet's description); the other is already active on their " +
-      "phone and resolves itself with no action from you at all, just an optional casual mention. Each item's own " +
-      "text below says which one it is — don't guess, read it.",
+      "you asking for it in words. A pending item tagged as being on their phone below is a task waiting on YOU " +
+      "specifically to release it — call unlock_wallet(task_id) and say something about it in that SAME reply " +
+      "(\"hey, add your login for X on your phone\"), never silently. That's the ONLY thing to say about it, ever " +
+      "— once released, the real interaction happens entirely on the phone, silently, however many steps it " +
+      "actually takes, until it's done. Don't check in on it again or mention it a second time just because it's " +
+      "still pending; there is nothing more useful to say until it actually resolves.",
     "The person you're talking to is fully voice-only — no screen, hands-free, they can never see a task's browser " +
       "or any page it's on. Never relay a task's progress by telling them to look at, check, or glance at anything " +
       "except their phone specifically for a login/payment (the one real exception — that's the phone app itself, " +
@@ -1347,8 +1459,28 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     );
   }
 
-  const pendingLine = describePendingItems(items, !message);
+  // Captured BEFORE describePendingItems runs (which flips `mentioned` on this exact same object)
+  // so mainAgentTurn still knows which single item — if any — is the one worth nudging about this
+  // turn, without duplicating describePendingItems' own fresh/oldest-first selection logic. Used
+  // below to build the nudge (see buildFreshItemNudge's own comment for why that's a separate
+  // message/append rather than folded into pendingLine itself, and why it fires on reactive turns
+  // too now, not just proactive ones).
+  const freshItem = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt)[0] ?? null;
+  const pendingLine = describePendingItems(items);
   if (pendingLine) systemLines.push(pendingLine);
+
+  // Logged every turn, reactive or proactive, regardless of whether anything's pending — added
+  // by request specifically to answer "did the model actually see a pending item, or did it
+  // hallucinate 'nothing pending' when something was really there." `pendingLine` is the literal
+  // text (or null) that went into the system prompt this turn — the actual ground truth of what
+  // the model was shown, not an inference from its own claims. `items` is the raw list underneath
+  // it (kind/mentioned/needsResolution per item) — note `mentioned` reflects state AFTER
+  // describePendingItems just ran (it flips true the instant an item is shown), not before.
+  log("main_agent_pending_context", {
+    proactive: !message,
+    items: items.map((i) => ({ taskId: i.taskId, kind: i.kind, mentioned: i.mentioned, needsResolution: i.needsResolution, text: i.text })),
+    pendingLine,
+  }, { maxLen: 4000 });
 
   // Applied whenever there's no fresh wake word — regardless of whether anything's pending.
   // Confirmed directly as a real bug, by request: this used to be skipped entirely once a task was
@@ -1376,25 +1508,42 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     );
   }
 
+  // mainAgentHistory (see its own comment) is the real source of truth — the `history` param
+  // (the client's plain-text log) is only a one-time seed when this map has genuinely nothing yet
+  // for this userId (fresh process, before this user's first turn since the last restart).
+  const priorMessages = mainAgentHistory.has(userId)
+    ? mainAgentHistory.get(userId)
+    : (Array.isArray(history) ? history : []);
+
   const messages = [
     { role: "system", content: systemLines.join("\n\n") },
-    ...(Array.isArray(history) ? history : []),
+    ...priorMessages,
   ];
-  // `role: "user"`, not "system", even for the proactive/silence placeholder — confirmed directly
-  // as a real portability bug: with an empty `history` (a proactive call, nothing said yet this
-  // conversation), an all-system messages array (no user turn at all) is silently tolerated by
-  // some providers but rejected outright by others ("400 No user query found in messages" from
-  // Qwen via DeepInfra). A synthetic user-shaped turn works identically everywhere.
-  messages.push(
-    message
-      ? { role: "user", content: message }
-      : { role: "user", content: "(Silence — nothing new has been said in a while. This is your one chance to proactively check in about anything pending above, if it's worth it; otherwise say nothing.)" },
-  );
+  // No generic silence placeholder anymore — deleted outright, by request: the real proactive call
+  // site (maybeSurfaceNow) never invokes this with message:null unless hasFreshItem was already
+  // true, so `freshItem` is guaranteed non-null on the proactive branch below — there was never
+  // actually a case for a placeholder that just says "if nothing's pending, say nothing." Instead
+  // the whole message is the real, concrete nudge for whatever's actually pending (see
+  // buildFreshItemNudge's own comment for why this replaced the old generic version).
+  //
+  // On a REACTIVE turn (message present), `freshItem` might ALSO be non-null — describePendingItems
+  // just flipped it fresh as a side effect of building this exact turn's context, same as it would
+  // on a proactive one. Appending the nudge to the real message (not replacing it) is what actually
+  // fixes the bug this whole mechanism exists to prevent: an item marked "shown" with nothing
+  // anywhere actually telling the model to say it. "Answer what was just said, then fold this in"
+  // — never the other way around, and never silently skipped.
+  messages.push({
+    role: "user",
+    content: message
+      ? (freshItem ? `${message}\n\n(Also — answer that first, then fold this in naturally in the same reply: ${buildFreshItemNudge(freshItem)})` : message)
+      : buildFreshItemNudge(freshItem),
+  });
 
   const taskIds = [];
   let reply = null;
-  // Bounded small — this only ever needs one round trip for a tool call, plus at most one more if
-  // the provider didn't also give spoken content alongside it (see below).
+  // Bounded small — this only has 4 tools total (run_task/tell_task/finish_task/unlock_wallet)
+  // and every real turn ends the moment a completion comes back with no tool calls at all (see
+  // below), so in practice this is 1 round when nothing needs doing, 2 when one tool call does.
   for (let turn = 0; reply === null && turn < 4; turn++) {
     // `signal` here, not just passed once at the top — if this call throws AbortError, nothing
     // after it (including tool dispatch below) ever runs, which is the entire safety property.
@@ -1403,57 +1552,69 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     // for ~60s with nothing else logged in between was impossible to diagnose (provider slowness?
     // queued behind other concurrent requests? something stuck in our own code?) because nothing
     // recorded how long the raw API call itself actually took, unlike /tts and /chat-test, which
-    // always have. This is the same fix, applied here too.
+    // always have. This is the same fix, applied here too — callLlm (see its own comment) logs the
+    // real timing; it no longer also imposes a timeout on top.
     const llmCallStartedAt = Date.now();
-    const res = await llm.chat.completions.create({ model: provider.model, messages, tools: MAIN_AGENT_TOOLS }, { signal });
-    log("main_agent_llm_call", { ms: Date.now() - llmCallStartedAt, turn });
+    const res = await callLlm({ model: provider.model, messages, tools: MAIN_AGENT_TOOLS, signal, logger: log, label: "main_agent_llm_call" });
+    const llmCallMs = Date.now() - llmCallStartedAt;
     const msg = res.choices[0].message;
     messages.push(msg);
+
+    // Every main-agent tool call actually executed, logged into ONE line together with ms,
+    // reasoning, and the spoken reply — used to be up to 2 + N separate log() lines per turn
+    // (main_agent_llm_call, main_agent_reasoning, one main_agent_tool_call per call) that a
+    // reader had to mentally re-stitch back into "what actually happened this turn," confirmed
+    // directly as a real debugging problem, by request. `reasoning` is DeepSeek's own
+    // non-standard `reasoning_content` field (the openai SDK passes it through untyped, not part
+    // of the OpenAI schema) — logged in full (not the usual 500-char cap) since this is the only
+    // place that shows what the model was actually thinking before deciding (not) to call a tool.
+    const toolCalls = [];
+    for (const call of msg.tool_calls ?? []) {
+      let args;
+      try { args = JSON.parse(call.function.arguments); } catch { args = {}; }
+      let result;
+      if (call.function.name === "tell_task") {
+        result = deliverToTask(userId, args.task_id, args.message ?? "");
+      } else if (call.function.name === "finish_task") {
+        result = finishTask(userId, args.task_id);
+      } else if (call.function.name === "unlock_wallet") {
+        result = unlockWallet(userId, args.task_id);
+      } else if (call.function.name === "flag_question") {
+        result = flagQuestion(userId, args.question ?? "");
+      } else {
+        // run_task
+        const taskId = randomUUID();
+        taskIds.push(taskId);
+        spawnTask(userId, taskId, args.prompt || message);
+        result = { status: "started", task_id: taskId };
+      }
+      toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
+      messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+    }
+
+    log("main_agent_turn", {
+      ms: llmCallMs, turn, reasoning: msg.reasoning_content ?? null, content: msg.content ?? null, toolCalls,
+    }, { maxLen: 8000 });
 
     if (!msg.tool_calls || msg.tool_calls.length === 0) {
       reply = msg.content ?? "";
       break;
     }
 
-    for (const call of msg.tool_calls) {
-      let args;
-      try { args = JSON.parse(call.function.arguments); } catch { args = {}; }
-      // Every main-agent tool call, logged uniformly — confirmed directly as a real gap, by
-      // request: runTask's own loop has always logged every tool_call it makes, but this loop
-      // never did, so there was no way to confirm from diag.log what a tell_task/finish_task call
-      // actually resolved something with (or that it was called at all) when a task looked stuck.
-      log("main_agent_tool_call", { name: call.function.name, args: call.function.arguments });
-
-      if (call.function.name === "tell_task") {
-        const delivered = deliverToTask(userId, args.task_id, args.message ?? "");
-        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(delivered) });
-        continue;
-      }
-
-      if (call.function.name === "finish_task") {
-        const finished = finishTask(userId, args.task_id);
-        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(finished) });
-        continue;
-      }
-
-      if (call.function.name === "unlock_wallet") {
-        const started = unlockWallet(userId, args.task_id);
-        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(started) });
-        continue;
-      }
-
-      // run_task
-      const taskId = randomUUID();
-      taskIds.push(taskId);
-      log("main_agent_run_task", { taskId, prompt: args.prompt }); // taskId isn't known yet at the uniform log above — logged here once assigned
-      spawnTask(userId, taskId, args.prompt || message);
-      messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ status: "started", task_id: taskId }) });
-    }
-
-    // A provider that already gave content alongside the tool call doesn't need another round trip
-    // — that content IS the spoken acknowledgment. Only loop again (to let the model actually
-    // produce something to say) when it didn't.
-    if (msg.content) { reply = msg.content; break; }
+    // Deliberately NOT taking msg.content as the final reply here, even when the provider gave
+    // one alongside the tool call(s) — a real, tried fast path that got reverted, by request,
+    // after it kept proving unreliable: content generated in the SAME completion as a tool call
+    // is written blind to that call's actual result (confirmed live, repeatedly — a claimed
+    // "pushing it through" alongside an unlock_wallet call that had, in the same breath, actually
+    // been silently dropped; a "re-releasing it" alongside an unlock_wallet call that came back
+    // {"error":"No pending wallet request for that task"}). runTask's own loop never takes this
+    // shortcut either — see its own turn-building comment — and it's the reliable one of the two.
+    // The actual cost here is small: this loop only ever runs a handful of tool calls per turn
+    // (run_task/tell_task/finish_task/unlock_wallet), and MAX_TURNS below caps it regardless — an
+    // extra round trip in the rare multi-tool-call case is not the kind of latency this app lives
+    // or dies on. Always loop back so the NEXT completion — the one that actually sees the real
+    // tool_call/tool_result messages just pushed — is what decides whether there's anything left
+    // to say, matching the exact convention runTask already uses reliably.
   }
   if (reply === null) reply = "Got it, I'll let you know."; // canned fallback — avoids ever coming back with nothing to speak
 
@@ -1464,17 +1625,17 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // see project.md).
   const openItemPending = (pendingItems.get(userId) ?? []).some((i) => i.needsResolution);
 
-  // Keep lastKnownHistory (see its own comment) in sync so the next PROACTIVE turn — which has no
-  // client request to draw context from — still sees the real conversation. A reactive call
-  // overwrites it with the client's just-sent history (the authoritative copy — this turn's `history`
-  // arg) plus this turn's own exchange; a proactive call's `history` arg already *is* the stored
-  // mirror, so this just appends its own reply on top.
-  lastKnownHistory.set(
-    userId,
-    message
-      ? [...(Array.isArray(history) ? history : []), { role: "user", content: message }, { role: "assistant", content: reply }]
-      : [...(Array.isArray(history) ? history : []), { role: "assistant", content: reply }]
-  );
+  // Persist the REAL messages from this turn (system message dropped — that's rebuilt fresh every
+  // call) into mainAgentHistory, so the next call — reactive or proactive — sees a conversation
+  // that actually contains its own past tool_calls, not a laundered text-only replay. See
+  // mainAgentHistory's own comment for why this replaced the old plain-text lastKnownHistory.
+  // Persisted as-is now, including the proactive nudge if this turn had one — no sanitizing or
+  // swapping for a placeholder, by request. It's short, concrete, and per-item now (not a repeated
+  // paragraph of instructions), so there's no bloat concern keeping it around, and the model is
+  // expected to correctly read it back later as a background task's own update, not something the
+  // user said — the same kind of distinction it already has to make for other injected content
+  // (e.g. runTask's own "(the user just said, mid-task): ..." lines).
+  mainAgentHistory.set(userId, trimMainAgentHistory(messages.slice(1)));
 
   return { reply, taskIds, openItemPending };
 }
@@ -1934,6 +2095,19 @@ export function setLogSink(fn) {
   logSink = fn;
 }
 
+// Separate sink for a background task's own internals (its llm_call/tool_call/tool_result loop,
+// confirmation_requested, credential_result, spawn_parallel, etc.) — set by server.js at startup
+// (setTaskLogSink(taskDiagLog), writing to tasks.log, not diag.log). Confirmed directly as a real
+// debugging problem, by request: diag.log interleaved a task's own step-by-step browsing noise
+// (often 50+ lines for one login flow) with the main conversational agent's own turns, so finding
+// what the main agent actually said/decided meant scrolling past a wall of unrelated tool calls
+// from whichever task happened to be running at the same time. Every task-scoped log call below
+// uses taskLog (this file, this sink) instead of log/logSink — diag.log is now main-agent-only.
+let taskLogSink = null;
+export function setTaskLogSink(fn) {
+  taskLogSink = fn;
+}
+
 // Everything except grep, always available — plus grep itself, only once needsGrep says this
 // task has actually earned it (see dispatch below). Built once and reused per task rather than
 // re-filtering the full list every turn.
@@ -1945,12 +2119,24 @@ const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "close_tab"]);
 const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
 const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 
-function log(event, data) {
+function log(event, data, { maxLen = 500 } = {}) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
-  const full = `[${ts}] ${event}: ${line.slice(0, 500)}`;
+  const full = `[${ts}] ${event}: ${line.slice(0, maxLen)}`;
   console.log(full);
   logSink?.(`[agent] ${full}`);
+}
+
+// Task-scoped counterpart to log() above — same shape, own sink (tasks.log via taskLogSink, see
+// its own comment), tagged with taskId since a single tasks.log interleaves every task/worker
+// running at once. Console output prefixed [task] (vs log()'s bare console.log) so even the raw
+// terminal makes the split obvious without needing to open a file.
+function taskLog(taskId, event, data, { maxLen = 500 } = {}) {
+  const ts = new Date().toISOString().split("T")[1].slice(0, 8);
+  const line = typeof data === "string" ? data : JSON.stringify(data);
+  const full = `[${ts}] [${taskId}] ${event}: ${line.slice(0, maxLen)}`;
+  console.log(`[task] ${full}`);
+  taskLogSink?.(`[task] ${full}`);
 }
 
 // Marks `taskId` as having earned grep — called right after a snapshot/diff result comes back,
@@ -2135,23 +2321,38 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
+      // callLlm (see its own comment) logs the real timing — no timeout on top of it anymore; see
+      // its own comment for why that got removed after doing real, live harm.
       const llmCallStartedAt = Date.now();
       const grepAvailable = !GREP_NEVER && needsGrep.has(taskId);
-      const res = await llm.chat.completions.create({
+      const res = await callLlm({
         model: provider.model,
         messages,
         tools: depth > 0
           ? (grepAvailable ? toolsChild : toolsChildWithoutGrep)
           : (grepAvailable ? tools : toolsWithoutGrep),
+        logger: (tag, data) => taskLog(taskId, tag, data),
+        label: "task_llm_call",
       });
-      benchRecordLlm(Date.now() - llmCallStartedAt);
-      log("llm_call", { ms: Date.now() - llmCallStartedAt, turn });
+      const llmCallMs = Date.now() - llmCallStartedAt;
+      benchRecordLlm(llmCallMs);
       const msg = res.choices[0].message;
       messages.push(msg);
 
-      if (msg.content) log("assistant", msg.content);
+      // One taskLog line per turn — ms, reasoning (if the provider gives one), reply content, and
+      // every tool call this turn made plus its result, all together. Used to be four separate
+      // log() lines (llm_call, assistant, one tool_call + one tool_result PER call) that a reader
+      // had to mentally re-stitch back into "what actually happened this turn" — confirmed
+      // directly as a real debugging problem, by request. The tool-call branch below appends its
+      // own entries to toolCalls before this fires (see there); the bare-reply branch fires it
+      // immediately since there's nothing to append.
+      const toolCalls = [];
+      const logTurn = () => taskLog(taskId, "turn", {
+        ms: llmCallMs, turn, reasoning: msg.reasoning_content ?? null, content: msg.content ?? null, toolCalls,
+      }, { maxLen: 8000 });
 
       if (!msg.tool_calls || msg.tool_calls.length === 0) {
+        logTurn();
         // `!msg.tool_calls` alone isn't enough — confirmed directly as a real bug, by request: an
         // empty array is truthy in JS, and the deepinfra-deepseek provider returns `tool_calls: []`
         // rather than omitting the field for a plain conversational reply, so `!msg.tool_calls` was
@@ -2188,9 +2389,18 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       }
 
       let doneSummary = null;
+      // Tools that can genuinely block for an indefinite time — a human has to actually answer
+      // before dispatch() resolves. Confirmed directly as a real logging gap, by request: the
+      // consolidated per-turn `turn` log (below) only fires once every tool call in the turn has
+      // resolved, so a turn that calls one of these had NO log line at all documenting the call
+      // even happened until the human answered — for a call that might never get answered, that's
+      // no visibility, ever. Logged here, immediately, before the await — separately from (and in
+      // addition to) the consolidated turn log once it does resolve.
+      const BLOCKING_TOOLS = new Set(["ask_user", "request_confirmation", "load_login", "load_saved_card"]);
       for (const call of msg.tool_calls) {
-        log("tool_call", { name: call.function.name, args: call.function.arguments });
-
+        if (BLOCKING_TOOLS.has(call.function.name)) {
+          taskLog(taskId, "tool_call_blocking_start", { name: call.function.name, args: call.function.arguments });
+        }
         let result;
         const toolStartedAt = Date.now();
         try {
@@ -2201,14 +2411,15 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         }
         benchRecordTool(call.function.name, Date.now() - toolStartedAt);
 
-        log("tool_result", result);
+        toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         if (result?.__done) doneSummary = result.summary;
       }
+      logTurn();
 
       if (doneSummary !== null) { stopped = doneSummary; break; }
     }
-    if (turn >= MAX_TURNS) log("warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
+    if (turn >= MAX_TURNS) taskLog(taskId, "warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);

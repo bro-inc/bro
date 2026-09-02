@@ -374,6 +374,15 @@ required Java implementations plus 18 JUnit tests, downloaded the JUnit jars wit
 after hitting and diagnosing the `realpath` sandbox issue itself and routing the build through
 `/tmp` — got 18/18 passing, then produced the submission `.zip`. ~6 min, no human input.
 
+The default `python3`/`pip` on this Mac (a miniconda install on PATH ahead of the system one) is
+currently broken — a real init-time failure (`sys.prefix`/`sys.base_prefix` point at
+`~/miniconda3`, but the actual stdlib files it needs aren't resolving), not something this codebase
+caused. A task hitting it reliably routes around it by calling `/usr/bin/python3` directly and
+`pip install --user`ing whatever it needs there instead — works, costs a handful of extra turns
+each time. Not fixed at the root since it's this machine's own environment, not a code bug — and
+it becomes moot once task execution moves off this local Mac onto whatever hosted/cloud compute
+runs it eventually (not built yet).
+
 ## Architecture
 - `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,
   `typeText`, `clickRef`, `typeSecret` (real-keystroke path for wallet-resolved values,
@@ -567,177 +576,146 @@ or a technical failure — instead of every discard looking identical or just va
 
 ## Main agent + sub-agent split — concurrent tasks, one always-free conversation
 
-Talking to Bro and Bro actually doing something used to be mutually exclusive: a dispatched task
-(`start_task`) occupied the whole pipeline until it finished, and a task's own question was
-resolved by a rigid client-side string match against one fixed "pending question." Both are gone.
+Two agents. The **main agent** (`agent.js`'s `mainAgentTurn`) is what actually answers every turn
+— small, fast, no browser/wallet tools at all, five tools total: `run_task(prompt)` (starts a
+background task, returns immediately, never blocks this turn), `tell_task(task_id, message)`
+(resolves whatever a task is currently waiting on, or just relays new context to one still running
+on its own), `finish_task(task_id)` (the only thing that closes a checkpoint's browser session),
+`unlock_wallet(task_id)` (releases an already-blocked task's login/payment request to the phone —
+see Wallet below), and `flag_question(question)` (registers a genuinely-needs-an-answer question
+the main agent asks out of its own judgment, not one relayed from a task — see Pending items). The
+**sub-agent** (`runTask`, the full browser/wallet tool loop) is what actually does the work, one
+per task, any number running at once, each with its own real Chrome process/tab.
 
-Two agents now: the **main agent** (`agent.js`'s `mainAgentTurn`) is what actually answers every
-turn — small, fast, no browser/wallet tools at all, just three: `run_task(prompt)` (starts a
-background task and returns immediately, never blocking this turn), `tell_task(task_id,
-message)` (sends a message to one specific task — resolves whatever it's currently waiting on, or
-just relays new context to a task that's still running on its own, for its next loop iteration to
-see), and `finish_task(task_id)` (the only thing that closes a checkpoint's browser session). The
-spoken reply
-itself is plain response `content`, not a tool call — every main-agent completion can return
-`content` alongside any of the three tool calls in the same response, in parallel, one round trip
-(a `reply`-as-a-fourth-tool version was tried and reverted: the only reason to make it a tool would
-be forcing it via `tool_choice: "required"`, and DeepSeek's model flatly rejects that combined with
-its own "thinking" mode — not worth trading away the reasoning step on every turn to backstop an
-already-rare miss; the model reliably calls out `content` on its own when prompted to). The
-**sub-agent** (`runTask`, otherwise unchanged — the full browser/wallet tool loop) is what actually
-does the work, one per task, any number running at once; for `LOCAL_STORAGE_STATE_FILE`
-specifically, each gets its own real, separate, disposable Chrome process (see Architecture below),
-so concurrent tasks are genuinely concurrent locally too, not just sharing one browser's tabs.
+**Every real completion — both agents, plus `plainChat` — goes through one shared `callLlm`
+helper**, which logs each call's own timing (`main_agent_llm_call_attempt`/`task_llm_call_attempt`,
+one line per attempt, into `diag.log`/`tasks.log` respectively) so a slow turn is diagnosable
+instead of showing up as an unexplained gap. It does NOT impose a timeout — one was tried after a
+task sat silent for 6+ minutes with nothing logged, but the root cause was never actually confirmed
+to be an unbounded LLM call, and the timeout later killed a real, still-progressing task (fighting
+a large tool-result payload, not actually hung) — removed again once that cost outweighed an
+unconfirmed benefit. If a genuine hang recurs, the per-call timing logging now makes it directly
+diagnosable; that's the intended safety net, not a blanket timeout on a guess.
 
-**Checkpoints, not unilateral endings.** `end_task` (the sub-agent's own tool) no longer ends
-anything by itself — confirmed directly as a real bug, by request: a task would report back
-("found these toilet paper options...") and then immediately close its own browser tab, so a
-natural follow-up ("also add headphones to that Target cart", "now add this project to my resume
-too") had nowhere to continue — a brand new task would have to start completely from scratch, on a
-totally different page, with no memory of the one that just ran. `end_task` (and a bare
-no-tool-call reply, treated the same) now just reports a checkpoint and blocks, going through the
-same pending-items list as `ask_user`/`request_confirmation` (see below), with two possible
-resolutions: `tell_task` just hands the sub-agent's own `end_task` call back a plain string as its
-tool result and the loop keeps running (its browser session/page state fully intact) — nothing
-about that call itself decides the task is over. Only `finish_task`, called by the main agent
-based on how the actual conversation with the person goes ("anything else?" → no → *now* it
-actually ends), resolves the checkpoint with a `__finish` signal that lets `runTask`'s loop really
-break and `closePage` run. This mirrors hands-free reality directly: the person can't reach into
-the browser themselves, so "added to cart" is never actually a finished state on its own — only a
-completed purchase (or an explicit "that's enough, thanks") is, and deciding which one applies is a
-conversational judgment, not something the sub-agent sitting alone in a browser tab can know.
-`spawnTask` tracks whether a task ended via a real `finish_task` call (`finishedByMainAgent`) so its
-own completion handler doesn't re-announce a result the person already heard delivered through the
-checkpoint. The rare paths that never go through a checkpoint at all — hitting `MAX_TURNS`, or the
-sub-agent throwing — are a known, deliberately unhandled edge case for now: just logged
-server-side, not surfaced to the user at all. There used to be a separate "announcement"
-pending-item kind for this (nothing to resolve, auto-clearing once mentioned) — deleted outright,
-by request, for being a confusing second concept alongside real checkpoints for something that
-barely ever fires; when this edge case actually gets handled, it should reuse the same checkpoint
-machinery, not reintroduce a parallel one.
+**The tool-calling loop never trusts `content` from the same completion that made a tool call.**
+Both agents' loops always continue to a fresh completion after any tool call and only take
+`content` as the final reply once a completion comes back with zero tool calls — mirroring how
+`runTask`'s loop has always worked, and fixing a real, repeatedly-reproduced failure in the main
+agent's old shortcut (trusting same-turn content as final): content generated alongside a tool call
+is written blind to that call's actual result, so a real, confirmed case had it announce
+"releasing your login" in the same breath as a dropped `unlock_wallet` call, and a separate case had
+it speak a stale "pushing it through" over an `unlock_wallet` call that came back with a real error.
+Always looping back costs at most one extra round trip per tool-calling turn (there are only 4-5
+tools total, so in practice this is 1 round when nothing needs doing, 2 when one tool call does).
 
-Confirmed live (via `test-prompt-sim.js`) that the main agent needed an explicit rule here, not just
-the architecture: without it, a checkpoint like "chickpeas added to cart" got a reply that asked a
-natural follow-up ("want anything else while I'm in there?") while calling `finish_task` in the
-same turn — self-contradictory, since that closes the tab out from under the question it just
-asked. The checkpoint's own prompt line now says so directly: default to keeping the tab open,
-ask something concrete and specific to the actual task rather than a generic "anything else," and
-never call `finish_task` in the same turn as asking that — only once there's an actual answer
-confirming nothing more's needed.
+**`mainAgentHistory` (`agent.js`) is the main agent's real conversation memory — raw API message
+objects, not a plain-text reconstruction.** Assistant messages keep their actual `tool_calls`
+array, `role: "tool"` results are kept verbatim, persisted per user across both reactive and
+proactive calls and trimmed at 60 messages (only ever cut at a `role: "user"` boundary, so a `tool`
+result is never severed from its matching `tool_calls` message — the API rejects that shape
+outright). This replaced an earlier plain-text-only history that stripped every past tool call down
+to `{role, content}` — confirmed directly as the actual cause of a real, repeated failure: even in a
+conversation where the model had genuinely called `unlock_wallet` minutes earlier, the array handed
+back to it next call contained zero evidence it had ever used a tool at all, which measurably biased
+it toward treating the whole exchange as plain chat and narrating actions instead of calling them.
+The client's own plain-text log is now only a one-time seed, used solely when this map has nothing
+yet for a user (a fresh process, before their first turn since the last restart).
 
-Every judged, directed utterance goes to `mainAgentTurn` (`sendToMainAgent`, `{type:"user_message"}`
-over `/bridge`) — it reasons over the whole conversation and decides everything itself: reply,
-delegate, or resolve/redirect a running task. There's no more separate "is this even for me"
-pre-check against one fixed question — `directednessCheckNeeded` (true only for an answer-window
-turn with no fresh wake word) folds that into the same call, and a `NOT_FOR_ME` reply just means
-stay silent.
+**Checkpoints, not unilateral endings.** `end_task` (the sub-agent's own tool) doesn't end anything
+by itself — it reports a checkpoint and blocks, going through the same pending-items list as
+`ask_user`/`request_confirmation`. `tell_task` hands the sub-agent's own `end_task` call back a
+plain string and the loop keeps running (browser session/page state fully intact); only
+`finish_task`, called by the main agent based on how the actual conversation goes, resolves the
+checkpoint with a `__finish` signal that lets `runTask`'s loop really end and `closePage` run. This
+mirrors hands-free reality: the person can't reach into the browser themselves, so "added to cart"
+is never actually a finished state on its own, and deciding which one applies is a conversational
+judgment the sub-agent alone in a tab can't make. `spawnTask` tracks whether a task ended via a real
+`finish_task` call (`finishedByMainAgent`) so its own completion handler doesn't re-announce a
+result already delivered through the checkpoint.
 
-**Pending items — one flat list, not a queue.** `ask_user`/`request_confirmation`/a checkpoint no
-longer round-trip straight to the client, and there's no single "open slot" either (`pendingItems`
-in `agent.js`: every user's array of `{taskId, kind, text, askedAt, resolve, needsResolution,
-mentioned}`, one per live checkpoint/question across every task). Every item genuinely needs a real
-resolution — there's no separate "announcement"/fire-and-forget kind exempt from that. An item
-leaves the list only via `tell_task`/`finish_task` actually resolving it (splice-then-resolve, one
-call) — there's no separate "check off" tool either.
+**Pending items — one flat list, not a queue.** `pendingItems` (`agent.js`): every user's array of
+`{taskId, kind, text, askedAt, resolve, needsResolution, mentioned}`. Four kinds: `checkpoint`
+(a task reported back and is waiting), `ask_user` (a task is genuinely blocked on a question),
+`wallet_pending` (a task's `load_login`/`load_saved_card` call is waiting for `unlock_wallet` to
+actually release it to the phone), and `self_ask` (the main agent's own `flag_question` call — no
+`taskId`, no real `Promise` behind it, pure gating; see below). An item leaves the list via
+`tell_task`/`finish_task`/`unlock_wallet` actually resolving it — except `self_ask`, which clears
+itself unconditionally the moment the next reactive turn arrives, since nothing's actually paused
+waiting on it.
 
-Each item also carries `mentioned` (`false` until the first time it's actually shown to the model,
-flipped right there in `describePendingItems`) — the fix for a real live bug: without it, an item
-stayed described as "nothing has been said about this yet" forever, so every turn looked like the
-first time and the model kept re-announcing the same finished task or open question.
-`describePendingItems` splits into two groups: unmentioned items are what actually counts as a
-"live notification" (`maybeSurfaceNow`'s proactive trigger only fires on this group);
-already-mentioned-but-unresolved items get a single flat line of background fact, no framing
-pushing toward repeating anything. Resolution still works normally on a stale item the moment the
-conversation actually comes back around to it (`mentioned` gates re-announcing, not resolving).
+**`describePendingItems` is resolution-mode only now — it never tells the model to say anything.**
+It flips `mentioned` on at most one item per turn (the single oldest not-yet-shown one, still
+structurally invisible past that so a later turn introduces it properly rather than piling on), and
+every visible item — freshly flipped or already-mentioned — renders the same way: what it's still
+waiting on and which tool resolves it. The actual "say this now" instruction lives entirely in a
+separate, one-time nudge (`buildFreshItemNudge`, built fresh from whichever item was just marked
+this turn) — attached as the whole final message on a proactive call, or appended to the real
+message on a reactive one ("answer that first, then fold this in naturally in the same reply").
+This split fixed a real, twice-reproduced bug: a `describePendingItems` call triggered by an
+unrelated reactive turn would silently flip an item's `mentioned` flag as a side effect of ordinary
+context-building, with nothing anywhere actually telling the model to voice it — so a real question
+(once about a Duo push, once about which internship cohort/location/visa) got marked "already
+asked" without ever being asked, which then permanently blocked every future proactive check-in too
+(`maybeSurfaceNow`'s `hasActiveUnresolvedAsk` gate never clears on an item that's mentioned but
+unresolved). There is no more generic silence placeholder for a proactive turn with nothing
+pending — deleted outright, since `maybeSurfaceNow` never invokes a proactive turn unless a fresh
+item is already confirmed to exist, so that case was structurally impossible on the real call path.
 
-**Only one item is ever shown to the model in a given turn — oldest first, FIFO, structurally, not
-by prompt request.** Confirmed directly as a real bug, by request: with two genuinely live
-question-bearing items, a turn asked about BOTH at once, and a soft "use your own judgment, don't
-stack two questions" instruction wasn't enough to stop it — worse, since `mentioned` flips true the
-moment an item is merely shown (not the moment it's actually voiced), simply hoping the model would
-defer one still marked it stale forever, so it never got a real introduction on a later turn either.
-The fix is structural: `describePendingItems` excludes every fresh item past the oldest one from
-context entirely that turn — not shown, not marked mentioned, genuinely invisible — so a later turn
-introduces it properly instead of it either piling on or silently going stale unheard. Verified via
-`test-one-at-a-time.js`: two live checkpoints surface one at a time across two turns, in order;
-a checkpoint the user directly resolves doesn't drag an unrelated question along with it.
+**`flag_question` closes the matching gap for the main agent's own questions.** A task's own
+question already blocks further proactive pushes via `hasActiveUnresolvedAsk` — the main agent's
+own direct questions (asking which of several ambiguous things the user meant, say) didn't, so a
+proactive nudge could barrel in moments later with zero pause for the user to actually answer
+(confirmed directly: a 295-character clarifying question and a login nudge landed back-to-back with
+no real gap, timed against each TTS request's own start). `flag_question(question)`, called in the
+same response as any such question, registers a `self_ask` item that plugs into the exact same gate
+task questions already use — resolving automatically, unconditionally, on the next reactive turn.
 
-What happens if an item gets genuinely stuck stale forever (mentioned, never resolved, nobody
-follows up) is a real, deliberately deferred gap — no reminder/staleness mechanism exists for that
-yet. Confirmed live (via `test-status-report.js`) that with several stale items at once and nothing
-new to say, a proactive check-in can come back completely silent rather than nudging about any of
-them — an honest side effect of that same deferral, not a new bug.
+**One item shown per turn, oldest first, structurally.** Only the single oldest not-yet-mentioned
+item is ever visible in a given turn's context — everything behind it stays genuinely invisible
+(not shown, not marked) until its own real turn, rather than either piling multiple asks into one
+turn or silently going stale unheard.
 
-Confirmed live (via `test-multi-round-checkpoint.js`, a single task cycling through several real
-checkpoint rounds before actually closing) that the reply can occasionally — roughly 1 in 3 runs —
-falsely claim a real-world action completed ("checkout's done, you're all set") in the same turn it
-only just told the sub-agent to start doing it (`tell_task(..., "go ahead and check out")`), even
-though nothing has actually confirmed completion yet. `finish_task` correctly does NOT fire in that
-same turn (right — checking out is real work the sub-agent still has to go do), but the spoken
-claim is still wrong. Not yet fixed — a real, intermittent hallucination risk, worse than the
-bugs fixed so far since it's specifically a false claim about a real-world action, not just a UX
-annoyance.
+Not yet addressed (known, deliberately deferred): a stale, already-mentioned-but-unresolved item can
+still get spontaneously re-mentioned by the model's own judgment (pulling it back in from
+conversation history, not from any nudge mechanism) — the original "asked about the same thing
+multiple times" complaint this whole system exists to prevent, now only possible via the model's
+own initiative rather than a mechanism bug.
 
-A task that's still running (hasn't hit any checkpoint yet — nothing pending to resolve) can still
-be redirected: `tell_task` for a task_id with no pending item just drops the message in that task's
-inbox (`taskInboxes`), drained at the top of the sub-agent's own next loop iteration and injected as
-fresh context — not a kill/interrupt, just new information the sub-agent reasons about itself, the
-way a person could lean in and say something mid-task.
+A task that's still running (hasn't hit any checkpoint yet) can still be redirected: `tell_task` for
+a task_id with no pending item just drops the message in that task's inbox (`taskInboxes`), drained
+at the top of the sub-agent's own next loop iteration — not a kill/interrupt, just new context the
+sub-agent reasons about itself, the way a person could lean in and say something mid-task.
+
+**Logging is split by concern.** `diag.log` is the main conversational agent only —
+`main_agent_turn` (one line per completion: ms, reasoning, content, every tool call + its result —
+replaced what used to be 2-3 separate log lines per turn), and `main_agent_pending_context` (logged
+every turn, reactive or proactive, before the LLM call — the literal `pendingLine` text and raw
+item list the model was actually shown, ground truth for "did it really see this or hallucinate
+'nothing pending'," not an inference from its own claims). `tasks.log` is every background task's
+own internals, same per-turn shape, tagged by taskId — kept separate so debugging the main agent
+never means scrolling past a task's own dozens of browsing steps. A genuinely blocking task call
+(`ask_user`/`request_confirmation`/`load_login`/`load_saved_card`) also logs
+`tool_call_blocking_start` immediately, before `dispatch()` awaits it — otherwise a turn that calls
+one of these had no log line at all documenting the call even happened until it resolved, which
+could be never.
 
 **Style.** Every reply is told to talk like a 20-year-old friend texting — a few lines, not a
-paragraph, opinionated, casual without leaning gen-z — and, separately, to never expose the
-internal machinery (tasks, tools, "running in the background," "I'll report back") the way a status
-report would; a worked example (a Target board-game errand, texted turn by turn) ships in the
-prompt itself rather than relying on abstract instructions alone. The reply/tool-call boundary gets
-its own explicit rule too: a tool call's arguments are a technical document for the sub-agent, the
-reply is a completely separate one for the person, and neither should leak into the other's wording
-— tested against "would this reply make sense to someone with no idea a tool call is even
-happening." An offline harness (`test-harness.js`, shared setup — real `mainAgentTurn`, real model,
-fabricated `runningTasks`/`pendingItems` state and conversation history, no live voice session
-needed) backs several scenario files, each `node --env-file=.env <file>.js`: `test-prompt-sim.js`
-(general adversarial smoke cases), `test-one-at-a-time.js` (the FIFO one-item-per-turn cap),
-`test-status-report.js` (checklist/"missions"-style phrasing when several items get referenced
-together), and `test-multi-round-checkpoint.js` (one task cycling through several real checkpoint
-rounds before actually closing). This is the fast iteration loop for tuning any of this — a
-prompt-wording change gets checked against real adversarial scenarios in seconds.
+paragraph, opinionated, casual without leaning gen-z — and never to expose internal machinery
+(tasks, tools, "running in the background") the way a status report would. The reply/tool-call
+boundary gets its own explicit rule: a tool call's arguments are a technical document for the
+sub-agent, the reply is a separate one for the person, and neither should leak into the other's
+wording.
 
-A reactive `mainAgentTurn` call (answering something just said) IS speculated through, the same
-trick this file always used for `/chat-test`: the mic stays open and listening while the call is in
-flight (`pendingMainAgentCallbacks` in `ui/conversation/main.js`, keyed by a client-generated id
-threaded through `"user_message"`/`"main_reply"`); if more speech arrives before it returns, the
-newer checkpoint sends `"cancel_user_message"` for that id, server.js aborts the underlying
-`AbortController`-backed LLM call, and — since the abort throws before the response resolves — no
-tool ever dispatches for a call that gets cancelled, the same safety property `/chat-test`'s
-judgment call always had. The one thing that isn't fully equivalent: if the abort loses the race
-against the response already arriving and its tool dispatch already starting (a real, if narrow,
-window — new speech has to land in the same tick a round trip finishes), a task can occasionally
-get started from an utterance that's immediately revised a beat later. That's what `runningTasks`
-being surfaced in `mainAgentTurn`'s own context is for (see above) — the very next checkpoint sees
-`task abc123: "order me a pizza", started 2s ago` and can `tell_task` it "they meant sushi, not
-pizza" instead of starting a third, unrelated task or losing the correction — turning a lost race
-into a one-more-turn correction instead of a silent wrong action. A `NOT_FOR_ME` outcome doesn't
-touch the mic at all — discarded exactly like a superseded checkpoint, since nothing about it ever
-needed the recorder/socket to begin with.
-
-Proactive pushes (a task's own question/result, or a 5-min idle reminder — no client-generated id,
-since nothing on the client triggered them) aren't part of this speculative scheme at all — they
-just arrive as `"main_reply"`/`proactive: true` whenever agent.js decides to send one, and get
-spoken via the same `handleMainReplyMessage`. One arriving while the user is mid-turn (actively
-speaking) is held (`pendingProactive`, one slot — only one thing is ever "live" waiting to be said)
-and delivered the instant that turn ends, never cutting anyone off.
-
-`load_saved_card`/`load_login`/`wallet_collect_*` still get fixed-phrase spoken announcements
-("Hey, check your app and pick a card.") instead of resolving by voice at all — deliberately NOT
-part of the pending-items list above, since picking a real saved credential is tap-only by design (the
-phone-passphrase decrypt gate is the actual security boundary, not a UI convention) — the picker
-itself stays a stub here (`#walletStub`, a manual "Cancel" button good enough to verify the
-announce-and-hand-off flow locally); the real picker sheet already exists in `ui/ios`'s app.js and
-is out of scope for this web-first pass. Mic drops straight back to wake-word listening after the
-announcement (not an answer window — resolving these is a tap, not speech).
-
-This is a deliberate breaking change to the older `start_task`/`ask_questions`/`confirm_action`
-protocol the native apps (`ui/src`, `ui/ios`, `ui/android`, `ui/www`) still speak — not updated for
-this yet.
+The live voice client is the native background service (`BroBackgroundService.kt`/`.swift`), not
+the browser-based `ui/conversation` prototype — it drives the same `/bridge` protocol
+(`user_message`/`main_reply`, proactive pushes) directly from the phone, wake-word-armed,
+always-listening. `handleWalletMessage` no longer unconditionally speaks a canned announcement for
+every wallet event — that used to fire even when the app was already open and the main agent's own
+reply already covered it in the same breath, producing two overlapping spoken lines; it now only
+speaks as a genuine fallback when the app isn't open to receive the message at all. Both
+`handleCheckpointReply` and `handleProactivePush` also no longer speak a literal "…" for a
+genuinely empty reply (the main agent correctly saying nothing when nothing's pending) — that used
+to get spoken as an audible blip; now an empty reply just ends the turn silently.
 
 `agent.js`'s `runTask` had a real, confirmed bug surfaced by this integration: `pauseAndWait` (the
 old end_task-pauses-in-case-of-a-follow-up behavior) silently discarded the model's actual summary

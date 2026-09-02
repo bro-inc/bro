@@ -37,19 +37,31 @@ import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setDnd, setClientIdle } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
 // read directly (Read/tail diag.log) without needing access to whatever terminal this process
 // happens to be running in, or a live browser-devtools connection. Fire-and-forget: a failed write
-// here should never be what breaks a request.
+// here should never be what breaks a request. diag.log is main-conversational-agent-only now — see
+// taskDiagLog below and agent.js's own taskLog/setTaskLogSink comment for why the split exists.
 function diagLog(line) {
   const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
   console.log(stamped);
   appendFile("diag.log", stamped + "\n").catch(() => {});
 }
-setLogSink(diagLog); // agent.js's assistant/tool_call/tool_result lines now land in diag.log too — see its own comment on setLogSink
+setLogSink(diagLog); // agent.js's main_agent_turn/maybe_surface_now_* lines land in diag.log — see setLogSink's own comment
+
+// A background task's own step-by-step internals (browsing tool calls, credential results,
+// spawn_parallel workers) — separate file, separate sink, so debugging the main conversational
+// agent (diag.log) never means scrolling past however many dozens of lines one task's login flow
+// generated. Confirmed directly as a real debugging problem, by request.
+function taskDiagLog(line) {
+  const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
+  console.log(stamped);
+  appendFile("tasks.log", stamped + "\n").catch(() => {});
+}
+setTaskLogSink(taskDiagLog);
 
 // PORT is Railway's (and most PaaS hosts') own convention — it assigns this dynamically and
 // routes its public domain to whatever the container actually listens on, so it has to win over
@@ -231,6 +243,16 @@ httpServer.on("request", (req, res) => {
           res.end(JSON.stringify({ error: "FISH_AUDIO_API_KEY is not set" }));
           return;
         }
+        // Logged up front, not just timing after the fact — confirmed directly as a real
+        // debugging gap, by request: diag.log could show the main agent DECIDING to say
+        // something (main_agent_turn's own `content`) but never what actually got sent to Fish
+        // Audio to be spoken, so there was no way to confirm the two matched, or that a reply was
+        // spoken at all rather than silently dropped somewhere on the way to /tts. The "done"
+        // line further down is what confirms this particular request actually finished streaming
+        // — read together, "speaking" + "done" is the closest server-side proof a reply was
+        // actually voiced, short of the client's own playback-finished log (fetchAndPlayFishTts:
+        // finish(), relayed separately as a [client] line).
+        diagLog(`[tts] speaking: "${String(text).slice(0, 300)}"`);
         // Diagnostics only, per request: this is the piece we had ZERO visibility into before —
         // ui/conversation/main.js only ever measured firstByteMs from ITS OWN fetch, which bundles
         // together our own request-handling overhead, the network hop to Fish Audio, however long

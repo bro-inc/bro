@@ -8,3 +8,4 @@ data/browserbase/
 data/phone-keystore/
 data/files/
 data/local-storage-state.json
+server.out

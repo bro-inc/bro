@@ -5,10 +5,9 @@ import { registerPlugin } from "@capacitor/core";
 // Local native plugin (Android only for now — see ui/android/app/src/main/java/com/akshat/bro/
 // BroBackgroundPlugin.kt) — not an npm package, so no dependency to add; registerPlugin() just
 // creates a JS proxy that calls into whatever's registered under this name on the native side.
-// Calls simply reject on platforms without an implementation yet (iOS). See startTask()/
-// onTaskDone()/onTaskError() below for the handoff, and BroBackgroundService.kt for why it
-// exists: it's the one thing that can keep speaking + listening alive while the app isn't in the
-// foreground.
+// Calls simply reject on platforms without an implementation yet (iOS). See sendChatMessage()
+// below for the chat bar's own use of it, and BroBackgroundService.kt for why it exists: it's
+// the one thing that can keep speaking + listening alive while the app isn't in the foreground.
 const BroBackground = registerPlugin("BroBackground");
 
 // Native on-device wake-word detection — same JS call site on both platforms, real
@@ -139,10 +138,9 @@ function enterApp(sessionToken) {
   // currently occupying that slot just vanishes — no error, no log, indistinguishable from the
   // background service simply never getting an answer. Only fall back to this socket if the
   // native background path genuinely isn't available (a real runtime failure, e.g. the
-  // foreground-service start itself got rejected, or no native impl on this platform yet) — same
-  // fallback shape startTask()'s own BroBackground.start().catch() already uses for the same
-  // reason. token/apiBase are captured natively for reuse on every future trigger, not just this
-  // call — see WakeWordPlugin.swift.
+  // foreground-service start itself got rejected, or no native impl on this platform yet).
+  // token/apiBase are captured natively for reuse on every future trigger, not just this call —
+  // see WakeWordPlugin.swift.
   WakeWord.start({ token: sessionToken, apiBase: API_BASE })
     .then(() => remoteLog('[wakeword] detector armed'))
     .catch((e) => {
@@ -477,8 +475,8 @@ function submitAsk() {
   if (!value) return;
   if (pendingResolve) {
     resolveQuestion(value);
-  } else if (!taskRunning) {
-    startTask(value);
+  } else {
+    sendChatMessage(value);
   }
   askInput.value = '';
   updateMicIconMode();
@@ -519,72 +517,35 @@ robot.addEventListener('click', () => {
   if (!inputRow.classList.contains('hidden') && !askInput.disabled) askInput.focus();
 });
 
-// --- Task lifecycle ---------------------------------------------------------------------
-// One task at a time (see project notes on concurrency) — the input bar is disabled for
-// *starting a new task* while one is running, but stays enabled to answer that task's own
-// ask_user questions (see updateInputAvailability — it checks pendingResolve, not just
-// taskRunning).
-let taskRunning = false;
-
-function updateInputAvailability() {
-  const block = taskRunning && !pendingResolve;
-  askInput.disabled = block;
-  micBtn.disabled = block;
-  askInput.placeholder = block ? 'Bro is working…' : 'Ask Bro anything...';
-}
-
-function startTask(prompt) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
-    speak("Not connected to Bro's backend yet.");
-    return;
-  }
-  taskRunning = true;
-  updateInputAvailability();
-  socket.send(JSON.stringify({ type: 'start_task', prompt }));
-
-  // Hand the connection off to BroBackgroundService for the task's duration (see the listeners
-  // above) — it's the one that can keep speaking/listening with the screen off. suspendReconnect
-  // stops this socket's own close handler from racing the handoff and reconnecting on top of it.
-  suspendReconnect = true;
-  socket.close();
-  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE })
-    .then(() => remoteLog('[bro-background] running — bridge handed off for hands-free task'))
-    .catch((e) => {
-      // Both platforms have a real native impl now — this is a genuine runtime failure (e.g. the
-      // foreground-service start itself got rejected), not a missing-platform no-op. Fall back to
-      // the direct-socket path so the app still works, just without the hands-free background loop.
-      remoteLog(`[bro-background] unavailable, staying on direct socket: ${e}`);
-      suspendReconnect = false;
-      connectBridge(currentSessionToken);
-    });
-}
-
+// --- Chat send ---------------------------------------------------------------------------
+// Text in is just the interface — the reply is always spoken, same as it already works for voice,
+// just with the trigger being a message sent instead of a finalized speech segment (see
+// project.md). Fire-and-forget: BroBackground.sendUserMessage forwards straight into
+// BroBackgroundService's own dispatchCheckpoint (the exact same path a spoken utterance takes),
+// over the ONE live bridge socket the service already owns — there's no second socket for this
+// app to open (bridge.js keeps exactly one connection per user), and no separate text-reply
+// channel to wait on; the reply comes out through TTS like any other turn. The only thing worth
+// showing here is a real failure to even send (service not running) — that's not something TTS
+// would ever announce, so it needs its own visible surface.
 async function showTransient(text) {
   if (!text) return;
   await typeBubble(text);
   setTimeout(hideBubble, 2600);
 }
 
-function resumeDirectSocket() {
-  // No-op if BroBackground was never actually running (e.g. the iOS fallback in startTask()
-  // already left the direct socket connected) — stop() is harmless either way.
-  BroBackground.stop().catch(() => {});
-  suspendReconnect = false;
-  if (!socket || socket.readyState === WebSocket.CLOSED) connectBridge(currentSessionToken);
+// Sending is fire-and-forget now (see above) — nothing left to block the input on. Kept as a
+// function, not inlined, since askQuestion() (pendingResolve's own flow) still calls this to make
+// sure the input is usable the moment a question needs answering.
+function updateInputAvailability() {
+  askInput.disabled = false;
+  micBtn.disabled = false;
+  askInput.placeholder = 'Ask Bro anything...';
 }
 
-function onTaskDone(result) {
-  taskRunning = false;
-  updateInputAvailability();
-  resumeDirectSocket();
-  showTransient(result);
-}
-
-function onTaskError(error) {
-  taskRunning = false;
-  updateInputAvailability();
-  resumeDirectSocket();
-  showTransient(`Something went wrong: ${error}`);
+function sendChatMessage(text) {
+  BroBackground.sendUserMessage({ text }).catch((e) => {
+    showTransient(`Couldn't send that: ${e.message ?? e}`);
+  });
 }
 
 // --- request_confirmation: Yes/No -----------------------------------------------------------
@@ -1003,15 +964,13 @@ async function handleConfirmAction({ summary }) {
 
 // --- Bridge (WebSocket) -----------------------------------------------------------------------
 // server.js's /bridge endpoint: bridge.js's human-in-the-loop requests arrive here as { id,
-// type, payload } and are answered with { id, payload }; task lifecycle messages (start_task /
-// task_done / task_error) have no id — they're not part of that request/reply protocol, just
-// plain notifications in either direction. `sessionToken` (from the sign-in flow above) is what
-// makes this connection someone's — server.js verifies it before the upgrade even completes and
-// scopes everything from here on to that one userId.
+// type, payload } and are answered with { id, payload }. This socket is only ever opened as a
+// fallback (see enterApp()) — normally BroBackgroundService owns the one live connection instead,
+// and the chat bar talks to it via BroBackground.sendUserMessage(), not this socket at all.
+// `sessionToken` (from the sign-in flow above) is what makes this connection someone's —
+// server.js verifies it before the upgrade even completes and scopes everything from here on to
+// that one userId.
 let socket = null;
-// Set while BroBackgroundService owns the /bridge connection instead (see startTask()) — stops
-// this socket's own close handler from racing it to reconnect.
-let suspendReconnect = false;
 
 const HANDLERS = {
   wallet_collect_identity: handleCollectIdentity,
@@ -1026,7 +985,7 @@ function connectBridge(sessionToken) {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   socket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
   socket.addEventListener('open', () => remoteLog('[bridge] connected'));
-  socket.addEventListener('close', () => { if (!suspendReconnect) setTimeout(() => connectBridge(sessionToken), 2000); });
+  socket.addEventListener('close', () => setTimeout(() => connectBridge(sessionToken), 2000));
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
     let msg;
@@ -1040,11 +999,11 @@ function reply(id, payload) {
 }
 
 async function handleBridgeMessage(msg) {
-  if (!msg.id) {
-    if (msg.type === 'task_done') onTaskDone(msg.result);
-    else if (msg.type === 'task_error') onTaskError(msg.error);
-    return;
-  }
+  // start_task/task_done/task_error (the old protocol) are gone — the server only ever speaks
+  // user_message/main_reply now (see server.js), and this direct-socket path is itself only a
+  // fallback for when BroBackgroundService can't run at all (see connectBridge's callers). A
+  // no-id message reaching here today is unexpected; nothing left to do with one.
+  if (!msg.id) return;
 
   const handler = HANDLERS[msg.type];
   if (!handler) return;
@@ -1052,12 +1011,12 @@ async function handleBridgeMessage(msg) {
 }
 
 // --- BroBackgroundService handoff (Android) --------------------------------------------------
-// Once a task starts, BroBackgroundService becomes the sole owner of the /bridge connection —
-// see startTask() below — so it can keep speaking questions and listening for answers with the
-// screen off. Everything it can't answer itself (wallet_*, unlock_phone) gets forwarded here
-// live if the app is open ('bridgeMessage'), rendered with the exact same handlers/sheet UI as
-// the direct-socket path above, and the reply is routed back through the service (not this
-// socket, which is intentionally not connected while a task is running) via BroBackground.reply.
+// BroBackgroundService is the sole owner of the /bridge connection for the whole session (see
+// enterApp()), so it can keep speaking/listening with the screen off. Everything it can't answer
+// itself (wallet_*, unlock_phone) gets forwarded here live if the app is open ('bridgeMessage'),
+// rendered with the exact same handlers/sheet UI as the direct-socket path above, and the reply
+// is routed back through the service (not this socket, which is normally not even connected —
+// see `socket`'s own comment) via BroBackground.reply.
 BroBackground.addListener('bridgeMessage', async (msg) => {
   const handler = HANDLERS[msg.type];
   if (!handler) return;
@@ -1065,12 +1024,10 @@ BroBackground.addListener('bridgeMessage', async (msg) => {
   BroBackground.reply({ id: msg.id, payload });
 });
 
-// task_done/task_error can arrive over the native connection just as easily as this one — same
-// handlers either way.
-BroBackground.addListener('taskFinished', (msg) => {
-  if (msg.type === 'task_done') onTaskDone(msg.result);
-  else if (msg.type === 'task_error') onTaskError(msg.error);
-});
+// taskFinished (start_task/task_done/task_error) was the old protocol's completion signal — gone
+// along with start_task itself (see handleBridgeMessage above and server.js). A task's completion
+// now arrives as a proactive main_reply, which BroBackgroundService already speaks natively; there
+// is nothing left for this listener to do.
 
 // --- Wake-word activation (iOS) ---------------------------------------------------------------
 // Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see

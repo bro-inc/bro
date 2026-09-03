@@ -88,6 +88,23 @@ class BroBackgroundPlugin : Plugin() {
     call.resolve()
   }
 
+  /** Chat-bar send — forwards a typed message into the exact same pipeline a spoken utterance
+   *  goes through (BroBackgroundService.sendUserMessageFromJs -> dispatchCheckpoint), over the ONE
+   *  live bridge socket the service already owns (there's no second socket for JS to open; see
+   *  project.md). Fire-and-forget: the reply is SPOKEN by the service, not returned here — text in
+   *  is just the interface, always speech out. Rejects synchronously only if the background
+   *  service isn't running at all yet (e.g. WakeWord.start() hasn't resolved, or failed) — callers
+   *  should surface that rather than have the message silently vanish. */
+  @PluginMethod
+  fun sendUserMessage(call: PluginCall) {
+    val text = call.getString("text")
+    if (text == null) { call.reject("text is required"); return }
+    val service = BroBackgroundService.instance
+    if (service == null) { call.reject("background service is not running"); return }
+    service.sendUserMessageFromJs(text)
+    call.resolve()
+  }
+
   /** Picks up a wallet request that arrived while the app wasn't open — cached to disk
    *  (SharedPreferences) by the service, so this works even if Android killed the service itself
    *  while backgrounded. Called from app.js right after sign-in / on resume. */

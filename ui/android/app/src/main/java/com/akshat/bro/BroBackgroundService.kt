@@ -791,6 +791,26 @@ class BroBackgroundService : Service() {
     sendReply(id, payload)
   }
 
+  /** JS chat-bar entry point — a typed message is really just another way of producing a
+   *  candidateText for dispatchCheckpoint, same as a finalized speech_final segment from
+   *  handleSttMessage. No separate reply path: the reply is SPOKEN, exactly like a voice turn's
+   *  (handleCheckpointReply), not returned to JS as text — see project.md, "text in is just the
+   *  interface, always speech out; same way it currently works, just the trigger is a message
+   *  being sent." dispatchCheckpoint's own dedup/supersede/checkpointLocked handling applies
+   *  identically, so e.g. a typed message sent while the assistant is already speaking is dropped
+   *  the same way an interrupting voice utterance would be right now — not a special case.
+   *
+   *  Posted onto `handler` (this service's own main-looper handler, already used for TTS
+   *  scheduling) rather than run directly on whatever thread the Capacitor plugin call arrives on
+   *  — dispatchCheckpoint's mutable state (checkpointGen, checkpointLocked, history, ...) has no
+   *  locking of its own, and handleSttMessage's own calls into it aren't hopped to any particular
+   *  thread either (OkHttp's per-socket callback thread). Two real utterances landing in the exact
+   *  same instant (one typed, one spoken) is a narrow, accepted edge case, not something this fixes
+   *  outright — this just avoids ADDING a second, uncoordinated caller thread on top of that. */
+  fun sendUserMessageFromJs(text: String) {
+    handler.post { dispatchCheckpoint(text) }
+  }
+
   // --- Wallet handoff: always needs the real app — unchanged from before ------------------------
 
   private fun handleWalletMessage(id: String, type: String, payload: JSONObject) {

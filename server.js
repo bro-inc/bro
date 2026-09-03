@@ -37,7 +37,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
@@ -488,6 +488,15 @@ bridgeWss.on("connection", (ws, userId) => {
       return;
     }
 
+    // Debounced "still typing in the chat box" ping — BroBackgroundService.sendTypingFromJs, via
+    // BroBackgroundPlugin.kt's `typing` method, called from app.js's askInput input listener. Pure
+    // activity signal, nothing to reply to — same purpose as markUserActivity's STT-transcript call
+    // in the dgWs handler below, just for text instead of voice. See checkStuckItems in agent.js.
+    if (msg.type === "typing") {
+      markUserActivity(userId);
+      return;
+    }
+
     if (msg.type === "cancel_user_message") {
       inFlight.get(msg.id)?.abort();
       inFlight.delete(msg.id);
@@ -563,8 +572,19 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
   // visible symptom — transcripts just never arrive, no error anywhere. Forwarding as
   // data.toString() forces clientWs.send() down its string branch instead, preserving text framing.
   dgWs.on("message", (data) => {
-    diagLog(`[stt] deepgram raw: ${data.toString().slice(0, 300)}`); // TEMP DEBUG
-    clientWs.readyState === WebSocket.OPEN && clientWs.send(data.toString());
+    const text = data.toString();
+    diagLog(`[stt] deepgram raw: ${text.slice(0, 300)}`); // TEMP DEBUG
+    // Real speech only, not the constant stream of empty-transcript interim events Deepgram sends
+    // while the mic's just open and picking up silence/background noise (confirmed directly: those
+    // fire continuously the whole time the wake-word listener is armed, not just while someone's
+    // actually talking — treating ANY message as "recently speaking" would make checkStuckItems'
+    // guard permanently true and never fire at all). A non-empty transcript, interim or final,
+    // means someone's actually mid-sentence right now.
+    try {
+      const transcript = JSON.parse(text)?.channel?.alternatives?.[0]?.transcript;
+      if (transcript && transcript.trim()) markUserActivity(userId);
+    } catch {}
+    clientWs.readyState === WebSocket.OPEN && clientWs.send(text);
   });
   dgWs.on("error", (e) => {
     diagLog(`[stt] deepgram error (${userId}): ${e.message ?? e}`);

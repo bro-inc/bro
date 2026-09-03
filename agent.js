@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
 import { listFiles } from "./files.js";
 import { webSearch } from "./search.js";
 import {
@@ -360,11 +360,26 @@ async function resolveLoadLogin(taskId, userId, { title, id }) {
 // answer array — because the sub-agent reading it is itself an LLM perfectly capable of parsing
 // free text against the questions it just asked; forcing a fixed array here would just be
 // re-imposing the same rigid structure this whole redesign was about removing.
+// Shared by every task-facing call that pauses waiting on a reply from whoever's above it (main,
+// or a spawn_parallel worker's own owner task) — ask_user, request_confirmation, and a checkpoint/
+// bare-reply pause all funnel through here. Whoever resolves the wait can hand back either a real
+// reply (a string — keep running, feed it back as this turn's tool result) or a kill signal (the
+// same { __finish: true } shape a cooperative finish already used, now also sent by kill_task —
+// see its own comment) — stop the loop right here, regardless of which of the three tools was
+// actually blocking. Before this existed, only the checkpoint path checked for a kill signal at
+// all; ask_user/request_confirmation just handed it back as if it were literal answer text —
+// confirmed directly as a real gap: killing a task blocked on either of those did nothing but
+// silently corrupt its next turn, not actually stop it.
+function interpretReply(reply, fallbackSummary) {
+  if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: fallbackSummary ?? "" };
+  return { result: typeof reply === "string" ? reply : String(reply ?? "") };
+}
+
 async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   const raw = questions.map((q) => (typeof q === "string" ? q : q.text));
   const spoken = raw.join(" Also, ");
   const message = await waitForVoiceResolution(userId, taskId, "ask_user", spoken);
-  return { result: message };
+  return interpretReply(message, "(cancelled)");
 }
 
 // --- file workspace: list / upload / shell (see files.js + tools.js). ---
@@ -394,7 +409,7 @@ async function resolveRequestConfirmation(taskId, userId, { summary }) {
   taskLog(taskId, "confirmation_requested", summary);
   const spoken = `${summary} Ask them to confirm yes or no.`;
   const message = await waitForVoiceResolution(userId, taskId, "confirm_action", spoken);
-  return { result: message };
+  return interpretReply(message, "(cancelled)");
 }
 
 // Persists a freshly-collected (not-yet-saved) login or card once it's actually confirmed to
@@ -441,49 +456,40 @@ async function resolveAddToWallet(taskId, userId, { kind }) {
   return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
 }
 
-// end_task (and the bare no-tool-call-reply path in runTask, below) both route here instead of
-// ending the task outright. Per direct request: the sub-agent shouldn't have unilateral authority
-// to close a browser session just because it hit a natural pause — "found some toilet paper
-// options" or "edited the doc" are real checkpoints, not necessarily the actual end of what the
-// person wants (they might say "also add headphones" or "now add this project to my resume" next,
-// and that needs the SAME session/page state still around, not a fresh task from scratch). So this
-// reports back and waits (waitForCheckpoint, in the voice-queue section below), exactly like
-// ask_user/request_confirmation — except it has two possible resolutions: tell_task just relays a
-// message back as this call's own result (the sub-agent keeps running, decides for itself what to
-// do with it), while finish_task (a main-agent-only tool) is the only thing that actually resolves
-// this as __done, letting runTask's loop really end. See mainAgentTurn's own comment on why that
-// authority belongs there and not here.
-async function resolveEndTaskCheckpoint(taskId, userId, { summary } = {}) {
-  const reply = await waitForCheckpoint(userId, taskId, summary ?? "");
-  if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary };
-  return { result: reply };
-}
-
-// end_task / bare-reply from a TOP-LEVEL task (depth 0) goes through the checkpoint above — the
-// person can't reach into the browser, so "added to cart" is never self-evidently the end. A CHILD
-// task (spawn_parallel, depth > 0) reports to its PARENT task agent instead, which is itself an
-// LLM perfectly able to decide whether the child's done — so a child's end_task just ends it and
-// hands the summary straight back, no checkpoint, no waiting on a human. ask_user/
-// request_confirmation from a child still surface to the person normally (a child can't invent a
-// salary or approve a charge) — only the "am I finished" judgment is delegated to the parent.
+// The bare no-tool-call-reply path in runTask (below) routes here. There's no separate end_task
+// tool any more (deleted, by request: a task that wants to report progress or check in just calls
+// ask_user/request_confirmation like it would for anything else, e.g. "toilet paper's in the
+// cart, want me to check out?" — one mechanism, not a distinctly-behaving second one). But a task
+// still never gets unilateral authority to end itself just by going quiet — a bare reply always
+// pauses and waits (waitForCheckpoint, below), for a top-level task exactly like it always has.
+// Only kill_task, called by whoever's above it, actually ends it. Checking in (ask_user/
+// request_confirmation) is entirely the model's own initiative now, not something the harness
+// forces by distinguishing "genuinely done" from "just has nothing to say this turn" — it's told
+// (see the system prompt) to reach for ask_user itself the moment it wants to check whether to
+// keep going, but nothing bad happens if it doesn't; it just stays open until told otherwise.
+//
+// A CHILD task (spawn_parallel, depth > 0) is different: its "am I done" judgment is delegated to
+// its OWNER task agent, not the person directly — the owner is itself an LLM perfectly able to
+// decide whether to keep a worker going, and ask_user/request_confirmation from a worker still
+// goes straight to the person as always (a worker can't invent a salary or approve a charge), just
+// not this "should this branch keep existing" call. There's no "ask_user, but addressed to my
+// owner instead of the person" tool, so a worker's bare reply still reports to its parent and
+// pauses (reportToParent) — a real, structurally different relationship from depth 0's, not a
+// leftover "checkpoint" concept kept around for its own sake.
 async function endOrCheckpoint(taskId, userId, summary, depth) {
   if (depth > 0) {
     // A spawn_parallel worker: report to the parent task agent and pause (tab + context intact).
-    // The parent resumes it with a next step (a string) or ends it (close_tab / parent-task-end
-    // -> { __finish: true }).
-    const reply = await reportToParent(taskId, summary);
-    if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: summary ?? "" };
-    return { result: typeof reply === "string" ? reply : String(reply ?? "") };
+    // The parent resumes it with a next step (tell_worker -> a string) or ends it (kill_task ->
+    // { __finish: true }, same signal either level uses).
+    const reply = await reportToParent(taskId, userId, summary);
+    return interpretReply(reply, summary);
   }
-  // Used to short-circuit here without checkpointing at all whenever workers were still
-  // outstanding ("cheap insurance" against finishTask killing them mid-work) — confirmed directly
-  // as a real bug, by request: that guard didn't just block a premature FINISH, it blocked the
-  // checkpoint itself, discarding whatever the task actually had to say (a worker's real result,
-  // not just "still waiting") along with it. The insurance this was protecting against — ending
-  // the whole task while workers are still running — now lives at the one place that actually
-  // matters, finishTask itself (see its own comment). A checkpoint here just pauses and waits for
-  // tell_task/finish_task, same as always; it doesn't unilaterally end anything on its own.
-  return resolveEndTaskCheckpoint(taskId, userId, { summary });
+  // A bare reply from a top-level task always parks and waits — never a self-decided end, whether
+  // or not it has outstanding spawn_parallel workers. main can reach it via tell_task/kill_task,
+  // and (if it does have outstanding workers) reportToParent's own wake — see its own comment —
+  // resolves this the instant any worker reports, without needing main to nudge it at all.
+  const reply = await waitForCheckpoint(userId, taskId, summary ?? "");
+  return interpretReply(reply, summary);
 }
 
 const PROVIDERS = {
@@ -637,7 +643,7 @@ function untrackTask(userId, taskId) {
 }
 
 // Fire-and-forget: starts the sub-agent in the background. Normal completion always goes through a
-// real checkpoint first (finishTask) — see resolveEndTaskCheckpoint — which already speaks the
+// real checkpoint first (killTask) — see resolveEndTaskCheckpoint — which already speaks the
 // result to the person the moment the main agent decides to actually finish it, and folds it in via
 // the same pending-items list as everything else. The rare paths that never go through a checkpoint
 // at all — hitting MAX_TURNS, or the sub-agent throwing — are a known, deliberately unhandled edge
@@ -670,8 +676,8 @@ function spawnTask(userId, taskId, prompt) {
 // activeCard/activeIdentity/taskInboxes/pendingItems are all taskId-keyed too, so children don't
 // step on each other or on the parent.
 //
-// This call BLOCKS until every child has finished (each child's own end_task / bare reply ends it
-// immediately at depth > 0 — see endOrCheckpoint), then returns one entry per child. A child that
+// This call BLOCKS until every child has finished (each child's own genuine completion, or its
+// owner ending it via kill_task — see endOrCheckpoint), then returns one entry per child. A child that
 // needs the user (ask_user / request_confirmation) parks a pending item under its OWN taskId; the
 // main agent sees it, answers with tell_task(<that childId>, ...) — the childId is right there in
 // the pending-item text — and the child unblocks and continues. Nesting is capped at one level:
@@ -684,9 +690,12 @@ const taskLabels = new Map();
 
 // --- spawn_parallel workers: the task agent (depth 0) is to its parallel workers exactly what the
 // conversational main agent is to tasks. spawn_parallel returns immediately; each worker runs in
-// its own tab, and when it calls end_task it REPORTS to the parent and pauses (tab + context
-// intact) instead of dying. The parent sees the report on its next loop turn, then either
-// tell_worker(label, "<next step>") to resume it, or close_tab(label) to end it. A bare reply from
+// its own tab, and when it checks in with a bare reply (no tool call — see endOrCheckpoint) it
+// REPORTS to the parent and pauses (tab + context intact) instead of dying — a real ask_user/
+// request_confirmation still goes straight to main/the person, same as always, only the "is this
+// branch done" judgment is delegated to the parent. The parent sees the report on its next loop
+// turn, then either
+// tell_worker(label, "<next step>") to resume it, or kill_task(label) to end it. A bare reply from
 // the parent while any worker is still outstanding checkpoints up to main like any other pending
 // item (see runTask's own comment on this — a worker reporting in the meantime just waits in
 // workerReports until the checkpoint is resolved and this loop's next turn drains it).
@@ -721,13 +730,30 @@ function drainWorkerReports(parentTaskId) {
 
 // A worker calls this from endOrCheckpoint (depth > 0): queue the report for the parent, mark the
 // worker paused, and block until the parent resumes it (tell_worker -> a string) or ends it
-// (close_tab / parent-task-end -> { __finish: true }).
-function reportToParent(childId, summary) {
+// (kill_task / parent-task-end -> { __finish: true }).
+//
+// Also wakes the owner immediately if it's currently just sitting parked with nothing else to do
+// (a "checkpoint" pending item — a bare reply, "waiting on my workers") — otherwise a report just
+// sat in `workerReports` until the owner's loop happened to resume for some OTHER reason (main
+// nudging it via tell_task), which could be an arbitrarily long wait even though the owner had
+// everything it needed to decide right then. The owner doesn't need every sibling back before it
+// can act — Metreon reporting good seats is reason enough to tell the user and kill_task the
+// others, without waiting on Regal/Cinemark too. Deliberately narrow: only a "checkpoint" item
+// gets auto-resolved this way — if the owner is instead parked on a real question it asked the
+// user on its own behalf (ask_user/confirm_action), a worker reporting isn't an answer to THAT,
+// so it's left alone and just queues normally.
+function reportToParent(childId, userId, summary) {
   const parentTaskId = workerParent.get(childId);
   const w = workers.get(parentTaskId)?.get(childId);
   const label = w?.label ?? taskLabels.get(childId) ?? "worker";
   if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
   workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
+  const items = pendingItems.get(userId) ?? [];
+  const idx = items.findIndex((i) => i.taskId === parentTaskId && i.kind === "checkpoint");
+  if (idx !== -1) {
+    const [item] = items.splice(idx, 1);
+    item.resolve(`(worker [${label}] just reported back — see below)`);
+  }
   return new Promise((resolve) => {
     if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
   });
@@ -766,7 +792,7 @@ async function resolveSpawnParallel(parentTaskId, userId, { tasks = [] } = {}, d
   return {
     started: [...reg.values()].filter((w) => w.status === "running").map((w) => w.label),
     workers: workerRoster(parentTaskId),
-    note: "Workers are running, each in its own tab. Their reports arrive as messages as they finish — a bare reply from you now just waits for the next one. Use tell_worker(label, ...) to give a paused worker its next step, close_tab(label) when a branch is done. You can call spawn_parallel again to add more.",
+    note: "Workers are running, each in its own tab. Their reports arrive as messages as they finish — a bare reply from you now just waits for the next one. Use tell_worker(label, ...) to give a paused worker its next step, kill_task(label) when a branch is done. You can call spawn_parallel again to add more.",
   };
 }
 
@@ -791,14 +817,18 @@ async function resolveTellWorker(parentTaskId, { label, message } = {}) {
   return { status: "queued", label: w.label, workers: workerRoster(parentTaskId) };
 }
 
-// close_tab — the depth-0 analogue of the main agent's finish_task, same judgement: don't close a
-// branch just because it reported back, only once its work is actually complete. Ends the named
-// worker(s) (paused -> resolve with __finish so its loop breaks and its tab closes; still running
-// -> flag it to break on its next turn), by label(s) or all.
-async function resolveCloseTab(parentTaskId, { label, labels, all } = {}) {
+// kill_task — an owner task's own version of the main agent's kill_task, same judgement: don't
+// end a branch just because it reported back, only once its work is actually complete or you've
+// decided you don't need it any more (e.g. one sibling found a good enough answer). Ends the named
+// worker(s) by label(s) or all — paused -> resolve with __finish so interpretReply (see its own
+// comment) stops its loop and its finally closes its tab; running -> flag it to break on its next
+// turn AND close its tab right now directly, same two-pronged approach the main-agent-level
+// kill_task uses, so a still-working worker's browser dies immediately rather than waiting for it
+// to next notice the flag.
+async function resolveKillTask(parentTaskId, { label, labels, all } = {}) {
   const reg = workers.get(parentTaskId);
   if (!reg || ![...reg.values()].some((w) => w.status !== "done")) {
-    return { error: "No open worker tabs — nothing from a spawn_parallel to close." };
+    return { error: "No open worker tabs — nothing from a spawn_parallel to end." };
   }
   const want = [label, ...(Array.isArray(labels) ? labels : [])].filter(Boolean).map((l) => String(l).toLowerCase());
   const targets = [...reg.entries()].filter(([, w]) => w.status !== "done" && (all || want.includes(w.label.toLowerCase())));
@@ -811,7 +841,8 @@ async function resolveCloseTab(parentTaskId, { label, labels, all } = {}) {
       w.resolve = null; w.status = "done";
       r({ __finish: true });
     } else {
-      workerKilled.add(childId); // running — its loop breaks on the next turn, then its finally closes the tab
+      workerKilled.add(childId); // running — its loop breaks on the next turn
+      closePage(childId).catch(() => {}); // and its browser dies right now, not just once it notices
     }
     closed.push(w.label);
   }
@@ -849,8 +880,8 @@ function drainTaskInbox(taskId) {
 // user's gone idle) decide whether it's actually worth surfacing right now.
 //
 // An item leaves this list one of two ways, one per kind (below). `checkpoint`/`question`:
-// `tell_task`/`finish_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a
-// real answer to it (unblocks its promise) and finish_task ends it. `wallet_pending` is different:
+// `tell_task`/`kill_task` — a sub-agent genuinely blocked and waiting, so tell_task delivers a
+// real answer to it (unblocks its promise) and kill_task ends it. `wallet_pending` is different:
 // load_saved_card/ask_user_login no longer fire the real phone round trip the instant a
 // sub-agent calls them (confirmed directly as a real bug, by request, before building this: two
 // tasks calling one of them close together used to just race for the same phone sheet —
@@ -886,6 +917,33 @@ const dndUsers = new Set(); // userId currently in do-not-disturb — set by the
 // instead means the next item only ever surfaces once the current exchange has actually concluded
 // — either the person replied, or their own giveup timer ran out — never on a blind clock.
 const clientIdle = new Set(); // userId currently believed idle, per its own last ping
+
+// userId -> true while a REAL reactive mainAgentTurn call (a genuine answer from the user, text
+// or voice) is actually being processed — see mainAgentTurn's wrapper, just above its real
+// implementation, for where this gets set/cleared. checkStuckItems consults this so its
+// reminder can never fire into a race against an answer that's already on its way in.
+const liveTurnInFlight = new Set();
+
+// userId -> ms timestamp of the last time they were caught actually mid-input — either Deepgram
+// transcribing real words (not silence/noise, see the dgWs handler in server.js) or a debounced
+// "still typing" ping from the chat box (BroBackgroundService.sendTypingFromJs, over the native
+// bridge socket — see BroBackgroundPlugin.kt's `typing` method). A second, narrower signal than
+// liveTurnInFlight: that only covers the time AFTER a finished message has been dispatched; this
+// covers the time WHILE they're still composing it, voice or text, before it's even been
+// finalized and sent. Without it, the 90s reminder could fire (and get spoken over TTS, or land
+// as a stray reply while a draft is still being typed) at the exact moment someone's still
+// mid-answer on the very question it's about to re-ask.
+const lastUserActivityAt = new Map();
+const RECENT_ACTIVITY_MS = 5_000;
+
+export function markUserActivity(userId) {
+  lastUserActivityAt.set(userId, Date.now());
+}
+
+function recentlyActive(userId) {
+  const t = lastUserActivityAt.get(userId);
+  return t != null && Date.now() - t < RECENT_ACTIVITY_MS;
+}
 
 export function setClientIdle(userId) {
   log("client_idle_received", { userId }); // real receipt, not just the flag flipping — see maybeSurfaceNow's own logging for what happens next
@@ -960,11 +1018,12 @@ function waitForVoiceResolution(userId, taskId, kind, text) {
   });
 }
 
-// end_task (via resolveEndTaskCheckpoint) parks here instead of ending the task — same pending
-// list, but two possible resolutions instead of one. `tell_task` (deliverToTask, generic across
-// every needsResolution kind) just hands back whatever string the main agent decided, which
-// resolveEndTaskCheckpoint treats as "keep going" — the sub-agent's own loop continues, deciding
-// for itself what that means. Only `finishTask` below actually ends it.
+// A depth-0 task's bare reply always parks here — never a self-decided end (see endOrCheckpoint's
+// own comment). `tell_task` (deliverToTask, generic across every needsResolution kind) just hands
+// back whatever string the main agent decided, which this treats as "keep going" — the sub-agent's
+// own loop continues, deciding for itself what that means. `reportToParent`'s own wake (see its
+// comment) can also resolve this directly the instant any worker reports, without needing main at
+// all. Only `killTask` actually ends it.
 function waitForCheckpoint(userId, taskId, text) {
   return new Promise((resolve) => {
     enqueueVoiceItem(userId, { taskId, kind: "checkpoint", text, askedAt: null, resolve, needsResolution: true });
@@ -1032,28 +1091,43 @@ function unlockWallet(userId, taskId) {
 // steps the flow actually takes — a second layer re-announcing each of those steps as if it were
 // its own new thing was the real mechanism behind a login flow getting mentioned 3-5 times over.
 
-// The main agent's "I'm done dealing with this" call — works on any pending item by taskId. For a
-// real checkpoint, this is also the ONLY thing that actually closes a task's browser session (other
-// than hitting MAX_TURNS or a thrown error — see resolveEndTaskCheckpoint/mainAgentTurn's own
-// comments on why that authority moved here rather than the sub-agent deciding for itself): resolve
-// its blocked promise with __finish, which ends runTask's loop. Marks `finishedByMainAgent` so
-// spawnTask's own completion handler doesn't also re-announce a result the person just heard
-// delivered through this same checkpoint a moment ago.
+// The main agent's "stop this task" call — one verb, works on a task in ANY state: paused on a
+// question/checkpoint, or actively mid-turn with nothing pending at all. Replaces finish_task
+// (which only ever worked on a task already paused, and only actually resolved anything for a
+// "checkpoint"-kind item — calling it on an "ask" silently orphaned the promise, never resolving
+// it) — kill_task is a strict superset: no kind-based branching, no "does this even apply to the
+// task's current state" guessing.
+//
+// Always does all three of these, unconditionally — whichever are relevant take effect, the rest
+// are harmless no-ops:
+//   1. Close its browser tab right now, regardless of what it was doing. This alone is often not
+//      enough to actually stop the task's own loop promptly — confirmed directly, live: a task
+//      that just gets tool errors back (not a thrown exception) from a dead browser will happily
+//      keep retrying for many more turns rather than noticing anything's wrong. Hence 2 and 3.
+//   2. If it's paused on a pendingItems entry (any kind — ask, checkpoint, confirm), resolve it
+//      with the same { __finish: true } signal a real, cooperative finish already used —
+//      resolveAskUser/resolveRequestConfirmation/checkpoint resolution all now recognize this via
+//      the shared interpretReply() and stop their own loop the moment they see it (see its own
+//      comment) — not just checkpoints, the way finish_task used to be limited to.
+//   3. If it's NOT paused on anything (actively running), flag it in `workerKilled` — checked at
+//      the top of runTask's own loop (see there), same mechanism kill_task already used for a
+//      still-running spawn_parallel worker, now checked regardless of depth so it works for a
+//      main-agent-level task too, not just a worker.
+// Excludes wallet_pending — it has a `resolve`, but calling it here would hand back a kill
+// sentinel where load_saved_card/ask_user_login expect a real wallet result, mid a real
+// phone-side UI/biometric round trip. unlock_wallet is the only thing allowed to resolve that one.
 const finishedByMainAgent = new Set();
-function finishTask(userId, taskId) {
+function killTask(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
-  // Excludes wallet_pending — it has a `resolve`, but calling it here would splice the item out
-  // WITHOUT ever calling it (item.kind !== "checkpoint" below just returns without resolving),
-  // leaving the sub-agent's load_saved_card call hanging forever, silently.
-  // unlock_wallet is the only thing allowed to resolve a wallet_pending item.
   const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending");
-  if (idx === -1) return { status: "error", error: "No pending item for that task." };
-  const [item] = items.splice(idx, 1);
-  if (item.kind === "checkpoint") {
+  if (idx !== -1) {
+    const [item] = items.splice(idx, 1);
     finishedByMainAgent.add(taskId);
     item.resolve({ __finish: true });
   }
-  return { status: "finished" };
+  workerKilled.add(taskId); // no-op if it's not actually running right now — just a flag, checked once
+  closePage(taskId).catch(() => {}); // best-effort; already tolerant of being called on an already-closed/nonexistent page
+  return { status: "killed" };
 }
 
 // Just appends — no promotion, no single-slot gate, no batching. Every pending item is always
@@ -1079,7 +1153,7 @@ function enqueueVoiceItem(userId, item) {
 // so every later turn looked exactly like the first time, and it kept re-announcing the same thing.
 // Now a "live notification" — something worth deciding whether to surface — is specifically an
 // UNMENTIONED item; once mentioned, it drops out of that framing entirely and becomes plain
-// background fact (still resolvable via tell_task/finish_task whenever the actual answer comes in,
+// background fact (still resolvable via tell_task/kill_task whenever the actual answer comes in,
 // however many turns later that takes), not something nudging toward a repeat mention. No "don't
 // repeat yourself" wording needed for that — simply not framing it as new is enough.
 // Resolution-mode only now — by request, after tracing a real, reproduced hallucination directly:
@@ -1091,14 +1165,21 @@ function enqueueVoiceItem(userId, item) {
 // for whichever single item just got marked `mentioned` below, placed as the LAST message instead
 // — maximum recency, built from the item's own real text/kind, not a generic placeholder. This
 // function's only remaining job is telling the model what's still outstanding and what to do once
-// an answer actually comes back (tell_task/finish_task/unlock_wallet) — never a "say this" push.
+// an answer actually comes back (tell_task/kill_task/unlock_wallet) — never a "say this" push.
 // Fresh vs already-mentioned items no longer need different wording as a result — both render the
 // same way now — but the ONE-per-turn pacing on flipping `mentioned` is unchanged and still
 // matters: it's what keeps maybeSurfaceNow (see its own comment) nudging one thing at a time.
 function describePendingItems(items) {
   if (!items.length) return null;
   const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
-  if (freshAll.length) freshAll[0].mentioned = true; // this turn's one nudge-worthy item, if any
+  // mentionedAt stamps the moment this became "the model's problem to resolve" — checkStuckItems
+  // (see its own comment) uses it to catch exactly the failure mode that motivated it: the model
+  // spoke an item's answer/acknowledgment but never actually called tell_task/kill_task/
+  // unlock_wallet, silently wedging hasActiveUnresolvedAsk shut for this user forever. Confirmed
+  // directly as a real, live bug, not a hypothetical — a checkpoint got a spoken "okay, three it
+  // is" reply with zero tool calls, and every proactive surface for that user died silently from
+  // that point on, with nothing anywhere pointing at why.
+  if (freshAll.length) { freshAll[0].mentioned = true; freshAll[0].mentionedAt = Date.now(); } // this turn's one nudge-worthy item, if any
   // Anything still unmentioned past that (a second, third... fresh item queued behind it) stays
   // genuinely invisible here — not shown, not marked — so it gets its own real turn later instead
   // of being buried under this one. Only items that have actually been shown (just-flipped above,
@@ -1107,18 +1188,26 @@ function describePendingItems(items) {
   if (!visible.length) return null;
 
   const lines = visible.map((item) => {
+    // checkStuckItems (see its own comment) sets `reminded` once it's had to nudge this item —
+    // same pending-items flow either way, just a stronger line once it's actually overdue, so the
+    // model can't mistake "still waiting" for "nothing to worry about yet."
+    const overdue = item.reminded
+      ? " [REMINDER — you already said something about this and it's STILL unresolved: if you already " +
+        "have their answer, you just forgot to actually call the tool — do it now, then reply with " +
+        "nothing; if they truly haven't answered, ask again, out loud, right now.]"
+      : "";
     if (item.kind === "wallet_pending") {
-      return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
+      return `- task ${item.taskId} ${item.text}${overdue} — still hasn't reached their phone; call ` +
         `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment — that's the ` +
         `thing that actually sends it. Call it bare; say something about it out loud in your NEXT response ` +
         `instead (content in this same response as the call is never spoken).`;
     }
     if (item.kind === "self_ask") {
-      // No taskId, no tell_task/finish_task — this isn't task-originated, see flagQuestion's own
+      // No taskId, no tell_task/kill_task — this isn't task-originated, see flagQuestion's own
       // comment. It clears itself the moment a real reactive turn happens; nothing to call here.
-      return `- you asked: "${item.text}" — still waiting on their answer.`;
+      return `- you asked: "${item.text}"${overdue} — still waiting on their answer.`;
     }
-    return `- task ${item.taskId}: "${item.text}" — call tell_task/finish_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
+    return `- task ${item.taskId}: "${item.text}"${overdue} — call tell_task/kill_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
   });
   return `Pending, for your own context — resolve once you actually know the answer:\n${lines.join("\n")}`;
 }
@@ -1160,7 +1249,7 @@ function buildFreshItemNudge(item) {
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
-// time an item resolves (deliverToTask/finishTask). Only actually does anything if the client last
+// time an item resolves (deliverToTask/killTask). Only actually does anything if the client last
 // said it was genuinely idle (clientIdle) — otherwise this is a no-op, and the next real idle ping
 // (whenever the person's current exchange actually concludes) is what tries again.
 // mainAgentHistory (see its own comment) is what gives this the real conversation — same context a
@@ -1202,6 +1291,71 @@ async function maybeSurfaceNow(userId) {
   }
 }
 
+// Watches for exactly the failure mode that motivated it, confirmed live: the model spoke an
+// item's resolution out loud (acknowledged the user's answer, asked its own question) but never
+// actually called the tool that clears it (tell_task/kill_task/unlock_wallet) — leaving
+// hasActiveUnresolvedAsk permanently true for that user, silently killing every future proactive
+// surface with nothing anywhere pointing at why. Confirmed directly: a checkpoint got a spoken
+// "okay, three it is" reply with zero tool calls, and three separate background tasks' real
+// questions sat unheard for the rest of the session as a result. Rather than trust the model to
+// remember every single time, this gives it a scheduled second chance: STUCK_REMINDER_MS after an
+// item was last mentioned with no resolution, force an extra turn. The model either (a) already
+// has the user's answer and just forgot the tool call — calls it now, replies with nothing — or
+// (b) the user genuinely never answered — asks again, out loud. Either way the deadlock breaks;
+// this is a recovery path, not a substitute for calling tools promptly the first time.
+//
+// 30s was tried first and confirmed directly, live, to be actively wrong: a real multi-part
+// question ("US-only or also international? Which of these 28 are actually SWE roles? Anything
+// missing from your resume?") routinely takes a person well over 30s to actually answer — the
+// reminder kept firing mid-thought, before the answer even arrived, and the injected nudge text
+// (a one-off message bolted onto whatever else was pending) sometimes got spoken back AFTER the
+// real answer had already landed, reading as the assistant ignoring what was just said and
+// re-litigating stale, sometimes contradictory questions in the same breath. 90s gives a real
+// multi-part answer room to actually happen first; liveTurnInFlight/recentlyActive below close
+// the race that made stale reminders cross with live answers; and reusing describePendingItems'
+// own per-item line (via `reminded`, a `[REMINDER]` tag on the SAME pending-items text, not a
+// separate injected message) keeps this one consistent, single flow instead of a second parallel
+// channel for "things the model might see."
+const STUCK_REMINDER_MS = 90_000;
+
+async function remindStuckItem(userId, stuck) {
+  stuck.reminded = true; // describePendingItems renders the stronger [REMINDER] line for this from here on
+  log("stuck_item_reminder_firing", { userId, taskId: stuck.taskId, kind: stuck.kind, elapsedS: Math.round((Date.now() - stuck.mentionedAt) / 1000) });
+  // message: null — same call shape as maybeSurfaceNow. The item's own [REMINDER]-tagged line
+  // (already flipped above) is what carries the urgency into this turn, not a bespoke message.
+  const { reply, taskIds } = await mainAgentTurn(userId, [], null);
+  log("stuck_item_reminder_result", { userId, reply, taskIds });
+  // Empty/whitespace reply is the expected shape of "I just fixed my own bookkeeping, nothing to
+  // say out loud" (case a above) — don't push a blank utterance down to the client for that.
+  if (reply && reply.trim()) notify(userId, "main_reply", { reply, taskIds, proactive: true });
+}
+
+async function checkStuckItems() {
+  const now = Date.now();
+  for (const [userId, items] of pendingItems) {
+    if (dndUsers.has(userId)) continue;
+    if (!clientIdle.has(userId)) continue; // same discipline as maybeSurfaceNow — don't barge into a live exchange
+    if (liveTurnInFlight.has(userId)) continue; // a real answer is being processed RIGHT NOW — never race it
+    if (recentlyActive(userId)) continue; // they're still mid-input (speaking or typing), before it's even been dispatched
+    const stuck = items.find((i) =>
+      i.mentioned && i.needsResolution && i.mentionedAt &&
+      now - i.mentionedAt >= STUCK_REMINDER_MS &&
+      (!i.lastReminderAt || now - i.lastReminderAt >= STUCK_REMINDER_MS)
+    );
+    if (!stuck) continue;
+    stuck.lastReminderAt = now; // set synchronously, before the async call below, so a tick that
+    // fires while this one's still in flight can't pick the same item again
+    clientIdle.delete(userId); // consumed — same as maybeSurfaceNow
+    remindStuckItem(userId, stuck).catch((e) => {
+      log("stuck_item_reminder_error", { userId, taskId: stuck.taskId, error: String(e?.stack ?? e) });
+    });
+  }
+}
+
+// unref so this periodic check never keeps a process alive on its own — matters for short-lived
+// scripts that merely import this module (the test-*.js files), not just the long-running server.
+setInterval(() => void checkStuckItems(), 10_000).unref?.();
+
 // The one place `tell_task` (the main agent's tool, see below) actually lands. If a pending item
 // for this task_id exists, this IS its resolution — unblocks whatever's awaiting the promise
 // (resolveAskUser/resolveRequestConfirmation above) and removes it from the pending list. If no
@@ -1210,7 +1364,7 @@ async function maybeSurfaceNow(userId) {
 // iteration to see.
 function deliverToTask(userId, taskId, message) {
   const items = pendingItems.get(userId) ?? [];
-  // Same exclusion as finishTask above, same reason — resolving a wallet_pending item with a
+  // Same exclusion as killTask above, same reason — resolving a wallet_pending item with a
   // plain string here (instead of unlock_wallet actually running its deferred flow) would hand
   // the sub-agent's load_saved_card call a bare string as its "result" and the real
   // phone round trip would just never happen.
@@ -1241,6 +1395,7 @@ function flagQuestion(userId, question) {
     kind: "self_ask",
     text: question,
     askedAt: Date.now(),
+    mentionedAt: Date.now(), // see describePendingItems' own comment — checkStuckItems watches this
     resolve: null,
     needsResolution: true,
     mentioned: true,
@@ -1272,11 +1427,11 @@ const MAIN_AGENT_TOOLS = [
       name: "tell_task",
       description:
         "Send a message to one specific background task, by its id. If that task just reported back and is " +
-        "waiting (a checkpoint — you'll see it described in your own context) and there's more for it to do, " +
-        "call this with the new instruction (e.g. \"also add headphones to the cart\", \"now add this project to " +
-        "the resume too\") — it keeps running with its browser session/page intact, so this continues from " +
-        "where it left off rather than starting over. This does NOT end a task, even at a checkpoint — use " +
-        "finish_task for that, once you're sure there's nothing more. If the task ISN'T currently waiting on " +
+        "waiting (it asked you something, or just checked in — you'll see it described in your own context) and " +
+        "there's more for it to do, call this with the new instruction (e.g. \"also add headphones to the cart\", " +
+        "\"now add this project to the resume too\") — it keeps running with its browser session/page intact, so " +
+        "this continues from where it left off rather than starting over. This does NOT end a task — use " +
+        "kill_task for that, once you're sure there's nothing more. If the task ISN'T currently waiting on " +
         "anything (still working on its own), this just relays new information or a redirect for it to notice " +
         "the next time it takes a step.",
       parameters: {
@@ -1292,13 +1447,17 @@ const MAIN_AGENT_TOOLS = [
   {
     type: "function",
     function: {
-      name: "finish_task",
+      name: "kill_task",
       description:
-        "Close out a checkpoint once you're actually done dealing with it, by task id — this is the ONLY thing " +
-        "that closes its browser session, tell_task alone always keeps it running. Call this once you and the " +
-        "user are genuinely done with it: you asked if there's anything else and they said no, or it's plainly " +
-        "complete and there's nothing left to add. Don't call it just because a checkpoint came in — decide " +
-        "based on the actual conversation, the same way a person would decide whether to keep going or wrap up.",
+        "End a background task outright, by task id — whatever state it's in. If it's waiting on you, this " +
+        "resolves that wait as \"stop, don't continue,\" its browser session closes, and its loop ends right " +
+        "there. If it's still actively working on its own (not currently waiting on anything), this ends it " +
+        "anyway — its tab closes immediately and its loop stops at the next opportunity. Call this once you and " +
+        "the user are genuinely done with it (you asked if there's anything else and they said no, or it's " +
+        "plainly complete), OR the moment you no longer need it even though it's still working — e.g. one " +
+        "parallel task already found a good enough answer, so the others still searching aren't worth waiting " +
+        "on. Don't call it just because a task checked in — decide based on the actual conversation, the same " +
+        "way a person would decide whether to keep something going or cut it short.",
       parameters: {
         type: "object",
         properties: { task_id: { type: "string" } },
@@ -1357,7 +1516,7 @@ const MAIN_AGENT_TOOLS = [
 ];
 
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
-// tiny next to runTask's own loop: run_task, tell_task, finish_task, unlock_wallet, plus reply
+// tiny next to runTask's own loop: run_task, tell_task, kill_task, unlock_wallet, plus reply
 // itself (plain response content, not a tool call — see MAIN_AGENT_TOOLS' own history for why).
 // No general browser/wallet access — it can't read a card, pick a login, or drive a page —
 // unlock_wallet is a narrow exception: a pure gate that lets an already-blocked task's wallet
@@ -1379,7 +1538,24 @@ const MAIN_AGENT_TOOLS = [
 // had. The one residual risk this doesn't cover: the response arriving and tool dispatch already
 // starting in the same tick the abort was meant to land in (a real, if narrow, race) — see
 // runningTasks below, which is what makes THAT case cheap to recover from instead of silent.
+// Thin wrapper around the real implementation below — its only job is marking liveTurnInFlight
+// for the duration of a REAL reactive call (message truthy), so checkStuckItems (see its own
+// comment) can tell "a genuine answer from the user is being processed right now" apart from
+// "nothing's happening, this user is actually stuck" and never fire into that race. Proactive
+// calls (message null — maybeSurfaceNow, checkStuckItems' own reminder turns) skip the marker
+// entirely; they're not what needs protecting against, and marking them too would make a
+// reminder turn block a second, immediately-following one from ever running.
 export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal) {
+  if (!message) return mainAgentTurnInner(userId, history, message, directednessCheckNeeded, signal);
+  liveTurnInFlight.add(userId);
+  try {
+    return await mainAgentTurnInner(userId, history, message, directednessCheckNeeded, signal);
+  } finally {
+    liveTurnInFlight.delete(userId);
+  }
+}
+
+async function mainAgentTurnInner(userId, history, message, directednessCheckNeeded = false, signal) {
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -1400,8 +1576,8 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "filling out a form) — call it and it runs in the background, you'll hear back separately once it needs " +
       "something or finishes, never wait on it here or claim it's done before you know that; tell_task, for " +
       "sending a message to a specific already-running task (resolving something it's waiting on, or just " +
-      "redirecting/informing one that's still working on its own); finish_task, for closing out a pending " +
-      "item once you're done with it — see its own description for when that's actually appropriate; " +
+      "redirecting/informing one that's still working on its own); kill_task, for ending a task outright, " +
+      "whatever state it's in — see its own description for when that's actually appropriate; " +
       "unlock_wallet, for releasing a task's login/payment request to the phone once it's actually the right " +
       "moment — see its own description, and the pending-item notes below, for how that works; and " +
       "flag_question, for any genuinely-needs-an-answer question of YOUR OWN (not one relayed from a task) — " +
@@ -1430,7 +1606,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     "Your reply and any tool call(s) you make answer two completely different questions, and they should never " +
       "leak into each other: your reply is just what you'd naturally say to your friend right now, based on the " +
       "conversation — react to what they said, or say you're checking, whatever fits. run_task/tell_task/" +
-      "finish_task's arguments are the precise technical instructions a task actually needs, as detailed as they " +
+      "kill_task's arguments are the precise technical instructions a task actually needs, as detailed as they " +
       "need to be — a separate document for a separate reader. Never summarize, justify, or narrate a tool call " +
       "inside your reply. A good test: your reply should make total sense to someone who has no idea a tool call " +
       "is even happening. (\"ooh you're vegetarian, I'll find good spots\" passes; \"updating the search now, " +
@@ -1561,7 +1737,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
 
   const taskIds = [];
   let reply = null;
-  // Bounded small — this only has 4 tools total (run_task/tell_task/finish_task/unlock_wallet)
+  // Bounded small — this only has 4 tools total (run_task/tell_task/kill_task/unlock_wallet)
   // and every real turn ends the moment a completion comes back with no tool calls at all (see
   // below), so in practice this is 1 round when nothing needs doing, 2 when one tool call does.
   for (let turn = 0; reply === null && turn < 4; turn++) {
@@ -1595,8 +1771,8 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       let result;
       if (call.function.name === "tell_task") {
         result = deliverToTask(userId, args.task_id, args.message ?? "");
-      } else if (call.function.name === "finish_task") {
-        result = finishTask(userId, args.task_id);
+      } else if (call.function.name === "kill_task") {
+        result = killTask(userId, args.task_id);
       } else if (call.function.name === "unlock_wallet") {
         result = unlockWallet(userId, args.task_id);
       } else if (call.function.name === "flag_question") {
@@ -1630,7 +1806,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     // {"error":"No pending wallet request for that task"}). runTask's own loop never takes this
     // shortcut either — see its own turn-building comment — and it's the reliable one of the two.
     // The actual cost here is small: this loop only ever runs a handful of tool calls per turn
-    // (run_task/tell_task/finish_task/unlock_wallet), and MAX_TURNS below caps it regardless — an
+    // (run_task/tell_task/kill_task/unlock_wallet), and MAX_TURNS below caps it regardless — an
     // extra round trip in the rare multi-tool-call case is not the kind of latency this app lives
     // or dies on. Always loop back so the NEXT completion — the one that actually sees the real
     // tool_call/tool_result messages just pushed — is what decides whether there's anything left
@@ -1763,15 +1939,37 @@ const tools = [
     type: "function",
     function: {
       name: "exec_js",
-      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'. NEVER use this to read a credential/card field's actual content, directly or indirectly (its value, a transform of it, its length, a comparison against a guess) — see type_saved's own description for why; there is never a legitimate reason to.",
+      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'. Your `js` runs as the body of an async function, so `await` works directly — e.g. `await new Promise(r => setTimeout(r, 1000))` to wait for async content to settle, or a poll loop (`while (!document.querySelector('.seat')) await new Promise(r => setTimeout(r, 200))`) to wait for something to appear — no need to burn a separate turn re-reading the page to let time pass. NEVER use this to read a credential/card field's actual content, directly or indirectly (its value, a transform of it, its length, a comparison against a guess) — see type_saved's own description for why; there is never a legitimate reason to.",
       parameters: {
         type: "object",
         properties: {
           ref: { type: "string" },
-          js: { type: "string", description: "JS body, e.g. \"el.click()\" or \"el.value = 'x'\"" },
+          js: { type: "string", description: "JS body, e.g. \"el.click()\", \"el.value = 'x'\", or \"await new Promise(r => setTimeout(r, 1000))\"" },
           frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
         },
         required: ["js"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "click_ref",
+      description:
+        "Click an element by its ref (from a snapshot or grep match) using a real, trusted browser click — " +
+        "not a synthetic exec_js event. Prefer this whenever you have a ref for the thing you want to click. " +
+        "Reach for exec_js's own click (el.click() / dispatchEvent) only as a fallback when this fails — " +
+        "some widgets (custom dropdowns, drag-sensitive controls, elements needing a specific coordinate) don't " +
+        "respond to a plain trusted click either, and exec_js gives you more ways to force it (scroll into view " +
+        "first, dispatch mousedown/mouseup manually, target a parent/child element instead). Pass frame " +
+        "(matching a prior snapshot's frame index) if the ref is inside an iframe.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the element to click, from a snapshot or grep match" },
+          frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
+        },
+        required: ["ref"],
       },
     },
   },
@@ -1975,7 +2173,13 @@ const tools = [
         "no tappable-options UI, so phrase each question so a short spoken/typed answer resolves it (e.g. ask " +
         "someone to just say the option they want rather than expecting a menu). This IS how you ask which " +
         "sign-in option to use on a page offering more than one (see ask_user_login) — there's no separate tool for " +
-        "that.",
+        "that. This is also how you check in — report a milestone plus whatever's genuinely open next (\"found 3 " +
+        "good options, want me to book one?\", \"toilet paper's in the cart, should I check out?\") — there's no " +
+        "separate checkpoint tool; just ask like you would anything else. You'll get a reply as your next tool " +
+        "result: either an answer/next instruction to keep going with (your session/page state stays intact — " +
+        "just continue), or your task ending outright if whoever's above you (the main agent, or your owner if " +
+        "you're a spawn_parallel worker) decides you're genuinely done — that's not your call to make, only " +
+        "theirs.",
       parameters: {
         type: "object",
         properties: {
@@ -2014,27 +2218,6 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "end_task",
-      description:
-        "Call this once you've finished what you were JUST asked to do — not necessarily the whole task, just " +
-        "this instruction (e.g. \"added it to the cart\" is a real checkpoint even if checkout might come next). " +
-        "This does NOT close your browser session or actually end anything by itself — it reports back to the " +
-        "person (through the main agent) and waits. You'll get a reply as your next tool result: either a new " +
-        "instruction to keep going with (your session/page state is still intact — just continue), or nothing " +
-        "further, in which case call end_task again once you're truly done to report that. Only the main agent " +
-        "actually closes things out on its end, based on how the conversation goes — that's not your call to " +
-        "make. `summary` is what actually gets spoken back to the person, same voice/style as any other reply: " +
-        "short, natural, no markdown.",
-      parameters: {
-        type: "object",
-        properties: { summary: { type: "string" } },
-        required: ["summary"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
       name: "spawn_parallel",
       description:
         "Kick off several INDEPENDENT workers at the same time, each in its own browser tab. Use it when the work " +
@@ -2045,7 +2228,7 @@ const tools = [
         "This RETURNS IMMEDIATELY with { started, workers }. Each worker runs on its own; when it finishes a leg " +
         "it REPORTS back to you (arrives as a message) and PAUSES with its tab and context intact. You then " +
         "either tell_worker(label, \"<next step>\") to resume it (e.g. 'that's the best option — book it') or " +
-        "close_tab(label) when that branch is truly done. If you've nothing to do but wait, just give a short " +
+        "kill_task(label) when that branch is truly done. If you've nothing to do but wait, just give a short " +
         "reply with no tool call — that parks you until the next worker reports. You can call spawn_parallel " +
         "again any time to add more workers. Workers can't themselves call spawn_parallel. A worker that needs " +
         "the user (a missing detail, a login, a card) reaches the user directly — you don't handle that.",
@@ -2092,15 +2275,17 @@ const tools = [
   {
     type: "function",
     function: {
-      name: "close_tab",
+      name: "kill_task",
       description:
         "End a spawn_parallel worker and close its tab, by label (or `all: true`). This is your version of the " +
-        "way the main agent decides to finish a task: a worker REPORTING BACK is not the same as being DONE " +
+        "way the main agent decides to end a task: a worker REPORTING BACK is not the same as being DONE " +
         "(\"form filled, ready to submit\" still has a submit to go; \"found 3 options\" still needs one picked and " +
-        "acted on). Close a worker only once its actual goal is complete and you won't act on its page again — " +
-        "otherwise resume it with tell_worker. Browsers/tabs are a limited resource, so close finished workers " +
-        "rather than leaving them; anything still open is ended automatically when the whole task finishes, so " +
-        "skip this if you're about to finish anyway.",
+        "acted on). End a worker once its actual goal is complete and you won't act on its page again, OR the " +
+        "moment you no longer need it — e.g. one sibling already found a good enough answer, so the others " +
+        "checking other options aren't worth waiting on any more. Otherwise resume it with tell_worker. " +
+        "Browsers/tabs are a limited resource, so end finished/unneeded workers rather than leaving them; " +
+        "anything still open is ended automatically when the whole task finishes, so skip this if you're about " +
+        "to finish anyway.",
       parameters: {
         type: "object",
         properties: {
@@ -2208,7 +2393,7 @@ const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
 // spawn_parallel is a top-level-only tool — a child agent (depth > 0) never sees it, so nesting is
 // capped at one level. Pre-filtered variants so the loop just picks one rather than filtering every
 // turn.
-const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "close_tab"]);
+const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "kill_task"]);
 const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
 const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 
@@ -2250,6 +2435,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "grep") return runGrep(args);
   if (name === "search") return webSearch(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
+  if (name === "click_ref") return clickRef(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   // Gated behind the main agent's unlock_wallet now, not fired immediately — see
   // waitForWalletGate's own comment for why (concurrent tasks were racing for the same phone
@@ -2272,10 +2458,9 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
-  if (name === "end_task") return endOrCheckpoint(taskId, userId, args?.summary, depth);
   if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
   if (name === "tell_worker") return resolveTellWorker(taskId, args);
-  if (name === "close_tab") return resolveCloseTab(taskId, args);
+  if (name === "kill_task") return resolveKillTask(taskId, args);
   if (name === "add_to_wallet") return resolveAddToWallet(taskId, userId, args);
   if (name === "list_files") return resolveListFiles(taskId, userId);
   if (name === "upload_file") return fileUpload(taskId, userId, args);
@@ -2337,9 +2522,9 @@ function benchReport(totalMs) {
 // through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
 // bottom of this file and any other caller that doesn't need to generate its own.
 // `depth`: 0 for a normal top-level task (spawned by the main agent), > 0 for a child of a
-// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and end_task
-// / a bare reply ends the run immediately and hands the summary to the parent instead of parking a
-// human checkpoint — see endOrCheckpoint. `taskLabel`: a short branch name for a child, only used
+// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and a bare
+// reply reports to the parent and pauses instead of parking a human checkpoint — see
+// endOrCheckpoint. `taskLabel`: a short branch name for a child, only used
 // to make its checkpoints/questions readable when the user hears them (see taskLabels).
 export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), depth = 0, taskLabel = null) {
   if (taskLabel) taskLabels.set(taskId, taskLabel);
@@ -2349,17 +2534,17 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       content:
         "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
         "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
-        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker reports back to you when it finishes a leg and then pauses; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or close_tab(label) once it's truly done. While you're just waiting on workers, a short reply with no tool call parks you until the next report. You're to your workers exactly what the main agent is to you — don't close one just because it reported back, only once its actual goal is met. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker reports back to you when it finishes a leg and then pauses; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or kill_task(label) once it's truly done. While you're just waiting on workers, a short reply with no tool call parks you until the next report. You're to your workers exactly what the main agent is to you — don't close one just because it reported back, only once its actual goal is met. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
-        "The person you're doing this for is fully voice-only and can NEVER see this browser, this page, or any screen showing what you're doing — hands-free, no display, ever. Every ask_user question, checkpoint, and end_task summary has to describe what's actually there in words (option names, prices, what a field currently shows) — never phrase anything as if they can look at, glance at, or check the page themselves ('does this look right?', 'check the page', 'take a look'). The one real exception is the wallet's own phone-native forms (picking/adding a login or card) — that's a different surface, the phone app itself, not this browser, and IS something they physically look at and tap. " +
+        "The person you're doing this for is fully voice-only and can NEVER see this browser, this page, or any screen showing what you're doing — hands-free, no display, ever. Every ask_user question and request_confirmation summary has to describe what's actually there in words (option names, prices, what a field currently shows) — never phrase anything as if they can look at, glance at, or check the page themselves ('does this look right?', 'check the page', 'take a look'). The one real exception is the wallet's own phone-native forms (picking/adding a login or card) — that's a different surface, the phone app itself, not this browser, and IS something they physically look at and tap. " +
         "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself, and it does NOT clear a field before typing into it (typing just types, at wherever the cursor already is). NEVER attempt to read a credential field's actual content, through any means — not el.value, not outerHTML, not exec_js in any form, including anything indirect (reversing/encoding/hashing it before returning, checking its length, comparing it to a guess, reading one character at a time). A plain, literal read gets redacted, but that redaction can't catch a transformed or comparison-based one, and this is a hard rule, not a suggestion — there is never a legitimate reason to attempt it. Check for a validation state instead (an \"invalid\"/error class or message near it) to know whether a submitted value was accepted. " +
         "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop, tell the user what you saw, and retry via ask_user_login/load_saved_card rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. Calling ask_user_login again (with `last: true`) for a corrected value, retyped normally, is the right next step, not a workaround. " +
         "After your first type_saved + submit attempt on a credential, check the actual page for an error (a decline banner, a validation message, still stuck on the login/payment form). If there isn't one, that's success — call add_to_wallet({ kind }) right away, that's what actually saves a freshly-added login/card for next time; you don't need to wait for a full order-confirmation page or a final receipt, just the absence of an actual error right after submitting. If there IS an error, don't call add_to_wallet at all — there's no failure tool to call, just tell the user what went wrong and call ask_user_login/load_saved_card again to retry. " +
-        "Call end_task the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real end_task even if checkout might come next — that's not your call to anticipate). Your tab/session stays open either way. " +
-        "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary, every end_task summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
+        "Check in (ask_user or request_confirmation) the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real moment to check in — \"want me to check out, or add anything else?\" — even if checkout might come next, that's not your call to anticipate; don't just report it and stop). This is entirely your own call to make, on your own initiative — nothing forces you to, and a plain reply with no tool call also just pauses and waits, same as checking in does. Either way, only whoever's above you (the main agent, or your owner if you're a spawn_parallel worker) actually ends you and closes your tab, by deciding you're genuinely done — that's never your call to make, so don't act like your session already ended. " +
+        "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
         "You know everything about what's happening behind the scenes — which tools you're using, what a snapshot or grep turned up, how many turns this has taken — but none of that is for your friend to hear, that's just for you. Just tell them what they need to know, like a real person would. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph — it's fine to text like it, short lines, not full formal sentences, not too gen-z either, just normal and casual. Here's an example to follow: " +
         "them: can you look thru target for board games / you: u more strategy or party/chaos games / them: strategy, two-player's chill too / you: got it, one sec / (later, unprompted) you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two people / you: target doesn't have 7 wonders duel though, that one's online only / you: want me to add any to cart",
     },
@@ -2370,16 +2555,16 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 
   const MAX_TURNS = 200;
   let turn = 0;
-  // Set the moment this run has a real, final answer — end_task (explicit) or a bare no-tool-call
-  // reply (implicit, same meaning: nothing else to do this turn). Single-task-flow, no
-  // pause/registry/continuation machinery (that whole layer — tasks.js's registry, kill_task,
-  // continue_task — is gone; see project.md for why): a task just runs straight through to a real
-  // result and returns it, same as the CLI always did.
+  // Set the moment this run has a real, final answer — kill_task from whoever's above it, or MAX_TURNS/a
+  // thrown error. Single-task-flow, no pause/registry/continuation machinery (that whole layer —
+  // tasks.js's old registry, and its own since-removed kill_task/continue_task tools, a different,
+  // unrelated system from today's kill_task above — is gone; see project.md for why): a task just
+  // runs straight through to a real result and returns it, same as the CLI always did.
   let stopped = null;
   // First turn that calls ANY tool at all, notify the client once so it can show "working on it"
   // — a plain conversational turn (greeting, small talk, a question it already knows) never calls
   // a tool at all, just replies with content and hits the `!msg.tool_calls` branch below; every
-  // tool that exists, including ask_user/request_confirmation/end_task/add_to_wallet,
+  // tool that exists, including ask_user/request_confirmation/add_to_wallet,
   // only ever gets called from within genuine task work (asking something needed to finish the
   // task counts too, not just navigate/snapshot/etc.) — so the check is just "did this turn call a
   // tool," nothing per-tool-name to maintain.
@@ -2403,9 +2588,12 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
       }
 
-      // A worker being closed mid-run (close_tab on a still-running one, or the parent task ending)
-      // breaks out of the loop here — its finally then closes its tab.
-      if (depth > 0 && workerKilled.delete(taskId)) break;
+      // A task being killed mid-run breaks out of the loop here — its finally then closes its tab
+      // (a no-op if kill_task already closed it directly, see its own comment). Checked regardless
+      // of depth now: a depth>0 worker being kill_task'd by its owner, and a depth=0 task being
+      // kill_task'd by the main agent, both flag the exact same `workerKilled` set — one mechanism,
+      // not one per level.
+      if (workerKilled.delete(taskId)) break;
 
       // spawn_parallel worker reports: a worker finished a leg and is paused, waiting for the task
       // agent to give it a next step or close it. Injected here so the parent picks them up on its
@@ -2415,7 +2603,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
           role: "user",
           content:
             `(your worker [${r.label}] reported back and is now paused): ${r.summary}\n` +
-            `Resume it with tell_worker("${r.label}", "<next step>"), or close_tab("${r.label}") if that branch is done. ` +
+            `Resume it with tell_worker("${r.label}", "<next step>"), or kill_task("${r.label}") if that branch is done. ` +
             `Workers now: ${workerRoster(taskId).join(", ") || "none"}.`,
         });
       }
@@ -2462,17 +2650,17 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
-        // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
-        // bare reply with no tool call at all still means the same thing in practice (there's
-        // nothing else for this turn to do), so it's routed through the exact same path as end_task
-        // (endOrCheckpoint): a top-level task parks a human checkpoint, a worker (depth > 0) reports
-        // to its task agent and pauses. This loop doesn't get to unilaterally decide a top-level
+        // Defensive fallback — a bare reply with no tool call at all means there's nothing else
+        // for this turn to do, so it's routed through the same pause-and-check-in path as ask_user/
+        // request_confirmation (endOrCheckpoint): a top-level task parks a human checkpoint, a
+        // worker (depth > 0) reports to its task agent and pauses. This loop doesn't get to
+        // unilaterally decide a top-level
         // task is over — only that THIS turn is; if the main agent relays something back instead of
         // finishing, it's injected as a fresh user turn and reasoning continues here.
         // Having outstanding spawn_parallel workers doesn't change any of this — it used to divert
         // here into silently discarding the reply and parking on the next worker event instead
         // (see git history), but a checkpoint with workers still running behaves exactly like an
-        // ordinary one: it pauses, main sees it and resolves it (tell_task/finish_task) whenever it
+        // ordinary one: it pauses, main sees it and resolves it (tell_task/kill_task) whenever it
         // gets to it, same as it already does for every other pending item. A worker reporting in
         // the meantime just waits in this task's own inbox (drainWorkerReports, above) until this
         // loop's next turn — the same short delay a slow-to-answer user already causes today, not a
@@ -2528,7 +2716,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     workerKilled.delete(taskId);
     await closePage(taskId);
     if (depth > 0) {
-      // A spawn_parallel worker's loop has ended (parent close_tab, parent-task-end, or a crash).
+      // A spawn_parallel worker's loop has ended (parent kill_task, parent-task-end, or a crash).
       const parentTaskId = workerParent.get(taskId);
       workerParent.delete(taskId);
       const w = workers.get(parentTaskId)?.get(taskId);
@@ -2561,10 +2749,10 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 }
 
 // --- CLI interactive resolver ------------------------------------------------------------------
-// The app/server path answers pending items (ask_user / request_confirmation / end_task
-// checkpoints) through mainAgentTurn + a WebSocket to the UI. A bare `node agent.js "..."` run has
-// neither, so those items would just sit in `pendingItems` forever. This drains them straight to
-// the terminal via readline: ask_user prints the question and takes a typed answer,
+// The app/server path answers pending items (ask_user / request_confirmation / a bare-reply
+// checkpoint pause) through mainAgentTurn + a WebSocket to the UI. A bare `node agent.js "..."`
+// run has neither, so those items would just sit in `pendingItems` forever. This drains them
+// straight to the terminal via readline: ask_user prints the question and takes a typed answer,
 // request_confirmation is a y/N gate (this is the Submit gate), a checkpoint is enter-to-finish or
 // a typed follow-up. Child agents (spawn_parallel) enqueue under their own taskId with a "[label]"
 // prefix, so it's clear which parallel branch is asking. Works on a real TTY and on piped stdin
@@ -2608,7 +2796,7 @@ function startCliResolver(userId) {
       } else if (item.kind === "checkpoint") {
         const a = (await ask(`${bar}🟢  DONE — [enter] to finish, or type a follow-up\n${item.text}${bar}> `)).trim();
         if (a) deliverToTask(userId, item.taskId, a);
-        else finishTask(userId, item.taskId);
+        else killTask(userId, item.taskId);
       } else {
         const a = (await ask(`${bar}❓  QUESTION\n${item.text}${bar}> `)).trim();
         deliverToTask(userId, item.taskId, a || "(no answer given — use your best judgment, or skip this field/step)");

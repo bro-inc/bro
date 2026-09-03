@@ -105,6 +105,19 @@ class BroBackgroundPlugin : Plugin() {
     call.resolve()
   }
 
+  /** Chat-bar "still typing" ping — debounced from app.js's askInput input listener, so the
+   *  server's stuck-item reminder (agent.js's checkStuckItems) never fires into someone actively
+   *  composing a reply in the text box, same protection real speech already gets from live STT
+   *  transcript activity. Pure fire-and-forget activity signal, not a real message — no
+   *  dispatchCheckpoint, no reply expected, nothing rejects except the plugin call itself never
+   *  completing; resolves immediately even if the background service isn't running yet (nothing
+   *  to signal in that case — not an error, there's just no server connection to ping over). */
+  @PluginMethod
+  fun typing(call: PluginCall) {
+    BroBackgroundService.instance?.sendTypingFromJs()
+    call.resolve()
+  }
+
   /** Picks up a wallet request that arrived while the app wasn't open — cached to disk
    *  (SharedPreferences) by the service, so this works even if Android killed the service itself
    *  while backgrounded. Called from app.js right after sign-in / on resume. */

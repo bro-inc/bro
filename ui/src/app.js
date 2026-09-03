@@ -497,9 +497,23 @@ micBtn.addEventListener('click', () => {
   }
 });
 
+// Debounced "still typing" ping — lets agent.js's checkStuckItems (see its own comment) know not
+// to fire a reminder while a reply is actively being composed here, same protection real speech
+// already gets from live STT transcript activity. Trailing-edge debounce (not throttled to fire
+// on every keystroke): typing is bursty, and a raw per-keystroke send would just be noise the
+// server does nothing extra with anyway — markUserActivity only cares about the timestamp of the
+// LAST one. Fire-and-forget; BroBackground.typing() itself already no-ops safely if the
+// background service isn't up yet, so nothing here needs its own catch.
+let typingDebounce = null;
+function pingTyping() {
+  clearTimeout(typingDebounce);
+  typingDebounce = setTimeout(() => { BroBackground.typing().catch(() => {}); }, 400);
+}
+
 askInput.addEventListener('input', () => {
   updateMicIconMode();
   autoGrowInput();
+  pingTyping();
 });
 
 askInput.addEventListener('keydown', (e) => {

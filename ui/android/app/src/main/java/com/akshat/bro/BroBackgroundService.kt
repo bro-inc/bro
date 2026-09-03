@@ -811,6 +811,16 @@ class BroBackgroundService : Service() {
     handler.post { dispatchCheckpoint(text) }
   }
 
+  /** Chat-bar "still typing" ping — see BroBackgroundPlugin.typing's own comment for why this
+   *  exists (agent.js's checkStuckItems / markUserActivity). A raw one-way activity signal, not a
+   *  real message — no dispatchCheckpoint, no history, no reply expected, so unlike
+   *  sendUserMessageFromJs this doesn't need to be posted onto `handler`: there's no mutable
+   *  checkpoint state here to race. bridgeWs?.send is a silent no-op if the socket isn't connected
+   *  right now, same as enterIdle's own send — nothing worth surfacing an error for either way. */
+  fun sendTypingFromJs() {
+    bridgeWs?.send(JSONObject().put("type", "typing").toString())
+  }
+
   // --- Wallet handoff: always needs the real app — unchanged from before ------------------------
 
   private fun handleWalletMessage(id: String, type: String, payload: JSONObject) {

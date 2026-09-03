@@ -1122,7 +1122,8 @@ function describePendingItems(items) {
     if (item.kind === "wallet_pending") {
       return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
         `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment — that's the ` +
-        `thing that actually sends it, only mention it out loud if you're calling it in that same response.`;
+        `thing that actually sends it. Call it bare; say something about it out loud in your NEXT response ` +
+        `instead (content in this same response as the call is never spoken).`;
     }
     if (item.kind === "self_ask") {
       // No taskId, no tell_task/finish_task — this isn't task-originated, see flagQuestion's own
@@ -1162,8 +1163,9 @@ function buildFreshItemNudge(item) {
     // collection, could be a retry explaining what just went wrong — this function doesn't need
     // to know which; the model already said the right thing once, when it called the tool).
     return `(A background task needs its login/payment released to your phone now — call ` +
-      `unlock_wallet(${JSON.stringify(item.taskId)}) in this same reply, and mention it naturally, in your own ` +
-      `words, not a verbatim read-out: "${item.text}")`;
+      `unlock_wallet(${JSON.stringify(item.taskId)}) bare, no reply text in this same response (it's silently ` +
+      `discarded); then, in your very next response, mention it naturally, in your own words, not a verbatim ` +
+      `read-out: "${item.text}")`;
   }
   return `(A background task needs this asked now: "${item.text}" — ask it now, naturally, in your own words, ` +
     `not a verbatim read-out of the quoted text, as a normal part of the conversation.)`;
@@ -1324,11 +1326,12 @@ const MAIN_AGENT_TOOLS = [
         "Release a task's login/payment request so it can actually go to the phone now, by task id — you'll see " +
         "it in your own context as a pending item tagged 'on your phone.' Nothing happens on the phone until you " +
         "call this; a task calling load_saved_card just waits, silently, until you decide it's the " +
-        "right moment — this is what stops two tasks from fighting over the same phone screen at once. Always " +
-        "say something about it in the SAME reply you call this in (\"hey, add your Nvidia Workday login on your " +
-        "phone\") — releasing it silently defeats the point, since nothing else tells the user it's happening. " +
-        "This only starts the request; it doesn't wait for them to actually finish it, so don't describe it as " +
-        "done in your reply, just that it's ready for them now.",
+        "right moment — this is what stops two tasks from fighting over the same phone screen at once. Call it " +
+        "bare — do NOT write anything in this same response, it's silently discarded. Then, in your very next " +
+        "response (no tool call), actually say something about it (\"hey, add your Nvidia Workday login on your " +
+        "phone\") — releasing it without ever saying anything defeats the point, since nothing else tells the " +
+        "user it's happening. This only starts the request; it doesn't wait for them to actually finish it, so " +
+        "don't describe it as done in your reply, just that it's ready for them now.",
       parameters: {
         type: "object",
         properties: { task_id: { type: "string" } },
@@ -1341,10 +1344,11 @@ const MAIN_AGENT_TOOLS = [
     function: {
       name: "flag_question",
       description:
-        "Call this in the SAME response as any question of YOUR OWN — not one relayed from a background task, " +
-        "one you're asking directly out of your own judgment (e.g. the user's request was ambiguous and you " +
-        "need to know which of a few things they meant) — when it genuinely needs an answer before anything " +
-        "else should get said. Confirmed directly as a real bug, by request: without this, a proactive check-in " +
+        "Call this for any question of YOUR OWN — not one relayed from a background task, one you're asking " +
+        "directly out of your own judgment (e.g. the user's request was ambiguous and you need to know which " +
+        "of a few things they meant) — when it genuinely needs an answer before anything else should get said. " +
+        "Call it bare, no reply text in this same response (it's silently discarded); ask the actual question " +
+        "out loud in your very next response instead. Confirmed directly as a real bug, by request: without this, a proactive check-in " +
         "(a wallet login, a different task's question) can barrel in moments later with zero gap for the user " +
         "to actually answer what you just asked — same class of problem unlock_wallet's own gate already solves " +
         "for task questions, just missing for your own. Not needed for small talk or a reply that doesn't " +
@@ -1413,9 +1417,11 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "unlock_wallet, for releasing a task's login/payment request to the phone once it's actually the right " +
       "moment — see its own description, and the pending-item notes below, for how that works; and " +
       "flag_question, for any genuinely-needs-an-answer question of YOUR OWN (not one relayed from a task) — " +
-      "see its own description for why. Always give " +
-      "a reply, in the same response as any tool call(s) you make — a tool call is silent on its own, your reply " +
-      "is the only thing actually spoken out loud. If the user asks for more than one separate thing at once, " +
+      "see its own description for why. A tool call is silent on its own, and content written in the SAME " +
+      "response as a tool call is never spoken — it's silently discarded, since the loop always continues to a " +
+      "fresh completion right after any tool call anyway. Call a tool bare, no reply text needed in that same " +
+      "response; your actual spoken line goes in the NEXT response instead — the one with no tool call — that's " +
+      "the only thing that ever reaches the user's ears. If the user asks for more than one separate thing at once, " +
       "call run_task once per thing. Keep every reply short and conversational — plain spoken words, no markdown, " +
       "no asterisks/bullets — since everything you write gets spoken aloud exactly as written.",
     "You know everything about what's happening behind the scenes — which tasks are live, when one finishes, " +
@@ -1791,11 +1797,16 @@ const tools = [
         "always use this instead. Pass every field you need to fill in one call (e.g. all 6 card fields at once) " +
         "rather than calling this repeatedly — each is still typed as its own real keystroke sequence, this just " +
         "saves round trips. Returns a per-field ok/error outcome; re-snapshot and retry only the ones that failed, " +
-        "don't re-type ones that already succeeded. For a login field (whatever its actual name is — the " +
-        "identifier field or any secret field), resolves against whichever identity is currently active — " +
-        "either ask_user_login (a new login) or load_login (a reused one) most recently set it. For card fields, " +
-        "resolves against whichever card load_saved_card most recently loaded — call that first, on any page " +
-        "with a payment/card form. Errors if nothing's loaded yet, telling you which tool to call first.",
+        "don't re-type ones that already succeeded. For a login field, `field` must be the EXACT field name shown " +
+        "in the most recent ask_user_login/load_login/list_saved_logins result — e.g. if it says 'Use type_saved " +
+        "to fill any of: password, username or email', pass field: \"username or email\" verbatim, not a " +
+        "paraphrase or a guessed shorthand like \"username\" — the identifier field's name is whatever label the " +
+        "sign-in page actually used, not a fixed vocabulary. For card fields, use the fixed set (card-number, " +
+        "expiry-month, expiry-year, cvv, name, zip) from load_saved_card's result, and resolves against whichever " +
+        "card that tool most recently loaded — call it first, on any page with a payment/card form. Errors if " +
+        "nothing's loaded yet, telling you which tool to call first; also errors (naming every real field it has) " +
+        "if `field` doesn't match one exactly — re-read the loading tool's result and retry with the exact name, " +
+        "don't fall back to typing it yourself.",
       parameters: {
         type: "object",
         properties: {
@@ -1807,7 +1818,10 @@ const tools = [
                 ref: { type: "string", description: "Ref of the input field, from a snapshot" },
                 field: {
                   type: "string",
-                  enum: ["email", "phone", "username", "password", "card-number", "expiry-month", "expiry-year", "cvv", "name", "zip"],
+                  description:
+                    "Exact field name as given by ask_user_login/load_login/list_saved_logins (for a login " +
+                    "field) or load_saved_card (for a card field, one of: card-number, expiry-month, " +
+                    "expiry-year, cvv, name, zip) — copy it verbatim, do not paraphrase.",
                 },
               },
               required: ["ref", "field"],
@@ -1838,7 +1852,10 @@ const tools = [
       name: "list_saved_logins",
       description:
         "Call this on any sign-in page BEFORE deciding how to sign in — before ask_user_login, before asking " +
-        "the human anything. Returns every saved login that's actually reusable right now: every global " +
+        "the human anything. Must be called AFTER you've actually navigated there and the page has loaded — " +
+        "it checks reusability against whatever page you're on right now, so calling it in the same batch as " +
+        "(or before) a navigate call checks the wrong page and will wrongly say nothing's saved, even for a " +
+        "site with a real saved login. Returns every saved login that's actually reusable right now: every global " +
         "identity (an OAuth/SSO-style login — Google, GitHub, an SSO account — portable to any site that " +
         "offers it, since it always redirects to the same real IdP no matter which site sent you there) plus " +
         "every identity already used specifically at this site before (this also covers a plain " +
@@ -2519,7 +2536,6 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
-    pendingLoginSite.delete(taskId);
     needsGrep.delete(taskId);
     taskLabels.delete(taskId);
     workerKilled.delete(taskId);

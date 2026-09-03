@@ -475,12 +475,14 @@ async function endOrCheckpoint(taskId, userId, summary, depth) {
     if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: summary ?? "" };
     return { result: typeof reply === "string" ? reply : String(reply ?? "") };
   }
-  // Cheap insurance: an explicit end_task while spawn_parallel workers are still outstanding would
-  // checkpoint up and then the finally would kill those workers mid-work. A bare reply already
-  // parks instead of ending (see runTask's loop); this covers the explicit-tool-call path too.
-  if (hasOutstandingWorkers(taskId)) {
-    return { result: `Not done yet — workers still active: ${workerRoster(taskId).join(", ")}. Wait for them to report (a plain reply with no tool call parks you until the next one), or close_tab each once it's genuinely finished, then end.` };
-  }
+  // Used to short-circuit here without checkpointing at all whenever workers were still
+  // outstanding ("cheap insurance" against finishTask killing them mid-work) — confirmed directly
+  // as a real bug, by request: that guard didn't just block a premature FINISH, it blocked the
+  // checkpoint itself, discarding whatever the task actually had to say (a worker's real result,
+  // not just "still waiting") along with it. The insurance this was protecting against — ending
+  // the whole task while workers are still running — now lives at the one place that actually
+  // matters, finishTask itself (see its own comment). A checkpoint here just pauses and waits for
+  // tell_task/finish_task, same as always; it doesn't unilaterally end anything on its own.
   return resolveEndTaskCheckpoint(taskId, userId, { summary });
 }
 
@@ -685,12 +687,13 @@ const taskLabels = new Map();
 // its own tab, and when it calls end_task it REPORTS to the parent and pauses (tab + context
 // intact) instead of dying. The parent sees the report on its next loop turn, then either
 // tell_worker(label, "<next step>") to resume it, or close_tab(label) to end it. A bare reply from
-// the parent while any worker is still outstanding just parks its loop until the next worker event.
+// the parent while any worker is still outstanding checkpoints up to main like any other pending
+// item (see runTask's own comment on this — a worker reporting in the meantime just waits in
+// workerReports until the checkpoint is resolved and this loop's next turn drains it).
 // Everything still open is force-ended when the parent task itself ends.
 //
 //   workers:        parentTaskId -> Map(childId -> { label, status:"running"|"paused"|"done", report, resolve })
 //   workerReports:  parentTaskId -> [{ label, summary }]  — drained at the top of the parent's loop
-//   parentWaiters:  parentTaskId -> [resolveFn]           — a parked parent loop, woken by wakeParent
 //   workerParent:   childId -> parentTaskId
 //   workerPromises: parentTaskId -> [Promise]             — so the parent can await a clean shutdown
 //   workerKilled:   Set(childId)                          — a running worker breaks its loop on next turn
@@ -698,7 +701,6 @@ const taskLabels = new Map();
 // browsers × tabs); for now MAX_PARALLEL is the only limit, per spawn_parallel call.
 const workers = new Map();
 const workerReports = new Map();
-const parentWaiters = new Map();
 const workerParent = new Map();
 const workerPromises = new Map();
 const workerKilled = new Set();
@@ -710,19 +712,6 @@ function workerRoster(parentTaskId) {
 }
 function hasOutstandingWorkers(parentTaskId) {
   return [...(workers.get(parentTaskId)?.values() ?? [])].some((w) => w.status !== "done");
-}
-function wakeParent(parentTaskId) {
-  const ws = parentWaiters.get(parentTaskId);
-  if (ws?.length) { parentWaiters.set(parentTaskId, []); for (const r of ws) r(); }
-}
-// Resolves when the next worker event (a report, or a worker exiting) happens for this parent —
-// or immediately if nothing is outstanding.
-function waitForWorkerEvent(parentTaskId) {
-  if (!hasOutstandingWorkers(parentTaskId)) return Promise.resolve();
-  return new Promise((res) => {
-    if (!parentWaiters.has(parentTaskId)) parentWaiters.set(parentTaskId, []);
-    parentWaiters.get(parentTaskId).push(res);
-  });
 }
 function drainWorkerReports(parentTaskId) {
   const r = workerReports.get(parentTaskId) ?? [];
@@ -741,7 +730,6 @@ function reportToParent(childId, summary) {
   workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
   return new Promise((resolve) => {
     if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
-    wakeParent(parentTaskId);
   });
 }
 
@@ -2474,15 +2462,6 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
-        // Task agent with spawn_parallel workers still outstanding and nothing to do this turn —
-        // don't end, just park until the next worker event (report or exit), same as the main
-        // agent's loop sits idle between user turns. The model literally said "ok, kicked those
-        // off"; we discard that text and wait. (A worker never has its own workers, so depth > 0
-        // never parks here.)
-        if (depth === 0 && hasOutstandingWorkers(taskId)) {
-          await waitForWorkerEvent(taskId);
-          continue;
-        }
         // Defensive fallback — end_task is the model's actual explicit way to signal it's done; a
         // bare reply with no tool call at all still means the same thing in practice (there's
         // nothing else for this turn to do), so it's routed through the exact same path as end_task
@@ -2490,6 +2469,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // to its task agent and pauses. This loop doesn't get to unilaterally decide a top-level
         // task is over — only that THIS turn is; if the main agent relays something back instead of
         // finishing, it's injected as a fresh user turn and reasoning continues here.
+        // Having outstanding spawn_parallel workers doesn't change any of this — it used to divert
+        // here into silently discarding the reply and parking on the next worker event instead
+        // (see git history), but a checkpoint with workers still running behaves exactly like an
+        // ordinary one: it pauses, main sees it and resolves it (tell_task/finish_task) whenever it
+        // gets to it, same as it already does for every other pending item. A worker reporting in
+        // the meantime just waits in this task's own inbox (drainWorkerReports, above) until this
+        // loop's next turn — the same short delay a slow-to-answer user already causes today, not a
+        // new failure mode.
         const reply = await endOrCheckpoint(taskId, userId, msg.content ?? "", depth);
         if (reply.__done) { stopped = reply.summary; break; }
         messages.push({ role: "user", content: depth > 0 ? `(next step from the task agent): ${reply.result}` : `(the user replied): ${reply.result}` });
@@ -2554,7 +2541,6 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       if (w) w.status = "done";
       workers.get(parentTaskId)?.delete(taskId);
       untrackTask(userId, taskId);
-      wakeParent(parentTaskId); // in case the parent is parked and this was the last outstanding worker
     } else {
       // Force-end any workers still outstanding: paused -> resolve with __finish (its loop breaks,
       // its own finally closes its tab); running -> flag it to break on its next turn. Then wait
@@ -2566,7 +2552,6 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       await Promise.allSettled(workerPromises.get(taskId) ?? []);
       workers.delete(taskId);
       workerReports.delete(taskId);
-      parentWaiters.delete(taskId);
       workerPromises.delete(taskId);
     }
     benchReport(Date.now() - runStartedAt);

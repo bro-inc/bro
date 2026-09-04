@@ -361,15 +361,14 @@ async function resolveLoadLogin(taskId, userId, { title, id }) {
 // free text against the questions it just asked; forcing a fixed array here would just be
 // re-imposing the same rigid structure this whole redesign was about removing.
 // Shared by every task-facing call that pauses waiting on a reply from whoever's above it (main,
-// or a spawn_tabs tab's own owner task) — ask_user, request_confirmation, and a checkpoint/
-// bare-reply pause all funnel through here. Whoever resolves the wait can hand back either a real
-// reply (a string — keep running, feed it back as this turn's tool result) or a kill signal (the
-// same { __finish: true } shape a cooperative finish already used, now also sent by kill_task —
-// see its own comment) — stop the loop right here, regardless of which of the three tools was
-// actually blocking. Before this existed, only the checkpoint path checked for a kill signal at
-// all; ask_user/request_confirmation just handed it back as if it were literal answer text —
-// confirmed directly as a real gap: killing a task blocked on either of those did nothing but
-// silently corrupt its next turn, not actually stop it.
+// or a spawn_tabs tab's own owner task) — ask_user and a checkpoint/bare-reply pause both funnel
+// through here. Whoever resolves the wait can hand back either a real reply (a string — keep
+// running, feed it back as this turn's tool result) or a kill signal (the same { __finish: true }
+// shape a cooperative finish already used, now also sent by kill_task — see its own comment) —
+// stop the loop right here, regardless of which of the two was actually blocking. Before this
+// existed, only the checkpoint path checked for a kill signal at all; ask_user just handed it
+// back as if it were literal answer text — confirmed directly as a real gap: killing a task
+// blocked on it did nothing but silently corrupt its next turn, not actually stop it.
 function interpretReply(reply, fallbackSummary) {
   if (reply && typeof reply === "object" && reply.__finish) return { __done: true, summary: fallbackSummary ?? "" };
   return { result: typeof reply === "string" ? reply : String(reply ?? "") };
@@ -396,20 +395,6 @@ function resolveListFiles(taskId, userId) {
     ...(justDownloaded.length ? { just_downloaded_this_task: justDownloaded } : {}),
     ...(files.length ? {} : { note: "Workspace is empty. Browser downloads land here automatically; shell can write files here too." }),
   };
-}
-
-// Declining does NOT end the task. A "no" here means "not that specific action," not "abort
-// everything": the browser tab, the conversation, and everything already figured out (which
-// theatre, which flight) all stay alive. The system prompt tells the model to treat a decline as
-// a cue to ask what to do differently (try another option, a different site) and keep going in
-// the same task. Same voice-queue path as resolveAskUser above — the sub-agent gets back whatever
-// natural-language resolution the main agent relayed (e.g. "yes, go ahead" or "no, try a
-// different theatre") and reads it itself rather than a pre-parsed boolean.
-async function resolveRequestConfirmation(taskId, userId, { summary }) {
-  taskLog(taskId, "confirmation_requested", summary);
-  const spoken = `${summary} Ask them to confirm yes or no.`;
-  const message = await waitForVoiceResolution(userId, taskId, "confirm_action", spoken);
-  return interpretReply(message, "(cancelled)");
 }
 
 // Persists a freshly-collected (not-yet-saved) login or card once it's actually confirmed to
@@ -457,7 +442,7 @@ async function resolveAddToWallet(taskId, userId, { kind }) {
 }
 
 // report_to_thread (the model-facing tool, see its own description in `tools` below) is tab-only
-// (see TAB_ONLY below) — a top-level task's equivalent is just ask_user/request_confirmation,
+// (see TAB_ONLY below) — a top-level task's equivalent is just ask_user,
 // already going straight to the person; it doesn't get its own separate "owner" tool since main
 // already fills that role. A spawn_tabs tab's owner is a different thread, not the
 // person directly, so it gets this dedicated way to report in and pause (tab + context intact).
@@ -654,7 +639,7 @@ function spawnTask(userId, taskId, prompt) {
 //
 // This call BLOCKS until every child has finished (each child's own genuine completion, or its
 // owner ending it via kill_task — see resolveReportToThread), then returns one entry per child. A child that
-// needs the user (ask_user / request_confirmation) parks a pending item under its OWN taskId; the
+// needs the user (ask_user) parks a pending item under its OWN taskId; the
 // main agent sees it, answers with tell_thread(<that childId>, ...) — the childId is right there in
 // the pending-item text — and the child unblocks and continues. Nesting is capped at one level:
 // a child has no spawn_tabs tool.
@@ -667,8 +652,8 @@ const tabLabels = new Map();
 // --- spawn_tabs tabs: the thread (depth 0) is to its parallel tabs exactly what the
 // conversational main agent is to tasks. spawn_tabs returns immediately; each tab runs in
 // its own tab, and when it calls report_to_thread (see resolveReportToThread) it
-// REPORTS to the parent and pauses (tab + context intact) instead of dying — a real ask_user/
-// request_confirmation still goes straight to main/the person, same as always, only the "is this
+// REPORTS to the parent and pauses (tab + context intact) instead of dying — a real ask_user
+// still goes straight to main/the person, same as always, only the "is this
 // branch done" judgment is delegated to the parent. The parent sees the report on its next loop
 // turn, then either
 // tell_tab(label, "<next step>") to resume it, or kill_tab(label) to end it. A bare reply from
@@ -857,7 +842,7 @@ function drainTaskInbox(taskId) {
   return msgs ?? [];
 }
 
-// --- Voice notifications: ask_user/request_confirmation (resolveAskUser/resolveRequestConfirmation
+// --- Voice notifications: ask_user (resolveAskUser
 // above) no longer go straight to the client at all. They park here instead, in one flat list of
 // "pending items" per user — every live checkpoint or question from every background task, all
 // shown to the main agent every turn (one fresh one at a time — see describePendingItems). There's
@@ -975,7 +960,7 @@ export function setDnd(userId, on) {
   else dndUsers.delete(userId);
 }
 
-// Called by resolveAskUser/resolveRequestConfirmation instead of going straight to bridge.js — the
+// Called by resolveAskUser instead of going straight to bridge.js — the
 // returned promise only resolves once the main agent's own tell_thread call delivers a value for
 // this exact item (see deliverToThread below).
 function waitForVoiceResolution(userId, taskId, kind, text) {
@@ -1060,7 +1045,7 @@ function unlockWallet(userId, taskId) {
 //      keep retrying for many more turns rather than noticing anything's wrong. Hence 2 and 3.
 //   2. If it's paused on a pendingItems entry (any kind — ask, checkpoint, confirm), resolve it
 //      with the same { __finish: true } signal a real, cooperative finish already used —
-//      resolveAskUser/resolveRequestConfirmation/checkpoint resolution all now recognize this via
+//      resolveAskUser/checkpoint resolution all now recognize this via
 //      the shared interpretReply() and stop their own loop the moment they see it (see its own
 //      comment) — not just checkpoints, the way finish_task used to be limited to.
 //   3. If it's NOT paused on anything (actively running), flag it in `tabKilled` — checked at
@@ -1235,7 +1220,7 @@ async function maybeSurfaceNow(userId) {
 
 // The one place `tell_thread` (the main agent's tool, see below) actually lands. If a pending item
 // for this thread_id exists, this IS its resolution — unblocks whatever's awaiting the promise
-// (resolveAskUser/resolveRequestConfirmation above) and removes it from the pending list. If no
+// (resolveAskUser above) and removes it from the pending list. If no
 // pending item matches (that task isn't waiting on anything right now — still working on its own,
 // or already finished), the message just goes to its inbox for the sub-agent's own next loop
 // iteration to see.
@@ -2054,20 +2039,23 @@ const tools = [
     function: {
       name: "ask_user",
       description:
-        "Ask the person running this task something you're missing to proceed (a quantity, a date, which option " +
-        "they want, which of several linked accounts to use, a one-time code sent to their email/phone). Never " +
-        "invent a detail instead of asking, even a realistic-looking one. Batch everything you're missing into " +
-        "one call as separate atomic questions rather than calling this repeatedly. Always free text — there is " +
-        "no tappable-options UI, so phrase each question so a short spoken/typed answer resolves it (e.g. ask " +
-        "someone to just say the option they want rather than expecting a menu). This IS how you ask which " +
-        "sign-in option to use on a page offering more than one (see ask_user_login) — there's no separate tool for " +
-        "that. This is also how you check in — report a milestone plus whatever's genuinely open next (\"found 3 " +
-        "good options, want me to book one?\", \"toilet paper's in the cart, should I check out?\") — there's no " +
-        "separate checkpoint tool; just ask like you would anything else. You'll get a reply as your next tool " +
-        "result: either an answer/next instruction to keep going with (your session/page state stays intact — " +
-        "just continue), or your task ending outright if whoever's above you (the main agent, or your owner if " +
-        "you're a spawn_tabs tab) decides you're genuinely done — that's not your call to make, only " +
-        "theirs.",
+        "The one channel to reach the person — for anything that genuinely blocks you until you know their " +
+        "answer. A missing detail you need to proceed (a quantity, a date, which option, which linked account, " +
+        "a one-time code). A pre-commit confirmation right before the click that actually commits something " +
+        "irreversible (Book/Pay/Submit/Confirm/Send) — write a concrete, page-grounded line yourself (real " +
+        "price/time/destination, not boilerplate); if it gets declined or corrected, don't end the task, stay " +
+        "here and find out what they want instead. Or a checkpoint — you've hit a real milestone and genuinely " +
+        "need direction on how to continue (\"found 3 good options, want me to book one?\", \"toilet paper's in " +
+        "the cart, should I check out?\"). This pauses you until they answer, so don't call it for something " +
+        "that doesn't actually need a reply — that's just a plain word, not a tool call. Never invent a detail " +
+        "instead of asking. Batch everything into one call as " +
+        "separate atomic entries rather than calling this repeatedly. Always free text — there is no " +
+        "tappable-options UI, so phrase each one so a short spoken/typed answer resolves it. This IS how you " +
+        "ask which sign-in option to use on a page offering more than one (see ask_user_login) — no separate " +
+        "tool for that either. You'll get a reply as your next tool result: either an answer/next instruction " +
+        "to keep going with (your session/page state stays intact — just continue), or your task ending " +
+        "outright if whoever's above you (the main agent, or your owner if you're a spawn_tabs tab) decides " +
+        "you're genuinely done — that's not your call to make, only theirs.",
       parameters: {
         type: "object",
         properties: {
@@ -2083,23 +2071,6 @@ const tools = [
           },
         },
         required: ["questions"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "request_confirmation",
-      description:
-        "Call exactly once, right before the click that actually commits something irreversible (Book/Pay/Submit/" +
-        "Confirm/Send) — including but not limited to payments. `summary` must be a concrete, page-grounded " +
-        "sentence you write yourself (real price/time/destination, not boilerplate). If declined, do NOT proceed " +
-        "with that action — but do not end the task either. Stay right here and call ask_user to find out what " +
-        "they want instead (a different option, a different site, or something else entirely).",
-      parameters: {
-        type: "object",
-        properties: { summary: { type: "string" } },
-        required: ["summary"],
       },
     },
   },
@@ -2289,7 +2260,7 @@ const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
 const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
 // The reverse restriction: report_to_thread is a tab-only tool. A top-level task (depth 0)
 // doesn't have an "owner" in the sense this means — its equivalent of checking in is just
-// ask_user/request_confirmation, already going straight to the person. Only a spawn_tabs
+// ask_user, already going straight to the person. Only a spawn_tabs
 // tab has a real, separate owner (another thread, not the person) worth this dedicated
 // tool for.
 const TAB_ONLY = new Set(["report_to_thread"]);
@@ -2356,7 +2327,6 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "list_saved_logins") return resolveListSavedLogins(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
-  if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
   if (name === "report_to_thread") return resolveReportToThread(taskId, args?.summary);
   if (name === "spawn_tabs") return resolveSpawnTabs(taskId, userId, args, depth);
   if (name === "tell_tab") return resolveTellTab(taskId, args);
@@ -2438,7 +2408,7 @@ const BROWSER_TOOLS_BLOCK =
 
 const VOICE_ONLY_BLOCK =
   "Ask, don't guess: call ask_user for anything you're missing rather than inventing a realistic-looking value. " +
-  "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user/request_confirmation — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. ";
+  "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. ";
 
 const FILE_WORKSPACE_BLOCK =
   "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. ";
@@ -2468,7 +2438,7 @@ function threadSystemPrompt() {
 // A tab: one piece of a thread's own work, spawned via spawn_tabs. Same browser toolkit as a
 // thread, no ownership responsibilities of its own (no spawn_tabs/tell_tab/kill_tab — nesting
 // caps at one level) — just its own assignment, told plainly, and the two ways to reach past
-// its own tab: report_to_thread for its owner, ask_user/request_confirmation straight to the
+// its own tab: report_to_thread for its owner, ask_user straight to the
 // person for anything only they can answer.
 function tabSystemPrompt(userId, taskId, task, label) {
   const parentTaskId = tabParent.get(taskId);
@@ -2477,7 +2447,7 @@ function tabSystemPrompt(userId, taskId, task, label) {
     `You are Bro, working as one tab of a larger thread — you're "${label ?? "this branch"}", handling: ${task}.` +
     (parentPrompt ? ` The thread you're part of: ${parentPrompt}.` : "") +
     " You have the same browser toolkit as any thread, just no tabs of your own — nesting stops here. " +
-    "When you're done or stuck, call report_to_thread to check in with your owner and pause. If you need something only the person can actually give you (a missing detail, a login, a go-ahead), ask_user/request_confirmation goes straight to them, not through your owner — same as any thread. ";
+    "When you're done or stuck, call report_to_thread to check in with your owner and pause. If you need something only the person can actually give you (a missing detail, a login, a go-ahead), ask_user goes straight to them, not through your owner — same as any thread. ";
   return (
     roleLine +
     BROWSER_TOOLS_BLOCK +
@@ -2513,7 +2483,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // First turn that calls ANY tool at all, notify the client once so it can show "working on it"
   // — a plain conversational turn (greeting, small talk, a question it already knows) never calls
   // a tool at all, just replies with content and hits the `!msg.tool_calls` branch below; every
-  // tool that exists, including ask_user/request_confirmation/add_to_wallet,
+  // tool that exists, including ask_user/add_to_wallet,
   // only ever gets called from within genuine task work (asking something needed to finish the
   // task counts too, not just navigate/snapshot/etc.) — so the check is just "did this turn call a
   // tool," nothing per-tool-name to maintain.
@@ -2644,7 +2614,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // even happened until the human answered — for a call that might never get answered, that's
       // no visibility, ever. Logged here, immediately, before the await — separately from (and in
       // addition to) the consolidated turn log once it does resolve.
-      const BLOCKING_TOOLS = new Set(["ask_user", "request_confirmation", "ask_user_login", "load_saved_card", "report_to_thread"]);
+      const BLOCKING_TOOLS = new Set(["ask_user", "ask_user_login", "load_saved_card", "report_to_thread"]);
       for (const call of msg.tool_calls) {
         if (BLOCKING_TOOLS.has(call.function.name)) {
           taskLog(taskId, "tool_call_blocking_start", { name: call.function.name, args: call.function.arguments });
@@ -2710,7 +2680,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 }
 
 // --- CLI interactive resolver ------------------------------------------------------------------
-// The app/server path answers pending items (ask_user / request_confirmation / a bare-reply
+// The app/server path answers pending items (ask_user / a bare-reply
 // checkpoint pause) through mainAgentTurn + a WebSocket to the UI. A bare `node agent.js "..."`
 // run has neither, so those items would just sit in `pendingItems` forever. This drains them
 // straight to the terminal via readline: ask_user prints the question and takes a typed answer,

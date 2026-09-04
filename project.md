@@ -35,12 +35,13 @@ sensitive refs, file downloads, inbox) — a distinct id is a distinct tab with 
 plumbing.
 
 ## Checking in, ending, and being ended
-There's one way for a thread (or tab) to talk to whoever's above it: `ask_user({questions})`
-(a real question — quantity, date, which option, a one-time code) or
-`request_confirmation({summary})` (a pre-commit gate — Book/Pay/Submit/Confirm/Send). Both
-pause it and wait. There's no separate "report progress" tool — checking in on a milestone
-is just `ask_user`/`request_confirmation` used for that ("toilet paper's in the cart, want
-me to check out?"), and it's entirely its own initiative: nothing forces it to check in.
+There's one way for a thread (or tab) to talk to whoever's above it: `ask_user({questions})` —
+a real question (quantity, date, which option, a one-time code), a pre-commit gate
+(Book/Pay/Submit/Confirm/Send), or a checkpoint that genuinely needs direction. It pauses the
+thread and waits, so it's only for things that actually block — not a general "report
+progress" tool. Checking in on a milestone is just `ask_user` used for that ("toilet paper's
+in the cart, want me to check out?"), and it's entirely its own initiative: nothing forces it
+to check in.
 
 **Nothing ends itself.** If it stops calling tools with nothing to ask (a bare reply), that
 doesn't end anything — it pauses and waits, tab and full context intact, exactly like a real
@@ -50,7 +51,7 @@ it actually ends something:
 - **`kill_thread(thread_id)`** (main agent, over its threads) / **`kill_tab({label|labels|
   all})`** (a thread, over its own tabs) — ends it outright, in any state. If it's paused
   waiting on something, that wait resolves with a shared `{ __finish: true }` signal
-  (`interpretReply`, recognized uniformly by `ask_user`/`request_confirmation`/a bare-reply
+  (`interpretReply`, recognized uniformly by `ask_user`/a bare-reply
   pause) that stops its loop. If it's actively running, its tab closes immediately and a
   flag (`tabKilled`, checked at the top of every `runTask` iteration regardless of depth)
   stops it at its next turn boundary. No scripted rule for when to call this — a thread or
@@ -61,7 +62,7 @@ it actually ends something:
   it isn't currently waiting on anything, drops the message in its inbox (`taskInboxes`)
   for its next loop iteration to pick up.
 
-A tab's `ask_user`/`request_confirmation` still goes straight to the person, not its
+A tab's `ask_user` still goes straight to the person, not its
 owner — a tab can't invent a salary or approve a charge. Only the "is this branch worth
 keeping alive" judgment is delegated to the owner; a tab's bare reply reports up to its
 owner thread (`report_to_thread` → `reportToParent`) and pauses there instead.
@@ -86,7 +87,8 @@ tab mid-form-fill isn't collateral damage just because its owner reported a mile
 
 ## Pending items — one flat list per user, not a queue
 `pendingItems` (`agent.js`): every user's array of `{taskId, kind, text, resolve,
-needsResolution, mentioned}`. Kinds: `ask_user`, `confirm_action`, `checkpoint` (a bare-reply
+needsResolution, mentioned}`. Kinds: `ask_user` (covers real questions, confirmations, and
+checkpoints alike — one blocking channel, not three), `checkpoint` (a bare-reply
 pause), `wallet_pending` (a `load_saved_card`/`ask_user_login` call waiting on
 `unlock_wallet`), and `self_ask` (the main agent's own `flag_question`, no thread behind it).
 Only the single oldest not-yet-shown item is ever visible in a given turn — everything
@@ -121,7 +123,7 @@ reasoning, every tool call + result), tagged by taskId. `diag.log` is the main a
 `main_agent_turn` (same shape) plus `main_agent_pending_context` (the literal pending-items
 text the model was actually shown that turn, so "did it really see this" is never a guess).
 Split so debugging the conversation never means scrolling past a task's own browsing steps.
-A blocking task call (`ask_user`/`request_confirmation`/`ask_user_login`/`load_saved_card`)
+A blocking task call (`ask_user`/`ask_user_login`/`load_saved_card`)
 logs the moment it starts, not just once it resolves — otherwise a call that might never
 resolve leaves no trace at all that it happened.
 
@@ -187,7 +189,7 @@ happened and retries via `ask_user_login`/`load_saved_card`.
 **Cards are genuinely zero-knowledge**, not just heading there — the backend, even fully
 compromised (real `WALLET_MASTER_KEY`, full filesystem read), cannot decrypt a card. Why this
 is possible for cards specifically and not logins: a card is only ever used at a moment that
-already needs live human approval (`request_confirmation`) before money moves, so the decrypt
+already needs live human approval (a pre-commit `ask_user`) before money moves, so the decrypt
 key can live only on the phone and get invoked at that same approval moment. A login used for
 unattended monitoring has no such moment — it has to work with nobody present — so it stays
 on the `WALLET_MASTER_KEY` model instead, a real, accepted tradeoff, not a gap to close later.

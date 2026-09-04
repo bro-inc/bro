@@ -74,7 +74,7 @@ export function notify(userId, type, payload = {}) {
 // timeout (see tools.js) is the worst-case backstop against a task's browser session sitting open
 // forever with nobody ever coming back to it. `taskId` (optional — wallet/phone gates don't pass
 // one) is stored purely so cancelTask() below can reject exactly ONE task's pending request
-// without touching any other concurrently-running task's — see server.js's kill_task tool.
+// without touching any other concurrently-running task's — see server.js's kill_thread tool.
 function request(userId, type, payload, taskId) {
   const ws = sockets.get(userId);
   if (!ws) return Promise.reject(new Error("No app connected for this user — nothing can answer this prompt right now."));
@@ -175,7 +175,7 @@ export function closeBridge(userId) {
   }
 }
 
-// Not currently called by anything — the tool that used to call this (communicator.js's kill_task)
+// Not currently called by anything — the tool that used to call this (communicator.js's kill_thread)
 // is gone along with the rest of that system (see project.md; agent.js's runTask is a plain
 // single-task-flow now, no registry, no mid-task interrupt mechanism). Left in place since the
 // shape is still right for a future real cancel: rejects only the ONE pending request belonging

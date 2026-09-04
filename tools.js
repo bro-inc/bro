@@ -348,7 +348,7 @@ export async function closePage(taskId) {
   pages.delete(taskId);
   // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY
   // thing that removes the tab — the cleanup below just disconnects Playwright from the shared
-  // real browser, which used to leave every task's (and every spawn_parallel child's) tab sitting
+  // real browser, which used to leave every task's (and every spawn_tabs child's) tab sitting
   // open forever. Harmless on the other paths: the launched-Chrome cleanup closes the whole
   // context/process anyway, and Browserbase gets released right after.
   await page?.close().catch(() => {});

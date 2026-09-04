@@ -11,87 +11,90 @@ The brain is DeepSeek (`deepseek-v4-flash`, default) or Grok (`grok-4.5`) via th
 OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=deepseek|grok` in `.env`.
 
 ## Architecture at a glance
-Three layers, each a real LLM loop:
+Three layers, one shared execution primitive underneath:
 
-- **Main agent** (`agent.js`'s `mainAgentTurn`) — answers every conversational turn. Small
-  and fast, no browser/wallet tools. Starts, redirects, and ends tasks; relays questions
-  between a task and the person; decides when to proactively speak up.
-- **Task agents** (`runTask`, depth 0) — one per real piece of work ("book these movie
+- **Main agent** (`agent.js`'s `mainAgentTurn`) — the only thing the user talks to. Small
+  and fast, no browser/wallet tools, five tools total: `run_thread`/`tell_thread`/
+  `kill_thread`, `unlock_wallet`, `flag_question`. Starts, redirects, and ends threads;
+  relays questions between a thread and the person. No scripted rules for *when* to do any
+  of this — the system prompt states the goal (be proactive, do the work, only involve the
+  user when you genuinely need them) and leaves the judgment calls to the model.
+- **Threads** (`runTask`, depth 0) — one per real piece of work ("book these movie
   tickets," "apply to this job"), each with its own real Chrome tab and the full
   browser/wallet/file tool surface. Any number run concurrently.
-- **Workers** (`runTask`, depth 1) — a task agent's own parallel branches, spun up via
-  `spawn_parallel` (e.g. checking five theatres at once). A task agent is to its workers
-  exactly what the main agent is to tasks — same relationship, one level down.
+- **Tabs** (`runTask`, depth 1) — a thread's own parallel branches, spun up via
+  `spawn_tabs` (e.g. checking five theatres at once). A thread is to its tabs exactly what
+  the main agent is to threads — same relationship, one level down, same underlying `runTask`
+  loop just called at `depth+1`.
 
-Nesting is capped at depth 1 (a worker has no `spawn_parallel` tool). Every task/worker has
-its own `taskId`, which is the key for its live browser `Page` and every other per-task map
-(snapshots, sensitive refs, file downloads, inbox) — a distinct id is a distinct tab with
-zero extra plumbing.
+Nesting is capped at depth 1 (a tab has no `spawn_tabs` tool). `runTask`/`taskId` is the one
+generic primitive both threads and tabs run on — "thread" and "tab" are what depth 0 and
+depth 1 instances are called, not separate implementations. Every instance has its own
+`taskId`, the key for its live browser `Page` and every other per-instance map (snapshots,
+sensitive refs, file downloads, inbox) — a distinct id is a distinct tab with zero extra
+plumbing.
 
-## Tasks: checking in, ending, and being ended
-There's one way for a task (or worker) to talk to whoever's above it: `ask_user({questions})`
+## Checking in, ending, and being ended
+There's one way for a thread (or tab) to talk to whoever's above it: `ask_user({questions})`
 (a real question — quantity, date, which option, a one-time code) or
 `request_confirmation({summary})` (a pre-commit gate — Book/Pay/Submit/Confirm/Send). Both
-pause the task and wait. There's no separate "report progress" tool — checking in on a
-milestone is just `ask_user`/`request_confirmation` used for that ("toilet paper's in the
-cart, want me to check out?"), same mechanism either way, and it's entirely the task's own
-initiative: nothing forces it to check in.
+pause it and wait. There's no separate "report progress" tool — checking in on a milestone
+is just `ask_user`/`request_confirmation` used for that ("toilet paper's in the cart, want
+me to check out?"), and it's entirely its own initiative: nothing forces it to check in.
 
-**A task never ends itself.** If it stops calling tools with nothing to ask (a bare reply),
-that still doesn't end anything — it pauses and waits, tab and full context intact, exactly
-like a real question would (`endOrCheckpoint`/`waitForCheckpoint`). Only `kill_task`, called
-by whoever's above it, actually ends a task:
+**Nothing ends itself.** If it stops calling tools with nothing to ask (a bare reply), that
+doesn't end anything — it pauses and waits, tab and full context intact, exactly like a real
+question would (`endOrCheckpoint`/`waitForCheckpoint`). Only being killed by whoever's above
+it actually ends something:
 
-- **`kill_task(task_id)`** (main agent) / **`kill_task({label|labels|all})`** (a task agent,
-  over its own workers) — ends a task outright, in any state. If it's paused waiting on
-  something, that wait resolves with a shared `{ __finish: true }` signal
+- **`kill_thread(thread_id)`** (main agent, over its threads) / **`kill_tab({label|labels|
+  all})`** (a thread, over its own tabs) — ends it outright, in any state. If it's paused
+  waiting on something, that wait resolves with a shared `{ __finish: true }` signal
   (`interpretReply`, recognized uniformly by `ask_user`/`request_confirmation`/a bare-reply
-  pause — not just one of them) that stops its loop. If it's actively running (not paused
-  on anything), its tab closes immediately and a flag (`workerKilled`, checked at the top of
-  every `runTask` iteration regardless of depth) stops it at its next turn boundary.
-  Deciding when to call this is real judgment, not a rule — a task *reporting back* isn't
-  the same as being *done* ("form filled, ready to submit" still has a submit to go), and
-  killing something still working is sometimes right too (one parallel branch already found
-  a good enough answer, so the others aren't worth waiting on).
-- **`tell_task(task_id, message)`** / **`tell_worker(label, message)`** — resolves a paused
+  pause) that stops its loop. If it's actively running, its tab closes immediately and a
+  flag (`tabKilled`, checked at the top of every `runTask` iteration regardless of depth)
+  stops it at its next turn boundary. No scripted rule for when to call this — a thread or
+  tab *reporting back* isn't the same as being *done*, and killing something still working
+  is sometimes right too (one parallel branch already found a good enough answer).
+- **`tell_thread(thread_id, message)`** / **`tell_tab(label, message)`** — resolves a paused
   wait with `message` as the next instruction (resumes exactly where it left off), or, if
-  the task isn't currently waiting on anything (still working on its own), drops the message
-  in its inbox (`taskInboxes`) for its next loop iteration to pick up.
+  it isn't currently waiting on anything, drops the message in its inbox (`taskInboxes`)
+  for its next loop iteration to pick up.
 
-A worker's `ask_user`/`request_confirmation` still goes straight to the person, not its
-owner — a worker can't invent a salary or approve a charge. Only the "is this branch worth
-keeping alive" judgment is delegated to the owner; a worker's bare reply reports up to its
-owner task agent (`reportToParent`) and pauses there instead.
+A tab's `ask_user`/`request_confirmation` still goes straight to the person, not its
+owner — a tab can't invent a salary or approve a charge. Only the "is this branch worth
+keeping alive" judgment is delegated to the owner; a tab's bare reply reports up to its
+owner thread (`report_to_thread` → `reportToParent`) and pauses there instead.
 
-**An owner doesn't wait for every worker before it can act, but it does genuinely wait for
-at least one.** `runTask`'s own loop never calls the LLM again while an owner has workers
+**An owner doesn't wait for every tab before it can act, but it does genuinely wait for
+at least one.** `runTask`'s own loop never calls the LLM again while an owner has tabs
 still outstanding and nothing new to react to (`waitForTaskWake`/`wakeTask`, `agent.js`) —
-no polling, no timer. The moment any single worker reports back, dies without finishing, a
+no polling, no timer. The moment any single tab reports back, dies without finishing, a
 mid-task message arrives, or the owner itself gets killed, that's what resolves the wait and
-triggers the next real turn — independent of whether every other worker has checked in. This
+triggers the next real turn — independent of whether every other tab has checked in. This
 replaced a real, confirmed bug: the loop used to call the LLM again immediately on every
 turn regardless of whether anything had changed, and since a bare "nothing to report yet"
-reply was disallowed (nudged into inventing something to say), a handful of these back-to-
-back turns — seconds of real time, not the minutes a real booking-engine flow needs — was
-enough to talk the model into judging workers "stuck" and killing their tabs mid-flight,
-discarding tabs a later step (e.g. actually booking) might have needed. Now it just waits
-for real. This is what lets an owner act the instant one branch is good enough ("Metreon
-found good seats — book it, kill the others still searching") instead of sitting blocked
-until every worker checks in.
+reply was disallowed, a handful of these back-to-back turns — seconds of real time, not the
+minutes a real booking-engine flow needs — was enough to talk the model into judging tabs
+stuck and killing them mid-flight. Now it just waits for real. This is what lets an owner
+act the instant one branch is good enough ("Metreon found good seats — book it, kill the
+others still searching") instead of sitting blocked until every tab checks in.
 
-Ending a task's own children only happens when the task itself genuinely ends (real
-completion, or `kill_task` on it) — never as a side effect of it merely checking in. A
-worker mid-form-fill isn't collateral damage just because its owner reported a milestone.
+Ending a thread's own tabs only happens when the thread itself genuinely ends (real
+completion, or `kill_thread` on it) — never as a side effect of it merely checking in. A
+tab mid-form-fill isn't collateral damage just because its owner reported a milestone.
 
 ## Pending items — one flat list per user, not a queue
 `pendingItems` (`agent.js`): every user's array of `{taskId, kind, text, resolve,
 needsResolution, mentioned}`. Kinds: `ask_user`, `confirm_action`, `checkpoint` (a bare-reply
 pause), `wallet_pending` (a `load_saved_card`/`ask_user_login` call waiting on
-`unlock_wallet`), and `self_ask` (the main agent's own `flag_question`, no real task behind
-it). Only the single oldest not-yet-shown item is ever visible in a given turn — everything
+`unlock_wallet`), and `self_ask` (the main agent's own `flag_question`, no thread behind it).
+Only the single oldest not-yet-shown item is ever visible in a given turn — everything
 behind it stays genuinely invisible until its own turn, rather than piling several asks into
-one reply. An item leaves the list when `tell_task`/`kill_task`/`unlock_wallet` resolves it;
-`self_ask` clears itself unconditionally on the next reactive turn instead.
+one reply. This is what keeps the design proactive without ever asking the user five things
+from five different threads at once. An item leaves the list when
+`tell_thread`/`kill_thread`/`unlock_wallet` resolves it; `self_ask` clears itself
+unconditionally on the next reactive turn instead.
 
 **Missed-tool-call check** (`checkMissedToolCall`): catches the model acknowledging an item
 out loud but never calling the tool that actually clears it — the failure mode that silently
@@ -107,13 +110,13 @@ internal bookkeeping, not something meant to reach dialogue.
 **Proactive surfacing** (`maybeSurfaceNow`): fires the moment a fresh item is queued, but
 only actually speaks if the client's last ping said it's genuinely idle, nothing else is
 already unresolved (one thing at a time), and the user isn't in do-not-disturb. Before
-`tell_task`-ing a relayed question, the main agent checks whether the conversation already
+`tell_thread`-ing a relayed question, the main agent checks whether the conversation already
 answers it (the user said it earlier, or answered the same thing for a sibling task) and
 relays that instead of asking twice — covers "three parallel job applications all want
 salary expectations," answer once, forward to the rest.
 
 ## Logging
-`tasks.log` is every task/worker's own turn-by-turn detail (one line per completion: timing,
+`tasks.log` is every task/tab's own turn-by-turn detail (one line per completion: timing,
 reasoning, every tool call + result), tagged by taskId. `diag.log` is the main agent only —
 `main_agent_turn` (same shape) plus `main_agent_pending_context` (the literal pending-items
 text the model was actually shown that turn, so "did it really see this" is never a guess).
@@ -136,7 +139,7 @@ values via real keystrokes in one call — the value never becomes a string the 
 read, and the field is redacted in every later snapshot; returns a per-field ok/error rather
 than failing the whole call on one miss.
 
-Two sub-agent-only tools: `search` (see below) and `spawn_parallel` (see Architecture above).
+Two sub-agent-only tools: `search` (see below) and `spawn_tabs` (see Architecture above).
 File tools (`list_files`/`upload_file`/`shell`) are covered in File workspace below.
 
 Redaction is plaintext-match, not ref-based: `redactSnapshot` scans for literal occurrences
@@ -233,7 +236,7 @@ path metadata — a blanket path-level deny broke Java's classloader) and all wr
 `search({query, numResults})` — web results (title, url, snippet) straight into context, so
 the model skips driving a search-engine page. Pluggable behind `SEARCH_PROVIDER` (default
 `"exa"`, needs `EXA_API_KEY` — missing key returns a routable error, not a crash). Available
-to tasks and workers, not the main agent.
+to tasks and tabs, not the main agent.
 
 ## Local vs. production browser (`resolvePage` in `tools.js`)
 Three paths, tried in this order:
@@ -331,9 +334,9 @@ on a slower ARM target).
 - Login/identity secrets stay on the `WALLET_MASTER_KEY` model by design (see Wallet above)
   — not a gap to close, a deliberate scope boundary for unattended access.
 - `checkpoint`-kind pending items go through the same missed-tool-call check as real
-  questions — an owner legitimately waiting on a worker could in principle get checked as if
+  questions — an owner legitimately waiting on a tab could in principle get checked as if
   it forgot something; excluding that kind is deferred, not built.
 - No real sandbox on Linux (Railway) for the `shell` tool beyond cwd + stripped env.
-- Parallel workers interleave terminal output, so a CLI question mid-run is hard to answer
+- Parallel tabs interleave terminal output, so a CLI question mid-run is hard to answer
   (only matters for the direct-CLI dev path, not the phone/server path).
 - Not re-verified live against a real SSO flow recently.

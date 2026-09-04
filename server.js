@@ -6,7 +6,7 @@
 //                        client-initiated { type: "user_message", text, history } every client
 //                        (ui/src's native apps, ui/conversation) sends for every directed utterance —
 //                        the main agent (agent.js's mainAgentTurn) decides itself whether to just
-//                        reply or delegate to a background task via its one tool, run_task; a task's
+//                        reply or delegate to a background task via its one tool, run_thread; a task's
 //                        own questions/completion come back independently, tagged by taskId, once
 //                        they actually happen — see project.md. The session token in the query string
 //                        is what
@@ -53,7 +53,7 @@ function diagLog(line) {
 setLogSink(diagLog); // agent.js's main_agent_turn/maybe_surface_now_* lines land in diag.log — see setLogSink's own comment
 
 // A background task's own step-by-step internals (browsing tool calls, credential results,
-// spawn_parallel workers) — separate file, separate sink, so debugging the main conversational
+// spawn_tabs tabs) — separate file, separate sink, so debugging the main conversational
 // agent (diag.log) never means scrolling past however many dozens of lines one task's login flow
 // generated. Confirmed directly as a real debugging problem, by request.
 function taskDiagLog(line) {
@@ -418,7 +418,7 @@ httpServer.on("upgrade", (req, socket, head) => {
 // The one conversational entry point now: any client (ui/src's native apps, ui/conversation) sends
 // plain client-initiated "user_message" for every judged, directed utterance — handled below by the
 // main agent (agent.js's mainAgentTurn), which decides itself whether to just reply or delegate to a
-// background task (run_task -> agent.js's spawnTask -> the sub-agent, runTask). This replaces the
+// background task (run_thread -> agent.js's spawnTask -> the sub-agent, runTask). This replaces the
 // old "start_task" protocol, which dispatched straight into runTask and blocked the whole pipeline
 // on it until it finished — see project.md for why that no longer holds once tasks can run
 // concurrently with ordinary conversation. Reply comes back once, directly on this socket, as

@@ -4,7 +4,7 @@
 //
 // Multi-turn scenarios: call run() more than once with the SAME userId and DON'T pass `pending`/
 // `running` again on the follow-up call — state (including `mentioned` flags and whatever
-// tell_task/finish_task mutated) persists naturally between calls, exactly like production, since
+// tell_thread/finish_task mutated) persists naturally between calls, exactly like production, since
 // describePendingItems mutates the real objects sitting in pendingItems.get(userId) in place.
 // Only pass `pending`/`running` again if you actually want to reset/replace the scenario.
 import { mainAgentTurn, runningTasks, pendingItems, setLogSink } from "./agent.js";

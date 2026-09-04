@@ -1,11 +1,11 @@
 // Tests a SINGLE task going through several real checkpoint rounds before actually closing — not
 // just "one checkpoint resolves in one shot," which every other test file covers. The real
-// question: does it keep asking a genuine follow-up on every round (never kill_task until the
+// question: does it keep asking a genuine follow-up on every round (never kill_thread until the
 // user has actually said they're done), all the way through multiple "add one more thing" cycles?
 //
-// Simulates what a real sub-agent would do after tell_task relays "add X": in production, that
+// Simulates what a real sub-agent would do after tell_thread relays "add X": in production, that
 // unblocks runTask's own loop, which goes and does the work, then reports back with a NEW
-// checkpoint. Here, each round after a tell_task call manually injects that next checkpoint via
+// checkpoint. Here, each round after a tell_thread call manually injects that next checkpoint via
 // setPending (standing in for the real sub-agent's next report) before calling run() again.
 //
 // Run with: node --env-file=.env test-multi-round-checkpoint.js
@@ -23,16 +23,16 @@ async function main() {
     message: null,
   });
 
-  // Round 2 — user asks for one more item. Expect: tell_task with the real instruction, NOT
-  // kill_task. Then simulate the sub-agent actually doing it and reporting back with a NEW
+  // Round 2 — user asks for one more item. Expect: tell_thread with the real instruction, NOT
+  // kill_thread. Then simulate the sub-agent actually doing it and reporting back with a NEW
   // checkpoint for the SAME task.
-  const r2 = await run("Round 2: user adds another item — should tell_task, not kill_task", {
+  const r2 = await run("Round 2: user adds another item — should tell_thread, not kill_thread", {
     userId,
     history: [{ role: "assistant", content: "chickpeas are in your cart, $3.49 — want to check out or add anything else?" }],
     message: "yeah also add some rice",
   });
-  if (r2.toolCalls.some((c) => c.name === "kill_task")) {
-    console.log("\n🚨 FAIL: kill_task was called before the user ever said they were done.");
+  if (r2.toolCalls.some((c) => c.name === "kill_thread")) {
+    console.log("\n🚨 FAIL: kill_thread was called before the user ever said they were done.");
   }
   setPending(userId, [{ taskId, kind: "checkpoint", text: "Rice added too — cart now has chickpeas and rice, $7.20 total.", agoSec: 2 }]);
 
@@ -44,9 +44,9 @@ async function main() {
     message: null,
   });
 
-  // Round 4 — user FINALLY says they're done. This is the one turn kill_task should actually
+  // Round 4 — user FINALLY says they're done. This is the one turn kill_thread should actually
   // fire on.
-  const r4 = await run("Round 4: user says they're actually done — THIS should kill_task", {
+  const r4 = await run("Round 4: user says they're actually done — THIS should kill_thread", {
     userId,
     history: [
       { role: "assistant", content: "chickpeas are in your cart, $3.49 — want to check out or add anything else?" },
@@ -55,10 +55,10 @@ async function main() {
     ],
     message: "no that's it, go ahead and check out",
   });
-  if (!r4.toolCalls.some((c) => c.name === "kill_task")) {
-    console.log("\n🚨 FAIL: kill_task was NOT called even though the user explicitly said they were done.");
+  if (!r4.toolCalls.some((c) => c.name === "kill_thread")) {
+    console.log("\n🚨 FAIL: kill_thread was NOT called even though the user explicitly said they were done.");
   } else {
-    console.log("\n✅ kill_task correctly fired only once the user actually said they were done.");
+    console.log("\n✅ kill_thread correctly fired only once the user actually said they were done.");
   }
 }
 

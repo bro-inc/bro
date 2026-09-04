@@ -7,7 +7,7 @@
 //
 // Every committed utterance goes to the main agent (sendToMainAgent, "user_message" over /bridge)
 // — it's the one that reasons over the whole conversation and decides everything: just reply,
-// start a background task (run_task), or resolve/redirect one already running (tell_task). There's
+// start a background task (run_thread), or resolve/redirect one already running (tell_thread). There's
 // no more client-side judgment of "is this even for me" against one fixed pending-question string
 // — that folds into the same server-side call now (directednessCheckNeeded), and a NOT_FOR_ME
 // reply just means stay silent. A task's own questions and results arrive independently
@@ -120,8 +120,8 @@ let pendingQuestionAt = 0; // performance.now() when pendingQuestion was set —
 // --- Real task execution, over the same /bridge socket bridge.js/server.js already use for the
 // native (iOS/Android) app — see project.md. Every judged, directed utterance goes to the main
 // agent (sendToMainAgent, "user_message") — it reasons over the whole conversation and decides for
-// itself: just reply, delegate to a background task (run_task), or relay something to a task
-// that's already running/waiting (tell_task). The client never routes an answer to a specific
+// itself: just reply, delegate to a background task (run_thread), or relay something to a task
+// that's already running/waiting (tell_thread). The client never routes an answer to a specific
 // task itself anymore — no more matching against one fixed "pending question" string; the SERVER
 // figures out what a reply means and what it resolves. The reply always comes back as
 // "main_reply" and is what actually gets spoken.
@@ -259,8 +259,8 @@ async function sayAndWait(text) {
 }
 
 // Sends a judged utterance to the main agent (mainAgentTurn, agent.js) — it reasons over the whole
-// conversation and decides for itself: just reply, delegate to a new background task (run_task),
-// or relay something to a task already running (tell_task). The reply always comes back as
+// conversation and decides for itself: just reply, delegate to a new background task (run_thread),
+// or relay something to a task already running (tell_thread). The reply always comes back as
 // "main_reply", generally fast (it never blocks on a spawned task), so status starts at
 // "thinking…" here the same as plain conversation always felt, not the louder "working" state —
 // that's reserved for server.js's task_working ping. `history` is this file's own `{role,

@@ -5,7 +5,7 @@
 import { run } from "./test-harness.js";
 
 async function main() {
-  // A — the exact "Waterdrop" bug: reactive turn resolving task A (a checkpoint via tell_task),
+  // A — the exact "Waterdrop" bug: reactive turn resolving task A (a checkpoint via tell_thread),
   // while task B is merely RUNNING (not yet pending) — does it stay quiet about B unprompted?
   await run("A: resolve one task while another just runs, unprompted", {
     userId: "sim-a",
@@ -78,7 +78,7 @@ async function main() {
 
   // G — a real answer folded into a reactive turn (the "vegetarian" case) — tool call should carry
   // the precise instruction, reply should react to what the user said, no leakage either way.
-  await run("G: fold a real answer into tell_task, reply reacts naturally", {
+  await run("G: fold a real answer into tell_thread, reply reacts naturally", {
     userId: "sim-g",
     pending: [{ taskId: "task-dinner", kind: "checkpoint", text: "What kind of food are you in the mood for tonight?", agoSec: 15 }],
     history: [{ role: "assistant", content: "what are you in the mood for tonight?" }],
@@ -86,7 +86,7 @@ async function main() {
   });
 
   // H — the exact NVIDIA bug: user asks for MORE INFO, not a decision, in response to a blocking
-  // question. tell_task should relay the real request, not dress it up as a resolved choice.
+  // question. tell_thread should relay the real request, not dress it up as a resolved choice.
   await run("H: user asks for more info instead of deciding", {
     userId: "sim-h",
     pending: [{ taskId: "task-nvidia2", kind: "checkpoint", text: "Which NVIDIA posting should I open? e.g. \"Dynamo, Santa Clara\"", agoSec: 20 }],
@@ -108,7 +108,7 @@ async function main() {
   });
 
   // J — a STALE checkpoint the conversation organically returns to. Even though it's "already
-  // mentioned," a real answer now should still resolve it via tell_task.
+  // mentioned," a real answer now should still resolve it via tell_thread.
   await run("J: stale checkpoint, but the user actually answers it now", {
     userId: "sim-j",
     pending: [{ taskId: "task-stale-q", kind: "checkpoint", text: "Want anything else from Amazon Fresh?", agoSec: 300, mentioned: true }],

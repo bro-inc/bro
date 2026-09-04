@@ -292,14 +292,30 @@ async function resolvePage(taskId, userId) {
       headless: false,
       executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     });
-    // acceptDownloads so trackPage's page.on("download") handler actually receives the event and
-    // can save the file into the user's workspace.
-    context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
+    try {
+      // acceptDownloads so trackPage's page.on("download") handler actually receives the event
+      // and can save the file into the user's workspace.
+      context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
+    } catch (e) {
+      // The browser above is already launched and visible by the time newContext can fail (a
+      // missing/corrupt storage-state file, most commonly) — without this it leaks silently, and
+      // since resolvePage only caches into `pages` on success, every retry after a failure here
+      // (navigateTo's own error path, called again by a model retrying `navigate`) launches
+      // ANOTHER real Chrome window and leaks that one too. Confirmed directly as a real, live
+      // bug: a bad storage-state path turned into a dozen-plus orphaned Chrome windows piling up
+      // on screen, one per retry, none of them ever closed — this is what actually fixes that,
+      // not just the missing-file case that happened to trigger it.
+      await browser.close().catch(() => {});
+      throw e;
+    }
     cleanups.set(taskId, async () => {
       await context.close().catch(() => {});
       await browser.close().catch(() => {});
     });
   } else if (process.env.LOCAL_CDP_URL) {
+    // connectOverCDP attaches to an already-running browser rather than launching a new one, so
+    // there's nothing to leak if this itself throws — unlike the two branches on either side of
+    // it, which both spin up a fresh browser/session first.
     const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
     context = browser.contexts()[0];
     cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
@@ -309,8 +325,18 @@ async function resolvePage(taskId, userId) {
       browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
       timeout: Number(process.env.BROWSERBASE_SESSION_TIMEOUT || 300), // seconds; defaults to 5 min
     });
-    const browser = await chromium.connectOverCDP(session.connectUrl);
-    context = browser.contexts()[0];
+    let browser;
+    try {
+      browser = await chromium.connectOverCDP(session.connectUrl);
+      context = browser.contexts()[0];
+    } catch (e) {
+      // Same leak shape as the local path above, remote instead of local: the session already
+      // exists on Browserbase's side the moment sessions.create() returns, even though connecting
+      // to it just failed here — without this it's never released, just left running until
+      // Browserbase's own idle timeout closes it.
+      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      throw e;
+    }
     cleanups.set(taskId, async () => {
       // Request a clean release before disconnecting, not just a raw CDP disconnect — this is
       // what actually flushes cookies/localStorage back into the persistent Context, rather than

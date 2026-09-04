@@ -1183,8 +1183,11 @@ function buildFreshItemNudge(item) {
       `discarded); then, in your very next response, mention it naturally, in your own words, not a verbatim ` +
       `read-out: "${item.text}")`;
   }
-  return `(A background task needs this asked now: "${item.text}" — ask it now, naturally, in your own words, ` +
-    `not a verbatim read-out of the quoted text, as a normal part of the conversation.)`;
+  return `(A thread you own just reported back: "${item.text}" — this is just letting you know, not an ` +
+    `instruction to say anything right now. It's your call: bring it up in your own words if this is genuinely ` +
+    `worth telling the person about at this moment, resolve it yourself via tell_thread if you already have the ` +
+    `answer, or reply with nothing and no tool call if there's nothing worth saying yet — e.g. you're waiting ` +
+    `on sibling threads before you have a real answer to give.)`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every

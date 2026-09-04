@@ -88,6 +88,38 @@ compress into a reason.
   role-specific content (what you are, what you own, how you escalate) should read as
   different text for a different role.
 
+## Watch for hardcoded imperatives that override the model's own correct reasoning
+
+Not every behavioral bug is a missing principle in the system prompt — some are a literal
+command elsewhere in the code that fights whatever the model just correctly figured out.
+Found live: `buildFreshItemNudge` (the one-shot message injected the instant a pending item
+goes fresh) used to say "ask it now, naturally... as a normal part of the conversation" —
+unconditionally, every time, regardless of context. A real transcript showed the model
+reasoning correctly ("the user already said to wait for all three before deciding") and
+then asking anyway, because the nudge that runs right after that reasoning is a bare
+imperative with no room for the judgment it just exercised. Grounding the system prompt
+doesn't help if a downstream string still says "do X now" unconditionally — when a
+reported behavior looks like bad judgment, grep for the literal text that got injected
+into that turn (`grep`-able event names like `main_agent_pending_context`/`main_agent_turn`
+in `diag.log`) before assuming the fix is a prompt-philosophy one; it might be a one-line
+command that needs softening into "use your judgment" instead.
+
+## Don't mistake a legitimate choice for the bug
+
+Caught and corrected live in the same session: a real case showed the model handling
+"compare 3 flight sites" as 3 independent `run_thread` calls instead of 1 thread fanning
+out via its own `spawn_tabs`. First instinct was to prescribe the "right" shape in
+`run_thread`'s description (converges on one outcome → one thread; truly independent →
+several threads). That was overreach, caught by the user: running 3 separate threads is a
+legitimate choice the model is entitled to make — it isn't the bug, and prescribing which
+shape is "correct" for which job is exactly the rule-adding this skill exists to avoid.
+The actual bug was narrower and real: whichever shape it picked, a hardcoded nudge forced
+it to announce every individual result the instant it arrived, with no room to hold
+several results together into one answer. Fix the real bug at the actual mechanism (see
+above); don't also relitigate a design choice nobody asked to have relitigated. When a
+live bug review turns up something that looks wrong but is actually just a choice you
+personally wouldn't have made, that's a signal to ask, not to fix.
+
 ## Process notes
 
 - `node --check <file>` after every edit — these prompts are long JS string literals,
@@ -96,3 +128,7 @@ compress into a reason.
   effect — don't need an exact tokenizer count to tell the user "cut roughly in half."
 - These prompts get resent on every LLM turn a thread/tab makes — a bloated prompt's cost
   compounds with turn count, not just once. Worth mentioning when reporting a trim.
+- When a user reports a live behavioral bug, read `diag.log`/`tasks.log` for the actual
+  `reasoning`/`toolCalls` from that session before proposing a fix — the model's own
+  recorded reasoning often names the exact tension that caused the bug (see both examples
+  above), which is faster and more reliable than guessing from the symptom alone.

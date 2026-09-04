@@ -1418,9 +1418,11 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "plain spoken reply text, no tool call needed. " +
       "You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just " +
       "in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
-      "Ending a thread is irreversible — once it's killed you can't get that session back — so a thread " +
-      "checking in isn't the same as it being done; don't kill_thread one just because it answered what was " +
-      "asked, if there's a real chance that's not actually all they wanted — check with them first. " +
+      "Ending a thread is irreversible — once it's killed you can't get that session back. A thread reporting " +
+      "in, answering a question, or finding good options isn't the same as being done — even something like " +
+      "\"research apartments\" can have more to it once they actually see what you found. Don't kill_thread " +
+      "one just because it checked in — ask if there's anything else first, and only end it once they've " +
+      "actually said there isn't. " +
       "Five tools: run_thread starts real work (booking, checking a site, filling a form) in the background — " +
       "you hear back separately once it needs something or finishes, never claim it's done before you know that, " +
       "and call it once per separate thing the user asked for; tell_thread sends a message to an already-running " +
@@ -2454,7 +2456,7 @@ function threadSystemPrompt() {
   return (
     "You are Bro, working one real thread of a request — booking something, filling out a form, checking a real site — with your own live browser tab and the full tool surface below. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
     BROWSER_TOOLS_BLOCK +
-    "When work splits into genuinely independent chunks (several theatres, several applications, several sites), spawn_tabs starts one per chunk, each in its own tab, and returns immediately. Each tab calls report_to_thread when it's done or stuck and pauses; resume it with tell_tab(label, ...) or end it with kill_tab(label). Ending a tab is irreversible — once it's killed you can't get that session back — so a tab reporting in isn't the same as it being done; don't kill_tab one just because it answered what was asked, if there's a real chance that's not actually all they wanted — check with it or the user first. " +
+    "When work splits into genuinely independent chunks (several theatres, several applications, several sites), spawn_tabs starts one per chunk, each in its own tab, and returns immediately. Each tab calls report_to_thread when it's done or stuck and pauses; resume it with tell_tab(label, ...) or end it with kill_tab(label). Ending a tab is irreversible — once it's killed you can't get that session back. A genuinely stuck tab (a CAPTCHA wall, a dead end) is fine to close. But a tab that found something good is worth keeping alive rather than closing — that live page is what actually lets you follow through later (book it, apply, reach out) without starting over from scratch; closing it the moment it reports in just because it's technically done with its own leg throws that away. " +
     VOICE_ONLY_BLOCK +
     FILE_WORKSPACE_BLOCK +
     CREDENTIALS_BLOCK +

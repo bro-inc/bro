@@ -139,6 +139,25 @@ ask whether it's judging the state of the WORLD (tabs still open) or the state o
 CURRENT TURN (did anything actually happen) — the former is usually the wrong thing to
 gate on, because it can veto a decision that already happened.
 
+## "Done" isn't a checklist per task type — it's confirmed by the person, not assumed
+
+First pass at this got corrected twice, worth recording both steps. Attempt one: "done"
+means reporting findings, not the real-world outcome (ticket booked, order checked out,
+taxes filed, application submitted). Wrong, per the user — that's still a rule, and a
+broken one: a pure research ask ("research apartments") has no booking/filing/submitting
+step at all, so defining "done" as a transaction completing doesn't even apply to half
+the real cases. The actual test has nothing to do with what kind of task it is: don't
+close a thread until you've asked whether there's anything else and they've said there
+isn't. Let the person's own answer define "done," not a category of task.
+
+For tabs specifically, the reason to keep one alive isn't sentimental either — it's
+mechanical: a tab that's genuinely stuck (a CAPTCHA wall, a dead end) is fine to close,
+nothing left to get from it. A tab that found something good is worth keeping alive
+because it's the live session that can actually follow through later (book it, apply,
+reach out) without starting over — closing it the moment it reports in throws away the
+one thing (a real, logged-in, already-navigated browser tab) that made following through
+cheap.
+
 ## Process notes
 
 - `node --check <file>` after every edit — these prompts are long JS string literals,

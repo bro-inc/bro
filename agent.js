@@ -704,6 +704,32 @@ function drainWorkerReports(parentTaskId) {
   return r;
 }
 
+// taskId -> resolve fn, set ONLY while a task's own loop (runTask, depth 0) is genuinely parked
+// waiting on its own workers with nothing new to react to — see waitForTaskWake/wakeTask, and the
+// bare-reply branch in runTask that's the only thing that ever calls waitForTaskWake. Confirmed
+// directly as a real, live bug, by request: without this, a task with workers still running got
+// its own LLM called again immediately on every turn regardless of whether anything had actually
+// changed (runTask's own loop never blocked on workers at all — see hasOutstandingWorkers' call
+// site). A bare "nothing to do yet" reply was disallowed (the harness explicitly nudges "don't
+// just go quiet"), so the model was structurally forced to say SOMETHING new every turn while
+// truly nothing had happened — and a handful of these fired back-to-back (bounded only by LLM
+// latency, seconds, not the minutes a real booking-engine flow needs), which is what actually
+// manufactured "these workers seem stuck/erroring" well before any worker could have realistically
+// finished, and led directly to killing tabs mid-flight that a later step (e.g. booking) might
+// have needed. Now the task's loop genuinely waits — no LLM call, no nudge — until something real
+// happens: a worker reports (wakeTask called from reportToParent and from the worker's own
+// uncaught-stop path in runTask's finally), a mid-task message arrives (sendToTaskInbox), or the
+// task itself gets killed (killTask/resolveKillTask). Only ever one waiter per taskId — a task has
+// exactly one loop, so nothing else should be waiting concurrently.
+const taskWaiters = new Map();
+function waitForTaskWake(taskId) {
+  return new Promise((resolve) => { taskWaiters.set(taskId, resolve); });
+}
+function wakeTask(taskId) {
+  const r = taskWaiters.get(taskId);
+  if (r) { taskWaiters.delete(taskId); r(); }
+}
+
 // A worker calls this from resolveReportToOwner (depth > 0): queue the report for the parent,
 // mark the worker paused, and block until the parent resumes it (tell_worker -> a string) or ends
 // it (kill_task / parent-task-end -> { __finish: true }).
@@ -713,6 +739,7 @@ function reportToParent(childId, summary) {
   const label = w?.label ?? taskLabels.get(childId) ?? "worker";
   if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
   workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
+  wakeTask(parentTaskId); // a real event just happened — if the parent's loop is genuinely parked, this is what ends the wait
   return new Promise((resolve) => {
     if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
   });
@@ -820,6 +847,7 @@ const taskInboxes = new Map(); // taskId -> string[]
 function sendToTaskInbox(taskId, message) {
   if (!taskInboxes.has(taskId)) taskInboxes.set(taskId, []);
   taskInboxes.get(taskId).push(message);
+  wakeTask(taskId); // a real event just happened — see wakeTask's own comment
 }
 
 // Called once per runTask loop iteration, before the next model call — see runTask below.
@@ -877,32 +905,11 @@ const dndUsers = new Set(); // userId currently in do-not-disturb — set by the
 // — either the person replied, or their own giveup timer ran out — never on a blind clock.
 const clientIdle = new Set(); // userId currently believed idle, per its own last ping
 
-// userId -> true while a REAL reactive mainAgentTurn call (a genuine answer from the user, text
-// or voice) is actually being processed — see mainAgentTurn's wrapper, just above its real
-// implementation, for where this gets set/cleared. checkStuckItems consults this so its
-// reminder can never fire into a race against an answer that's already on its way in.
-const liveTurnInFlight = new Set();
-
-// userId -> ms timestamp of the last time they were caught actually mid-input — either Deepgram
-// transcribing real words (not silence/noise, see the dgWs handler in server.js) or a debounced
-// "still typing" ping from the chat box (BroBackgroundService.sendTypingFromJs, over the native
-// bridge socket — see BroBackgroundPlugin.kt's `typing` method). A second, narrower signal than
-// liveTurnInFlight: that only covers the time AFTER a finished message has been dispatched; this
-// covers the time WHILE they're still composing it, voice or text, before it's even been
-// finalized and sent. Without it, the 90s reminder could fire (and get spoken over TTS, or land
-// as a stray reply while a draft is still being typed) at the exact moment someone's still
-// mid-answer on the very question it's about to re-ask.
-const lastUserActivityAt = new Map();
-const RECENT_ACTIVITY_MS = 5_000;
-
-export function markUserActivity(userId) {
-  lastUserActivityAt.set(userId, Date.now());
-}
-
-function recentlyActive(userId) {
-  const t = lastUserActivityAt.get(userId);
-  return t != null && Date.now() - t < RECENT_ACTIVITY_MS;
-}
+// No longer consumed internally — the stuck-item watchdog this fed (checkStuckItems/
+// liveTurnInFlight/recentlyActive) is gone; see mainAgentTurn's own comment for what replaced it.
+// Kept as a no-op export so server.js's existing "typing"/STT-activity call sites don't need to
+// change.
+export function markUserActivity() {}
 
 export function setClientIdle(userId) {
   log("client_idle_received", { userId }); // real receipt, not just the flag flipping — see maybeSurfaceNow's own logging for what happens next
@@ -1073,6 +1080,7 @@ function killTask(userId, taskId) {
     item.resolve({ __finish: true });
   }
   workerKilled.add(taskId); // no-op if it's not actually running right now — just a flag, checked once
+  wakeTask(taskId); // if this task's own loop is genuinely parked waiting on ITS workers (waitForTaskWake), unblock it so the workerKilled check at the top of its loop is actually reached
   closePage(taskId).catch(() => {}); // best-effort; already tolerant of being called on an already-closed/nonexistent page
   return { status: "killed" };
 }
@@ -1119,13 +1127,10 @@ function enqueueVoiceItem(userId, item) {
 function describePendingItems(items) {
   if (!items.length) return null;
   const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
-  // mentionedAt stamps the moment this became "the model's problem to resolve" — checkStuckItems
-  // (see its own comment) uses it to catch exactly the failure mode that motivated it: the model
-  // spoke an item's answer/acknowledgment but never actually called tell_task/kill_task/
-  // unlock_wallet, silently wedging hasActiveUnresolvedAsk shut for this user forever. Confirmed
-  // directly as a real, live bug, not a hypothetical — a checkpoint got a spoken "okay, three it
-  // is" reply with zero tool calls, and every proactive surface for that user died silently from
-  // that point on, with nothing anywhere pointing at why.
+  // mentionedAt stamps the moment this became "the model's problem to resolve" — background-
+  // checked (see mainAgentTurn's own comment) so the model speaking an item's answer/acknowledgment
+  // but never actually calling tell_task/kill_task/unlock_wallet can't silently wedge
+  // hasActiveUnresolvedAsk shut for this user forever the way it once did.
   if (freshAll.length) { freshAll[0].mentioned = true; freshAll[0].mentionedAt = Date.now(); } // this turn's one nudge-worthy item, if any
   // Anything still unmentioned past that (a second, third... fresh item queued behind it) stays
   // genuinely invisible here — not shown, not marked — so it gets its own real turn later instead
@@ -1135,16 +1140,8 @@ function describePendingItems(items) {
   if (!visible.length) return null;
 
   const lines = visible.map((item) => {
-    // checkStuckItems (see its own comment) sets `reminded` once it's had to nudge this item —
-    // same pending-items flow either way, just a stronger line once it's actually overdue, so the
-    // model can't mistake "still waiting" for "nothing to worry about yet."
-    const overdue = item.reminded
-      ? " [REMINDER — you already said something about this and it's STILL unresolved: if you already " +
-        "have their answer, you just forgot to actually call the tool — do it now, then reply with " +
-        "nothing; if they truly haven't answered, ask again, out loud, right now.]"
-      : "";
     if (item.kind === "wallet_pending") {
-      return `- task ${item.taskId} ${item.text}${overdue} — still hasn't reached their phone; call ` +
+      return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
         `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment — that's the ` +
         `thing that actually sends it. Call it bare; say something about it out loud in your NEXT response ` +
         `instead (content in this same response as the call is never spoken).`;
@@ -1152,9 +1149,9 @@ function describePendingItems(items) {
     if (item.kind === "self_ask") {
       // No taskId, no tell_task/kill_task — this isn't task-originated, see flagQuestion's own
       // comment. It clears itself the moment a real reactive turn happens; nothing to call here.
-      return `- you asked: "${item.text}"${overdue} — still waiting on their answer.`;
+      return `- you asked: "${item.text}" — still waiting on their answer.`;
     }
-    return `- task ${item.taskId}: "${item.text}"${overdue} — call tell_task/kill_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
+    return `- task ${item.taskId}: "${item.text}" — call tell_task/kill_task(${JSON.stringify(item.taskId)}, ...) once resolved.`;
   });
   return `Pending, for your own context — resolve once you actually know the answer:\n${lines.join("\n")}`;
 }
@@ -1233,71 +1230,6 @@ async function maybeSurfaceNow(userId) {
   }
 }
 
-// Watches for exactly the failure mode that motivated it, confirmed live: the model spoke an
-// item's resolution out loud (acknowledged the user's answer, asked its own question) but never
-// actually called the tool that clears it (tell_task/kill_task/unlock_wallet) — leaving
-// hasActiveUnresolvedAsk permanently true for that user, silently killing every future proactive
-// surface with nothing anywhere pointing at why. Confirmed directly: a checkpoint got a spoken
-// "okay, three it is" reply with zero tool calls, and three separate background tasks' real
-// questions sat unheard for the rest of the session as a result. Rather than trust the model to
-// remember every single time, this gives it a scheduled second chance: STUCK_REMINDER_MS after an
-// item was last mentioned with no resolution, force an extra turn. The model either (a) already
-// has the user's answer and just forgot the tool call — calls it now, replies with nothing — or
-// (b) the user genuinely never answered — asks again, out loud. Either way the deadlock breaks;
-// this is a recovery path, not a substitute for calling tools promptly the first time.
-//
-// 30s was tried first and confirmed directly, live, to be actively wrong: a real multi-part
-// question ("US-only or also international? Which of these 28 are actually SWE roles? Anything
-// missing from your resume?") routinely takes a person well over 30s to actually answer — the
-// reminder kept firing mid-thought, before the answer even arrived, and the injected nudge text
-// (a one-off message bolted onto whatever else was pending) sometimes got spoken back AFTER the
-// real answer had already landed, reading as the assistant ignoring what was just said and
-// re-litigating stale, sometimes contradictory questions in the same breath. 90s gives a real
-// multi-part answer room to actually happen first; liveTurnInFlight/recentlyActive below close
-// the race that made stale reminders cross with live answers; and reusing describePendingItems'
-// own per-item line (via `reminded`, a `[REMINDER]` tag on the SAME pending-items text, not a
-// separate injected message) keeps this one consistent, single flow instead of a second parallel
-// channel for "things the model might see."
-const STUCK_REMINDER_MS = 90_000;
-
-async function remindStuckItem(userId, stuck) {
-  stuck.reminded = true; // describePendingItems renders the stronger [REMINDER] line for this from here on
-  log("stuck_item_reminder_firing", { userId, taskId: stuck.taskId, kind: stuck.kind, elapsedS: Math.round((Date.now() - stuck.mentionedAt) / 1000) });
-  // message: null — same call shape as maybeSurfaceNow. The item's own [REMINDER]-tagged line
-  // (already flipped above) is what carries the urgency into this turn, not a bespoke message.
-  const { reply, taskIds } = await mainAgentTurn(userId, [], null);
-  log("stuck_item_reminder_result", { userId, reply, taskIds });
-  // Empty/whitespace reply is the expected shape of "I just fixed my own bookkeeping, nothing to
-  // say out loud" (case a above) — don't push a blank utterance down to the client for that.
-  if (reply && reply.trim()) notify(userId, "main_reply", { reply, taskIds, proactive: true });
-}
-
-async function checkStuckItems() {
-  const now = Date.now();
-  for (const [userId, items] of pendingItems) {
-    if (dndUsers.has(userId)) continue;
-    if (!clientIdle.has(userId)) continue; // same discipline as maybeSurfaceNow — don't barge into a live exchange
-    if (liveTurnInFlight.has(userId)) continue; // a real answer is being processed RIGHT NOW — never race it
-    if (recentlyActive(userId)) continue; // they're still mid-input (speaking or typing), before it's even been dispatched
-    const stuck = items.find((i) =>
-      i.mentioned && i.needsResolution && i.mentionedAt &&
-      now - i.mentionedAt >= STUCK_REMINDER_MS &&
-      (!i.lastReminderAt || now - i.lastReminderAt >= STUCK_REMINDER_MS)
-    );
-    if (!stuck) continue;
-    stuck.lastReminderAt = now; // set synchronously, before the async call below, so a tick that
-    // fires while this one's still in flight can't pick the same item again
-    clientIdle.delete(userId); // consumed — same as maybeSurfaceNow
-    remindStuckItem(userId, stuck).catch((e) => {
-      log("stuck_item_reminder_error", { userId, taskId: stuck.taskId, error: String(e?.stack ?? e) });
-    });
-  }
-}
-
-// unref so this periodic check never keeps a process alive on its own — matters for short-lived
-// scripts that merely import this module (the test-*.js files), not just the long-running server.
-setInterval(() => void checkStuckItems(), 10_000).unref?.();
-
 // The one place `tell_task` (the main agent's tool, see below) actually lands. If a pending item
 // for this task_id exists, this IS its resolution — unblocks whatever's awaiting the promise
 // (resolveAskUser/resolveRequestConfirmation above) and removes it from the pending list. If no
@@ -1337,7 +1269,7 @@ function flagQuestion(userId, question) {
     kind: "self_ask",
     text: question,
     askedAt: Date.now(),
-    mentionedAt: Date.now(), // see describePendingItems' own comment — checkStuckItems watches this
+    mentionedAt: Date.now(), // see describePendingItems' own comment
     resolve: null,
     needsResolution: true,
     mentioned: true,
@@ -1480,24 +1412,10 @@ const MAIN_AGENT_TOOLS = [
 // had. The one residual risk this doesn't cover: the response arriving and tool dispatch already
 // starting in the same tick the abort was meant to land in (a real, if narrow, race) — see
 // runningTasks below, which is what makes THAT case cheap to recover from instead of silent.
-// Thin wrapper around the real implementation below — its only job is marking liveTurnInFlight
-// for the duration of a REAL reactive call (message truthy), so checkStuckItems (see its own
-// comment) can tell "a genuine answer from the user is being processed right now" apart from
-// "nothing's happening, this user is actually stuck" and never fire into that race. Proactive
-// calls (message null — maybeSurfaceNow, checkStuckItems' own reminder turns) skip the marker
-// entirely; they're not what needs protecting against, and marking them too would make a
-// reminder turn block a second, immediately-following one from ever running.
-export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal) {
-  if (!message) return mainAgentTurnInner(userId, history, message, directednessCheckNeeded, signal);
-  liveTurnInFlight.add(userId);
-  try {
-    return await mainAgentTurnInner(userId, history, message, directednessCheckNeeded, signal);
-  } finally {
-    liveTurnInFlight.delete(userId);
-  }
-}
-
-async function mainAgentTurnInner(userId, history, message, directednessCheckNeeded = false, signal) {
+// `_selfCheck`: internal only, never passed by a real caller — set exclusively by
+// checkMissedToolCall's own call to itself (see its comment, just below this function) so that a
+// self-check turn can never chain into re-checking itself.
+export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false) {
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -1679,6 +1597,7 @@ async function mainAgentTurnInner(userId, history, message, directednessCheckNee
 
   const taskIds = [];
   let reply = null;
+  let anyToolCalled = false; // set true the instant any real completion in this call makes a tool call — see checkMissedToolCall below
   // Bounded small — this only has 4 tools total (run_task/tell_task/kill_task/unlock_wallet)
   // and every real turn ends the moment a completion comes back with no tool calls at all (see
   // below), so in practice this is 1 round when nothing needs doing, 2 when one tool call does.
@@ -1707,6 +1626,7 @@ async function mainAgentTurnInner(userId, history, message, directednessCheckNee
     // of the OpenAI schema) — logged in full (not the usual 500-char cap) since this is the only
     // place that shows what the model was actually thinking before deciding (not) to call a tool.
     const toolCalls = [];
+    if (msg.tool_calls?.length) anyToolCalled = true;
     for (const call of msg.tool_calls ?? []) {
       let args;
       try { args = JSON.parse(call.function.arguments); } catch { args = {}; }
@@ -1775,7 +1695,67 @@ async function mainAgentTurnInner(userId, history, message, directednessCheckNee
   // (e.g. runTask's own "(the user just said, mid-task): ..." lines).
   mainAgentHistory.set(userId, trimMainAgentHistory(messages.slice(1)));
 
+  // Fire-and-forget, not awaited — this turn's own reply above is already final and goes out
+  // regardless. See checkMissedToolCall's own comment for what this catches and why it replaced
+  // the old timer-based watchdog (checkStuckItems, deleted).
+  //
+  // `message` (a REAL reactive turn) is required here, not just `!anyToolCalled` — confirmed
+  // directly as a real, live bug: without this, the check also fired after a PROACTIVE turn (e.g.
+  // maybeSurfaceNow itself asking a fresh question, message === null) — the exact turn that just
+  // asked something, with zero elapsed time for a real answer to arrive. It fired in the same
+  // millisecond as the question itself, saw the item still unresolved (of course — nobody had
+  // replied yet), and spoke a confused "still waiting" line on top of its own question before the
+  // person could possibly have answered. This only ever makes sense as "did the user's last
+  // message answer something I forgot to act on" — which requires an actual user message to have
+  // just been processed.
+  if (!_selfCheck && message && !anyToolCalled && openItemPending) {
+    checkMissedToolCall(userId).catch((e) => log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) }));
+  }
+
   return { reply, taskIds, openItemPending };
+}
+
+// Real text, not null — pushed through the same `message` path a genuine user turn uses, so it
+// reads to the model as one more thing in the conversation to react to, same convention every
+// other injected instruction here already uses (buildFreshItemNudge's nudges, runTask's own
+// "(the user just said, mid-task): ..." lines) — no separate prompt-building path needed.
+const MISSED_TOOL_CALL_CHECK_PROMPT =
+  "(Self-check, not a real message from them: last turn you called no tools, but something above is still " +
+  "marked as needing resolution. If their last message actually did answer/resolve it and you just forgot " +
+  "to call the right tool — tell_task/kill_task/unlock_wallet — call it now, bare, with no reply text (it's " +
+  "silently discarded). If it genuinely hasn't been answered yet, reply with nothing; don't ask again here, " +
+  "that already happened on the real turn.)";
+
+// Replaces the old timer-based watchdog (checkStuckItems/remindStuckItem/STUCK_REMINDER_MS/
+// liveTurnInFlight/recentlyActive, all deleted) that used to catch exactly one failure mode,
+// confirmed live: the model speaks an item's acknowledgment/answer out loud but never actually
+// calls tell_task/kill_task/unlock_wallet, silently wedging hasActiveUnresolvedAsk shut for that
+// user forever, with nothing anywhere pointing at why. That version polled every 10s on a 90s
+// per-item clock, and needed its own race-avoidance machinery (liveTurnInFlight/recentlyActive) to
+// keep from firing into an answer that was already on its way in.
+//
+// This version needs none of that: it only ever runs once, immediately after the exact turn that
+// could have caused the problem — no clock to race, because there's no waiting involved at all.
+// mainAgentTurn already persisted this turn's real messages into mainAgentHistory before calling
+// this, so the check sees the exact same conversation the model just had, including whatever
+// answer it may have just gotten and failed to act on.
+// Never speaks — `reply` is logged for diagnostics only, never passed to notify(). Confirmed
+// directly as a real, live bug, by request: the prompt above already tells the model to "reply
+// with nothing" when there's genuinely nothing to fix, but nothing actually enforced that — a
+// confused completion could (and once did) produce real spoken-sounding content anyway, which
+// then went out over notify() as a genuine proactive reply, talking out loud about internal
+// bookkeeping that was never meant to reach dialogue at all. This check's only legitimate output
+// is a tool call (tell_task/kill_task/unlock_wallet) it forgot to make; anything it says in text
+// is never something the user is supposed to hear, so nothing here ever can be, regardless of
+// what the model actually produces.
+async function checkMissedToolCall(userId) {
+  log("missed_tool_call_check_firing", { userId });
+  try {
+    const { reply, taskIds } = await mainAgentTurn(userId, [], MISSED_TOOL_CALL_CHECK_PROMPT, false, undefined, true);
+    log("missed_tool_call_check_result", { userId, reply, taskIds });
+  } catch (e) {
+    log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) });
+  }
 }
 
 // grep is a guardrail, not a default tool: measured directly, with it always available the model
@@ -2162,9 +2142,11 @@ const tools = [
     function: {
       name: "report_to_owner",
       description:
-        "Call this once you're done with your task, or you're stuck and can't complete it. Reports to whoever's " +
-        "above you — the main agent, or your owner task agent if you're a spawn_parallel worker — and pauses. " +
-        "They'll decide what to do from there and tell you more if needed.",
+        "Call this once you're done with your task, or you're stuck and can't complete it — including something " +
+        "genuinely unrecoverable for you specifically (a CAPTCHA, a bot-detection wall, a site that won't load " +
+        "after real retries): say so plainly rather than quietly retrying the same thing until you run out of " +
+        "turns. Reports to whoever's above you — the main agent, or your owner task agent if you're a " +
+        "spawn_parallel worker — and pauses. They'll decide what to do from there and tell you more if needed.",
       parameters: {
         type: "object",
         properties: { summary: { type: "string" } },
@@ -2188,7 +2170,12 @@ const tools = [
         "kill_task(label) when that branch is truly done. If you've nothing to do but wait, just give a short " +
         "reply with no tool call — that parks you until the next worker reports. You can call spawn_parallel " +
         "again any time to add more workers. Workers can't themselves call spawn_parallel. A worker that needs " +
-        "the user (a missing detail, a login, a card) reaches the user directly — you don't handle that.",
+        "the user (a missing detail, a login, a card) reaches the user directly — you don't handle that. If a " +
+        "worker reports something genuinely unrecoverable for IT specifically — a CAPTCHA, a bot-detection wall, " +
+        "a site that just won't load after real retries — that's not a 'wait longer' situation: kill_task it, " +
+        "say plainly (to the person, in your own next check-in) that source was blocked and why, and keep going " +
+        "with whatever you've got from the others. Don't silently drop it and don't keep it open on the chance " +
+        "it recovers on its own.",
       parameters: {
         type: "object",
         properties: {
@@ -2616,6 +2603,17 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
+        // A depth-0 task with workers still outstanding gets a genuinely different response here —
+        // it actually waits (see waitForTaskWake's own comment for the bug this fixes) rather than
+        // being nudged into inventing something to say. Nothing NEW can legitimately happen for it
+        // except a worker reporting/dying, a mid-task message, or being killed — all three already
+        // call wakeTask — so there's nothing lost by not calling the LLM again until one of those
+        // actually occurs.
+        if (depth === 0 && hasOutstandingWorkers(taskId)) {
+          taskLog(taskId, "waiting_on_workers", { workers: workerRoster(taskId) });
+          await waitForTaskWake(taskId);
+          continue;
+        }
         // A bare reply no longer pauses on its own — see resolveReportToOwner's own comment for
         // why that implicit coupling was deleted. It just gets nudged toward an explicit choice:
         // check in (ask_user, or report_to_owner if this is a worker) if it's genuinely done or
@@ -2685,6 +2683,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       if (stopped === null && w) {
         if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
         workerReports.get(parentTaskId).push({ label: w.label, summary: "(this worker stopped without finishing — hit its turn limit or errored)" });
+        wakeTask(parentTaskId); // a real event just happened — see wakeTask's own comment
       }
       if (w) w.status = "done";
       workers.get(parentTaskId)?.delete(taskId);

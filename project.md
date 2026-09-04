@@ -63,11 +63,21 @@ owner — a worker can't invent a salary or approve a charge. Only the "is this 
 keeping alive" judgment is delegated to the owner; a worker's bare reply reports up to its
 owner task agent (`reportToParent`) and pauses there instead.
 
-**An owner doesn't wait for every worker before it can act.** The moment a worker reports,
-if the owner is currently parked with nothing else to do, that report resolves the owner's
-wait immediately — independent of whether the main agent has said anything. This is what
-lets an owner act the instant one branch is good enough ("Metreon found good seats — book it,
-kill the others still searching") instead of sitting blocked until every worker checks in.
+**An owner doesn't wait for every worker before it can act, but it does genuinely wait for
+at least one.** `runTask`'s own loop never calls the LLM again while an owner has workers
+still outstanding and nothing new to react to (`waitForTaskWake`/`wakeTask`, `agent.js`) —
+no polling, no timer. The moment any single worker reports back, dies without finishing, a
+mid-task message arrives, or the owner itself gets killed, that's what resolves the wait and
+triggers the next real turn — independent of whether every other worker has checked in. This
+replaced a real, confirmed bug: the loop used to call the LLM again immediately on every
+turn regardless of whether anything had changed, and since a bare "nothing to report yet"
+reply was disallowed (nudged into inventing something to say), a handful of these back-to-
+back turns — seconds of real time, not the minutes a real booking-engine flow needs — was
+enough to talk the model into judging workers "stuck" and killing their tabs mid-flight,
+discarding tabs a later step (e.g. actually booking) might have needed. Now it just waits
+for real. This is what lets an owner act the instant one branch is good enough ("Metreon
+found good seats — book it, kill the others still searching") instead of sitting blocked
+until every worker checks in.
 
 Ending a task's own children only happens when the task itself genuinely ends (real
 completion, or `kill_task` on it) — never as a side effect of it merely checking in. A
@@ -83,16 +93,16 @@ behind it stays genuinely invisible until its own turn, rather than piling sever
 one reply. An item leaves the list when `tell_task`/`kill_task`/`unlock_wallet` resolves it;
 `self_ask` clears itself unconditionally on the next reactive turn instead.
 
-**Reminder watchdog** (`checkStuckItems`): catches the model acknowledging an item out loud
-but never calling the tool that actually clears it — the failure mode that silently wedges
-every future proactive check-in shut, with nothing pointing at why. 90 seconds after an item
-was last shown with no resolution, it forces an extra turn (tagged `[REMINDER]` in the same
-pending-items text, not a separate message) so the model either calls the tool it forgot or
-asks again for real. Guarded against firing into a live answer: `liveTurnInFlight` (a real
-reply is being processed right now) and `recentlyActive` (still mid-speech or mid-typing, via
-Deepgram transcript content or a debounced native "still typing" ping). `checkpoint` items
-go through this watchdog too, for now — excluding them (an owner legitimately holding one
-open while it waits on a worker shouldn't read as "forgotten") is a known, deferred gap.
+**Missed-tool-call check** (`checkMissedToolCall`): catches the model acknowledging an item
+out loud but never calling the tool that actually clears it — the failure mode that silently
+wedges every future proactive check-in shut, with nothing pointing at why. No timer: it fires
+once, immediately after any REAL reactive turn (an actual message from the user) that called
+no tools while something is still unresolved — never after a proactive/self-check turn itself,
+since those have no user reply to have missed in the first place. Runs a bare follow-up turn
+against the same conversation, telling the model to call the tool now if the user's last
+message actually answered it, or do nothing if it genuinely didn't. Its own reply is never
+spoken — logged for diagnostics only, never passed to notify() — since anything it says is
+internal bookkeeping, not something meant to reach dialogue.
 
 **Proactive surfacing** (`maybeSurfaceNow`): fires the moment a fresh item is queued, but
 only actually speaks if the client's last ping said it's genuinely idle, nothing else is
@@ -266,8 +276,9 @@ The chat text box still lives in the WebView, but sends through the native layer
 second connection — two live sockets registered for the same user would silently steal
 replies from each other (`bridge.js`'s socket map is one slot per user, last connection
 wins). A debounced "still typing" ping (`BroBackground.typing()` →
-`BroBackgroundPlugin.typing` → `BroBackgroundService.sendTypingFromJs`) feeds the same
-reminder-watchdog activity signal real speech does.
+`BroBackgroundPlugin.typing` → `BroBackgroundService.sendTypingFromJs`) reaches `agent.js`'s
+`markUserActivity`, currently a no-op there (the watchdog it used to feed is gone — see
+Missed-tool-call check above) but kept as a call site in case that changes again.
 
 Sign-in: Google Sign-In (`@capawesome/capacitor-google-sign-in`) or a dev-only no-login path
 (`/auth/dev`, gated by `ALLOW_DEV_LOGIN=1` — never set in production) that issues a session
@@ -319,9 +330,9 @@ on a slower ARM target).
 - No mobile push+biometric flow for wallet approvals yet (terminal prompt stands in).
 - Login/identity secrets stay on the `WALLET_MASTER_KEY` model by design (see Wallet above)
   — not a gap to close, a deliberate scope boundary for unattended access.
-- `checkpoint`-kind pending items go through the same 90s reminder watchdog as real
-  questions — an owner legitimately waiting on a worker can get nudged as if it forgot
-  something; excluding that kind is deferred, not built.
+- `checkpoint`-kind pending items go through the same missed-tool-call check as real
+  questions — an owner legitimately waiting on a worker could in principle get checked as if
+  it forgot something; excluding that kind is deferred, not built.
 - No real sandbox on Linux (Railway) for the `shell` tool beyond cwd + stripped env.
 - Parallel workers interleave terminal output, so a CLI question mid-run is hard to answer
   (only matters for the direct-CLI dev path, not the phone/server path).

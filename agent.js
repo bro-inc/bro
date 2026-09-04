@@ -2597,13 +2597,19 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
-        // A depth-0 task with tabs still outstanding gets a genuinely different response here —
-        // it actually waits (see waitForTaskWake's own comment for the bug this fixes) rather than
-        // being nudged into inventing something to say. Nothing NEW can legitimately happen for it
-        // except a tab reporting/dying, a mid-task message, or being killed — all three already
-        // call wakeTask — so there's nothing lost by not calling the LLM again until one of those
-        // actually occurs.
-        if (depth === 0 && hasOutstandingTabs(taskId)) {
+        // A depth-0 task with tabs still outstanding and GENUINELY NOTHING to say this turn (no
+        // tool call, no content either) gets a different response here — it actually waits (see
+        // waitForTaskWake's own comment for the bug this fixes) rather than being re-called
+        // immediately with nothing new to react to. This is NOT a rule about tabs — it's just
+        // recognizing a true no-op turn for what it is. `msg.content` is checked too now, not
+        // just tool_calls — confirmed directly as a real, serious bug: a thread that had just
+        // killed one tab, deliberately left another paused in reserve (a real, considered
+        // decision — see kill_tab's own framing), and then delivered its actual, complete final
+        // report as a plain reply had that entire report silently discarded here, because the
+        // reserved tab still counted as "outstanding" — with zero feedback that anything had gone
+        // wrong. The owner already decided what to do (kill one, keep one, report); a tab still
+        // being open in reserve is never a reason to override or discard that decision.
+        if (depth === 0 && hasOutstandingTabs(taskId) && !msg.content?.trim()) {
           taskLog(taskId, "waiting_on_tabs", { tabs: tabRoster(taskId) });
           await waitForTaskWake(taskId);
           continue;

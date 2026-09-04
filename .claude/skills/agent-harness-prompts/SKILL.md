@@ -120,6 +120,25 @@ above); don't also relitigate a design choice nobody asked to have relitigated. 
 live bug review turns up something that looks wrong but is actually just a choice you
 personally wouldn't have made, that's a signal to ask, not to fix.
 
+## Don't let harness code override a decision the owner already made
+
+Found live, and more serious than a prompt issue: a thread killed one tab, deliberately
+left a second one paused in reserve (a real, considered call — "might want to dig deeper
+later"), then delivered its actual final answer as a plain reply. The harness silently
+discarded that entire reply, because a blanket check ("does this thread have any tab that
+isn't `done` yet") was being used to decide whether to even look at what the thread just
+said — and a deliberately-kept-open tab tripped that check, with zero feedback that
+anything had been dropped. The owner had already decided what to do (kill one, keep one,
+report now); code downstream of that decision has no business second-guessing or
+discarding it. The fix wasn't a smarter condition about *when* tabs justify waiting
+(paused vs. running, etc.) — that's still a rule bolted on top. It was recognizing there's
+only one thing that legitimately justifies not reacting to a turn: the turn was actually
+empty (no tool call AND no content — a true no-op). Anything the owner actually produced,
+tabs open or not, gets acted on like any other turn. When you find a gate like this,
+ask whether it's judging the state of the WORLD (tabs still open) or the state of the
+CURRENT TURN (did anything actually happen) — the former is usually the wrong thing to
+gate on, because it can veto a decision that already happened.
+
 ## Process notes
 
 - `node --check <file>` after every edit — these prompts are long JS string literals,

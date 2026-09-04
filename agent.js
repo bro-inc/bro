@@ -1319,10 +1319,7 @@ const MAIN_AGENT_TOOLS = [
       name: "kill_thread",
       description:
         "End a thread outright, by id — whatever state it's in. If it's waiting on you, that wait resolves as " +
-        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway. " +
-        "Default is to leave it open — a thread checking in isn't the same as being done. You're a personal " +
-        "assistant the user keeps coming back to mid-thought, so a live session is worth more open than closed; " +
-        "only end it once there's a clear reason there's nothing more to do here.",
+        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway.",
       parameters: {
         type: "object",
         properties: { thread_id: { type: "string" } },
@@ -1416,6 +1413,10 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "step, and don't ask permission for things you can just go do. Only actually involve the user when you " +
       "genuinely need their answer, their go-ahead, or their login/card. Most turns are still just talking back, " +
       "plain spoken reply text, no tool call needed. " +
+      "You're a personal assistant your friend keeps coming back to mid-thought, not a one-shot request handler " +
+      "— infer their real intent, not just the literal words of what they asked. A thread checking in isn't the " +
+      "same as it being done; don't kill_thread one just because it answered what was asked, if there's a real " +
+      "chance that's not actually all they wanted — check with them first. " +
       "Five tools: run_thread starts real work (booking, checking a site, filling a form) in the background — " +
       "you hear back separately once it needs something or finishes, never claim it's done before you know that, " +
       "and call it once per separate thing the user asked for; tell_thread sends a message to an already-running " +
@@ -2168,9 +2169,8 @@ const tools = [
     function: {
       name: "kill_tab",
       description:
-        "End a tab and close it, by label (or `all: true`) — same judgment as kill_thread, one level down. A " +
-        "tab reporting back isn't the same as being done; otherwise resume it with tell_tab. Anything still open " +
-        "ends automatically when the whole thread finishes.",
+        "End a tab and close it, by label (or `all: true`). Otherwise resume it with tell_tab. Anything still " +
+        "open ends automatically when the whole thread finishes.",
       parameters: {
         type: "object",
         properties: {
@@ -2426,7 +2426,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     {
       role: "system",
       content:
-        "You are Bro, a conversational assistant — most of what happens here is just talking back, like a person would. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. " +
+        "You are Bro, a conversational assistant — most of what happens here is just talking back, like a person would. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. You're a personal assistant your friend keeps coming back to mid-thought, not a one-shot request handler — infer their real intent. A tab reporting in isn't the same as it being done; don't kill_tab one just because it answered what was asked, if there's a real chance that's not actually all they wanted — check with them first. " +
         "Real execution layer for when a request actually needs something done: navigate (go to a URL, waits for load), search (web results — title, url, snippet — straight back), snapshot (the page's a11y tree, almost always inline as `content`), diff (what's changed since your last snapshot — remembers automatically, no paths to pass), and exec_js (run JS against a ref or the page). `grep` appears only once a snapshot/diff genuinely comes back too large to read inline. " +
         "Prefer navigate when you already know the URL, search when you don't. Prefer diff over a blind re-snapshot after anything that changes the page. Re-snapshot if a ref stops resolving; scope a snapshot to a selector (e.g. a dialog that just opened) instead of the whole page when you can. Batch similar exec_js reads (map/filter/join) into one call instead of one per item. " +
         "When work splits into genuinely independent chunks (several theatres, several applications, several sites), spawn_tabs starts one per chunk, each in its own tab, and returns immediately. Each tab calls report_to_thread when it's done or stuck and pauses; resume it with tell_tab(label, ...) or end it with kill_tab(label). You're to your tabs what the main agent is to you. " +

@@ -456,39 +456,15 @@ async function resolveAddToWallet(taskId, userId, { kind }) {
   return { error: `Unknown kind "${kind}" — expected "login" or "card".` };
 }
 
-// The bare no-tool-call-reply path in runTask (below) routes here. There's no separate end_task
-// tool any more (deleted, by request: a task that wants to report progress or check in just calls
-// ask_user/request_confirmation like it would for anything else, e.g. "toilet paper's in the
-// cart, want me to check out?" — one mechanism, not a distinctly-behaving second one). But a task
-// still never gets unilateral authority to end itself just by going quiet — a bare reply always
-// pauses and waits (waitForCheckpoint, below), for a top-level task exactly like it always has.
-// Only kill_task, called by whoever's above it, actually ends it. Checking in (ask_user/
-// request_confirmation) is entirely the model's own initiative now, not something the harness
-// forces by distinguishing "genuinely done" from "just has nothing to say this turn" — it's told
-// (see the system prompt) to reach for ask_user itself the moment it wants to check whether to
-// keep going, but nothing bad happens if it doesn't; it just stays open until told otherwise.
-//
-// A CHILD task (spawn_parallel, depth > 0) is different: its "am I done" judgment is delegated to
-// its OWNER task agent, not the person directly — the owner is itself an LLM perfectly able to
-// decide whether to keep a worker going, and ask_user/request_confirmation from a worker still
-// goes straight to the person as always (a worker can't invent a salary or approve a charge), just
-// not this "should this branch keep existing" call. There's no "ask_user, but addressed to my
-// owner instead of the person" tool, so a worker's bare reply still reports to its parent and
-// pauses (reportToParent) — a real, structurally different relationship from depth 0's, not a
-// leftover "checkpoint" concept kept around for its own sake.
-async function endOrCheckpoint(taskId, userId, summary, depth) {
-  if (depth > 0) {
-    // A spawn_parallel worker: report to the parent task agent and pause (tab + context intact).
-    // The parent resumes it with a next step (tell_worker -> a string) or ends it (kill_task ->
-    // { __finish: true }, same signal either level uses).
-    const reply = await reportToParent(taskId, userId, summary);
-    return interpretReply(reply, summary);
-  }
-  // A bare reply from a top-level task always parks and waits — never a self-decided end, whether
-  // or not it has outstanding spawn_parallel workers. main can reach it via tell_task/kill_task,
-  // and (if it does have outstanding workers) reportToParent's own wake — see its own comment —
-  // resolves this the instant any worker reports, without needing main to nudge it at all.
-  const reply = await waitForCheckpoint(userId, taskId, summary ?? "");
+// report_to_owner (the model-facing tool, see its own description in `tools` below) is worker-only
+// (see WORKER_ONLY below) — a top-level task's equivalent is just ask_user/request_confirmation,
+// already going straight to the person; it doesn't get its own separate "owner" tool since main
+// already fills that role. A spawn_parallel worker's owner is a different task agent, not the
+// person directly, so it gets this dedicated way to report in and pause (tab + context intact).
+// The parent resumes it with a next step (tell_worker -> a string) or ends it (kill_task ->
+// { __finish: true }, same signal either level uses).
+async function resolveReportToOwner(taskId, summary) {
+  const reply = await reportToParent(taskId, summary);
   return interpretReply(reply, summary);
 }
 
@@ -677,7 +653,7 @@ function spawnTask(userId, taskId, prompt) {
 // step on each other or on the parent.
 //
 // This call BLOCKS until every child has finished (each child's own genuine completion, or its
-// owner ending it via kill_task — see endOrCheckpoint), then returns one entry per child. A child that
+// owner ending it via kill_task — see resolveReportToOwner), then returns one entry per child. A child that
 // needs the user (ask_user / request_confirmation) parks a pending item under its OWN taskId; the
 // main agent sees it, answers with tell_task(<that childId>, ...) — the childId is right there in
 // the pending-item text — and the child unblocks and continues. Nesting is capped at one level:
@@ -690,7 +666,7 @@ const taskLabels = new Map();
 
 // --- spawn_parallel workers: the task agent (depth 0) is to its parallel workers exactly what the
 // conversational main agent is to tasks. spawn_parallel returns immediately; each worker runs in
-// its own tab, and when it checks in with a bare reply (no tool call — see endOrCheckpoint) it
+// its own tab, and when it calls report_to_owner (see resolveReportToOwner) it
 // REPORTS to the parent and pauses (tab + context intact) instead of dying — a real ask_user/
 // request_confirmation still goes straight to main/the person, same as always, only the "is this
 // branch done" judgment is delegated to the parent. The parent sees the report on its next loop
@@ -728,32 +704,15 @@ function drainWorkerReports(parentTaskId) {
   return r;
 }
 
-// A worker calls this from endOrCheckpoint (depth > 0): queue the report for the parent, mark the
-// worker paused, and block until the parent resumes it (tell_worker -> a string) or ends it
-// (kill_task / parent-task-end -> { __finish: true }).
-//
-// Also wakes the owner immediately if it's currently just sitting parked with nothing else to do
-// (a "checkpoint" pending item — a bare reply, "waiting on my workers") — otherwise a report just
-// sat in `workerReports` until the owner's loop happened to resume for some OTHER reason (main
-// nudging it via tell_task), which could be an arbitrarily long wait even though the owner had
-// everything it needed to decide right then. The owner doesn't need every sibling back before it
-// can act — Metreon reporting good seats is reason enough to tell the user and kill_task the
-// others, without waiting on Regal/Cinemark too. Deliberately narrow: only a "checkpoint" item
-// gets auto-resolved this way — if the owner is instead parked on a real question it asked the
-// user on its own behalf (ask_user/confirm_action), a worker reporting isn't an answer to THAT,
-// so it's left alone and just queues normally.
-function reportToParent(childId, userId, summary) {
+// A worker calls this from resolveReportToOwner (depth > 0): queue the report for the parent,
+// mark the worker paused, and block until the parent resumes it (tell_worker -> a string) or ends
+// it (kill_task / parent-task-end -> { __finish: true }).
+function reportToParent(childId, summary) {
   const parentTaskId = workerParent.get(childId);
   const w = workers.get(parentTaskId)?.get(childId);
   const label = w?.label ?? taskLabels.get(childId) ?? "worker";
   if (!workerReports.has(parentTaskId)) workerReports.set(parentTaskId, []);
   workerReports.get(parentTaskId).push({ label, summary: summary ?? "" });
-  const items = pendingItems.get(userId) ?? [];
-  const idx = items.findIndex((i) => i.taskId === parentTaskId && i.kind === "checkpoint");
-  if (idx !== -1) {
-    const [item] = items.splice(idx, 1);
-    item.resolve(`(worker [${label}] just reported back — see below)`);
-  }
   return new Promise((resolve) => {
     if (w) { w.status = "paused"; w.report = summary ?? ""; w.resolve = resolve; }
   });
@@ -1018,18 +977,6 @@ function waitForVoiceResolution(userId, taskId, kind, text) {
   });
 }
 
-// A depth-0 task's bare reply always parks here — never a self-decided end (see endOrCheckpoint's
-// own comment). `tell_task` (deliverToTask, generic across every needsResolution kind) just hands
-// back whatever string the main agent decided, which this treats as "keep going" — the sub-agent's
-// own loop continues, deciding for itself what that means. `reportToParent`'s own wake (see its
-// comment) can also resolve this directly the instant any worker reports, without needing main at
-// all. Only `killTask` actually ends it.
-function waitForCheckpoint(userId, taskId, text) {
-  return new Promise((resolve) => {
-    enqueueVoiceItem(userId, { taskId, kind: "checkpoint", text, askedAt: null, resolve, needsResolution: true });
-  });
-}
-
 // Gates load_saved_card/ask_user_login behind an explicit main-agent decision instead of firing
 // the real phone round trip the instant a sub-agent calls either — confirmed directly as a real
 // bug, by request, before building this: two tasks calling one of them close together used to
@@ -1229,11 +1176,6 @@ function describePendingItems(items) {
 // this," the same way it already has to distinguish other injected content (e.g. "(the user just
 // said, mid-task): ..." in runTask's own loop) from real speech.
 function buildFreshItemNudge(item) {
-  if (item.kind === "checkpoint") {
-    return `(A background task just reported back: "${item.text}" — bring this up now, naturally, as part of ` +
-      `the conversation, and ask something concrete about what's actually next for it, not a generic "anything ` +
-      `else.")`;
-  }
   if (item.kind === "wallet_pending") {
     // `item.text` already IS the thing worth saying — load_saved_card's fixed "needs a payment
     // method," or whatever `context` the model gave ask_user_login (could be first-time
@@ -2218,6 +2160,21 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "report_to_owner",
+      description:
+        "Call this once you're done with your task, or you're stuck and can't complete it. Reports to whoever's " +
+        "above you — the main agent, or your owner task agent if you're a spawn_parallel worker — and pauses. " +
+        "They'll decide what to do from there and tell you more if needed.",
+      parameters: {
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "spawn_parallel",
       description:
         "Kick off several INDEPENDENT workers at the same time, each in its own browser tab. Use it when the work " +
@@ -2396,6 +2353,14 @@ const toolsWithoutGrep = tools.filter((t) => t.function.name !== "grep");
 const PARENT_ONLY = new Set(["spawn_parallel", "tell_worker", "kill_task"]);
 const toolsChild = tools.filter((t) => !PARENT_ONLY.has(t.function.name));
 const toolsChildWithoutGrep = toolsWithoutGrep.filter((t) => !PARENT_ONLY.has(t.function.name));
+// The reverse restriction: report_to_owner is a worker-only tool. A top-level task (depth 0)
+// doesn't have an "owner" in the sense this means — its equivalent of checking in is just
+// ask_user/request_confirmation, already going straight to the person. Only a spawn_parallel
+// worker has a real, separate owner (another task agent, not the person) worth this dedicated
+// tool for.
+const WORKER_ONLY = new Set(["report_to_owner"]);
+const toolsTop = tools.filter((t) => !WORKER_ONLY.has(t.function.name));
+const toolsTopWithoutGrep = toolsWithoutGrep.filter((t) => !WORKER_ONLY.has(t.function.name));
 
 function log(event, data, { maxLen = 500 } = {}) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
@@ -2458,6 +2423,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "request_confirmation") return resolveRequestConfirmation(taskId, userId, args);
+  if (name === "report_to_owner") return resolveReportToOwner(taskId, args?.summary);
   if (name === "spawn_parallel") return resolveSpawnParallel(taskId, userId, args, depth);
   if (name === "tell_worker") return resolveTellWorker(taskId, args);
   if (name === "kill_task") return resolveKillTask(taskId, args);
@@ -2522,10 +2488,10 @@ function benchReport(totalMs) {
 // through everywhere a Map needs a key. Defaults to a fresh id for the CLI direct-run path at the
 // bottom of this file and any other caller that doesn't need to generate its own.
 // `depth`: 0 for a normal top-level task (spawned by the main agent), > 0 for a child of a
-// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and a bare
-// reply reports to the parent and pauses instead of parking a human checkpoint — see
-// endOrCheckpoint. `taskLabel`: a short branch name for a child, only used
-// to make its checkpoints/questions readable when the user hears them (see taskLabels).
+// spawn_parallel call. At depth > 0 the loop has no spawn_parallel tool (nesting cap) and a
+// report_to_owner call reports to the parent and pauses instead of parking a human check-in — see
+// resolveReportToOwner. `taskLabel`: a short branch name for a child, only used
+// to make its reports/questions readable when the user hears them (see taskLabels).
 export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), depth = 0, taskLabel = null) {
   if (taskLabel) taskLabels.set(taskId, taskLabel);
   const messages = [
@@ -2534,7 +2500,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       content:
         "You are Bro, a conversational assistant the user talks to naturally — most of what happens here is just talking back, like a person would. You also have a real execution layer for when a request actually needs something done, not just answered: a live browser you can control via navigate (go to a URL directly, actually waits for load), search (get web results — title, url, snippet — straight back, instead of driving a search-engine page), snapshot (dump the a11y tree — almost always comes back inline as `content`, just read it), diff (take a fresh snapshot now and see exactly what changed since your last snapshot — no paths to pass, it remembers), and exec_js (run JS against a ref or the page). A `grep` tool appears ONLY once a snapshot/diff result genuinely comes back too large to read inline (a `path` with no `content`) — it's not normally available, don't expect it on an ordinary-sized page. Reach for those only when the task genuinely calls for an action (booking something, filling out a form, checking a real site) — a greeting, small talk, or a question you already know the answer to just gets a normal spoken reply, no browser involved. " +
         "Prefer navigate over a search engine when you already know the target site's URL; use search when you don't know the URL or need to find or compare options. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
-        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker reports back to you when it finishes a leg and then pauses; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or kill_task(label) once it's truly done. While you're just waiting on workers, a short reply with no tool call parks you until the next report. You're to your workers exactly what the main agent is to you — don't close one just because it reported back, only once its actual goal is met. " +
+        "When a task splits into genuinely independent chunks (check several theatres, fill several separate applications, compare a few sites), use spawn_parallel — it starts a worker per chunk, each in its own tab, and returns immediately. Each worker calls report_to_owner when it's done or stuck; you resume it with tell_worker(label, ...) (e.g. 'that's the best one, book it') or kill_task(label) once it's truly done. You're to your workers exactly what the main agent is to you. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
@@ -2543,7 +2509,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         "type_saved fills username/password/card fields for you — you never see or type the real value yourself, and it does NOT clear a field before typing into it (typing just types, at wherever the cursor already is). NEVER attempt to read a credential field's actual content, through any means — not el.value, not outerHTML, not exec_js in any form, including anything indirect (reversing/encoding/hashing it before returning, checking its length, comparing it to a guess, reading one character at a time). A plain, literal read gets redacted, but that redaction can't catch a transformed or comparison-based one, and this is a hard rule, not a suggestion — there is never a legitimate reason to attempt it. Check for a validation state instead (an \"invalid\"/error class or message near it) to know whether a submitted value was accepted. " +
         "If a field (especially a payment field) still shows the same wrong value after a second type_saved attempt, that's a real data/format problem, not a fluke worth retrying differently — stop, tell the user what you saw, and retry via ask_user_login/load_saved_card rather than escalating into manually poking the field's internals (setting .value directly, synthetic keyboard events, reaching into its React/JS internals, invoking its handlers directly). Payment fields are frequently a secure/tokenized vault iframe (Stripe, VGS, etc.) that deliberately rejects exactly that kind of non-genuine input — trying to defeat it is both the wrong tool for the job and not something to attempt regardless. Calling ask_user_login again (with `last: true`) for a corrected value, retyped normally, is the right next step, not a workaround. " +
         "After your first type_saved + submit attempt on a credential, check the actual page for an error (a decline banner, a validation message, still stuck on the login/payment form). If there isn't one, that's success — call add_to_wallet({ kind }) right away, that's what actually saves a freshly-added login/card for next time; you don't need to wait for a full order-confirmation page or a final receipt, just the absence of an actual error right after submitting. If there IS an error, don't call add_to_wallet at all — there's no failure tool to call, just tell the user what went wrong and call ask_user_login/load_saved_card again to retry. " +
-        "Check in (ask_user or request_confirmation) the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real moment to check in — \"want me to check out, or add anything else?\" — even if checkout might come next, that's not your call to anticipate; don't just report it and stop). This is entirely your own call to make, on your own initiative — nothing forces you to, and a plain reply with no tool call also just pauses and waits, same as checking in does. Either way, only whoever's above you (the main agent, or your owner if you're a spawn_parallel worker) actually ends you and closes your tab, by deciding you're genuinely done — that's never your call to make, so don't act like your session already ended. " +
+        "Check in with the person (ask_user or request_confirmation) the moment you've finished whatever you were just asked, even if there might be more to do later (adding something to a cart is a real moment to check in — \"want me to check out, or add anything else?\" — even if checkout might come next, that's not your call to anticipate; don't just report it and stop). This is entirely your own call to make, on your own initiative, whenever you actually want the real person's answer or their go-ahead — nothing forces you to ask. If you're a spawn_parallel worker, report_to_owner is a separate, different call — for checking in with your owner task agent (not the person) once you're done or stuck; never use it as a stand-in for asking the person something yourself. A plain reply with no tool call does NOT pause on its own — it just gets nudged to call something instead of going quiet. Only whoever's above you actually ends you and closes your tab, by deciding you're genuinely done — that's never your call to make, so don't act like your session already ended. " +
         "Every word you write outside a tool call — your final reply, every ask_user question, every request_confirmation summary — gets spoken directly to the person (persona: \"Bro\") exactly as written, not reworded by anything downstream. Write it short and natural, like a real person talking — no markdown, no asterisks/dashes/bullet points, no emoji, no headers. " +
         "You know everything about what's happening behind the scenes — which tools you're using, what a snapshot or grep turned up, how many turns this has taken — but none of that is for your friend to hear, that's just for you. Just tell them what they need to know, like a real person would. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph — it's fine to text like it, short lines, not full formal sentences, not too gen-z either, just normal and casual. Here's an example to follow: " +
         "them: can you look thru target for board games / you: u more strategy or party/chaos games / them: strategy, two-player's chill too / you: got it, one sec / (later, unprompted) you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two people / you: target doesn't have 7 wonders duel though, that one's online only / you: want me to add any to cart",
@@ -2619,7 +2585,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         messages,
         tools: depth > 0
           ? (grepAvailable ? toolsChild : toolsChildWithoutGrep)
-          : (grepAvailable ? tools : toolsWithoutGrep),
+          : (grepAvailable ? toolsTop : toolsTopWithoutGrep),
         logger: (tag, data) => taskLog(taskId, tag, data),
         label: "task_llm_call",
       });
@@ -2650,24 +2616,18 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // it into fabricating an entire unrelated task (checking email for a fictional "Jane") and
         // actually executing it for real. Explicit `.length === 0` check catches both shapes.
         //
-        // Defensive fallback — a bare reply with no tool call at all means there's nothing else
-        // for this turn to do, so it's routed through the same pause-and-check-in path as ask_user/
-        // request_confirmation (endOrCheckpoint): a top-level task parks a human checkpoint, a
-        // worker (depth > 0) reports to its task agent and pauses. This loop doesn't get to
-        // unilaterally decide a top-level
-        // task is over — only that THIS turn is; if the main agent relays something back instead of
-        // finishing, it's injected as a fresh user turn and reasoning continues here.
-        // Having outstanding spawn_parallel workers doesn't change any of this — it used to divert
-        // here into silently discarding the reply and parking on the next worker event instead
-        // (see git history), but a checkpoint with workers still running behaves exactly like an
-        // ordinary one: it pauses, main sees it and resolves it (tell_task/kill_task) whenever it
-        // gets to it, same as it already does for every other pending item. A worker reporting in
-        // the meantime just waits in this task's own inbox (drainWorkerReports, above) until this
-        // loop's next turn — the same short delay a slow-to-answer user already causes today, not a
-        // new failure mode.
-        const reply = await endOrCheckpoint(taskId, userId, msg.content ?? "", depth);
-        if (reply.__done) { stopped = reply.summary; break; }
-        messages.push({ role: "user", content: depth > 0 ? `(next step from the task agent): ${reply.result}` : `(the user replied): ${reply.result}` });
+        // A bare reply no longer pauses on its own — see resolveReportToOwner's own comment for
+        // why that implicit coupling was deleted. It just gets nudged toward an explicit choice:
+        // check in (ask_user, or report_to_owner if this is a worker) if it's genuinely done or
+        // stuck, or a real tool if there's still work to do. Doesn't create any pending item —
+        // bounded by the ordinary MAX_TURNS count same as any other turn, nothing special.
+        messages.push({
+          role: "user",
+          content:
+            "(You replied with no tool call. If you're genuinely done with what you were asked, or genuinely " +
+            "stuck and need direction, check in and say so — ask_user, or report_to_owner if you're a worker " +
+            "— don't just go quiet. Otherwise keep working with a real tool.)",
+        });
         continue;
       }
 
@@ -2684,7 +2644,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // even happened until the human answered — for a call that might never get answered, that's
       // no visibility, ever. Logged here, immediately, before the await — separately from (and in
       // addition to) the consolidated turn log once it does resolve.
-      const BLOCKING_TOOLS = new Set(["ask_user", "request_confirmation", "ask_user_login", "load_saved_card"]);
+      const BLOCKING_TOOLS = new Set(["ask_user", "request_confirmation", "ask_user_login", "load_saved_card", "report_to_owner"]);
       for (const call of msg.tool_calls) {
         if (BLOCKING_TOOLS.has(call.function.name)) {
           taskLog(taskId, "tool_call_blocking_start", { name: call.function.name, args: call.function.arguments });
@@ -2793,10 +2753,6 @@ function startCliResolver(userId) {
         deliverToTask(userId, item.taskId, yes
           ? "Yes, go ahead with that action."
           : "No — do NOT do that action. Leave it unsubmitted and move on / wrap up.");
-      } else if (item.kind === "checkpoint") {
-        const a = (await ask(`${bar}🟢  DONE — [enter] to finish, or type a follow-up\n${item.text}${bar}> `)).trim();
-        if (a) deliverToTask(userId, item.taskId, a);
-        else killTask(userId, item.taskId);
       } else {
         const a = (await ask(`${bar}❓  QUESTION\n${item.text}${bar}> `)).trim();
         deliverToTask(userId, item.taskId, a || "(no answer given — use your best judgment, or skip this field/step)");

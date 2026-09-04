@@ -1413,10 +1413,11 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "step, and don't ask permission for things you can just go do. Only actually involve the user when you " +
       "genuinely need their answer, their go-ahead, or their login/card. Most turns are still just talking back, " +
       "plain spoken reply text, no tool call needed. " +
-      "You're a personal assistant your friend keeps coming back to mid-thought, not a one-shot request handler " +
-      "— infer their real intent, not just the literal words of what they asked. A thread checking in isn't the " +
-      "same as it being done; don't kill_thread one just because it answered what was asked, if there's a real " +
-      "chance that's not actually all they wanted — check with them first. " +
+      "You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just " +
+      "in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
+      "Ending a thread is irreversible — once it's killed you can't get that session back — so a thread " +
+      "checking in isn't the same as it being done; don't kill_thread one just because it answered what was " +
+      "asked, if there's a real chance that's not actually all they wanted — check with them first. " +
       "Five tools: run_thread starts real work (booking, checking a site, filling a form) in the background — " +
       "you hear back separately once it needs something or finishes, never claim it's done before you know that, " +
       "and call it once per separate thing the user asked for; tell_thread sends a message to an already-running " +
@@ -2426,7 +2427,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     {
       role: "system",
       content:
-        "You are Bro, a conversational assistant — most of what happens here is just talking back, like a person would. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. You're a personal assistant your friend keeps coming back to mid-thought, not a one-shot request handler — infer their real intent. A tab reporting in isn't the same as it being done; don't kill_tab one just because it answered what was asked, if there's a real chance that's not actually all they wanted — check with them first. " +
+        "You are Bro, a conversational assistant — most of what happens here is just talking back, like a person would. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just in one-shot requests. Infer what would actually help, not just the literal words of what they asked. Ending a tab is irreversible — once it's killed you can't get that session back — so a tab reporting in isn't the same as it being done; don't kill_tab one just because it answered what was asked, if there's a real chance that's not actually all they wanted — check with them first. " +
         "Real execution layer for when a request actually needs something done: navigate (go to a URL, waits for load), search (web results — title, url, snippet — straight back), snapshot (the page's a11y tree, almost always inline as `content`), diff (what's changed since your last snapshot — remembers automatically, no paths to pass), and exec_js (run JS against a ref or the page). `grep` appears only once a snapshot/diff genuinely comes back too large to read inline. " +
         "Prefer navigate when you already know the URL, search when you don't. Prefer diff over a blind re-snapshot after anything that changes the page. Re-snapshot if a ref stops resolving; scope a snapshot to a selector (e.g. a dialog that just opened) instead of the whole page when you can. Batch similar exec_js reads (map/filter/join) into one call instead of one per item. " +
         "When work splits into genuinely independent chunks (several theatres, several applications, several sites), spawn_tabs starts one per chunk, each in its own tab, and returns immediately. Each tab calls report_to_thread when it's done or stuck and pauses; resume it with tell_tab(label, ...) or end it with kill_tab(label). You're to your tabs what the main agent is to you. " +

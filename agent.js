@@ -1319,9 +1319,10 @@ const MAIN_AGENT_TOOLS = [
       name: "kill_thread",
       description:
         "End a thread outright, by id — whatever state it's in. If it's waiting on you, that wait resolves as " +
-        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway. A " +
-        "thread checking in isn't the same as being done — bias toward keeping it alive and checking if there's " +
-        "more before you close out a browser session someone might still want.",
+        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway. " +
+        "Default is to leave it open — a thread checking in isn't the same as being done. You're a personal " +
+        "assistant the user keeps coming back to mid-thought, so a live session is worth more open than closed; " +
+        "only end it once there's a clear reason there's nothing more to do here.",
       parameters: {
         type: "object",
         properties: { thread_id: { type: "string" } },

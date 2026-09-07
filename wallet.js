@@ -148,7 +148,10 @@ export function getIdentity(userId, key) {
 // ...} }. `domain` is the page that actually collects/verifies the credential (the IdP for a
 // click-through identity, the site itself otherwise) — see identityKey above for why that's the
 // key, not the title. Returns the key so the caller can link it to a site and set it active for
-// the task immediately.
+// the task immediately. An entry may also carry `createdByAgent: true` — a login the agent
+// registered itself via create_account (agent.js): identifierValue is an email the agent chose
+// (often a "+tag" alias), the secrets were generated server-side, never human-entered. Shape is
+// otherwise identical, so reuse/listing/type_saved treat it like any other saved login.
 export function saveIdentity(userId, entry) {
   const store = loadStore(userId);
   const key = identityKey(entry.domain, entry.identifierField.value);

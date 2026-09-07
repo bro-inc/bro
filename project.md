@@ -183,6 +183,24 @@ decrypt. Identities are keyed on `credentialDomain:identifierValue`, not provide
 originating site, so two UW sites that both redirect through `weblogin.washington.edu`
 resolve to one saved identity, not two.
 
+**Agent-created account** — `create_account({title, idField:{name,value}, generateSecrets,
+providedSecrets})`, for a site the person has no account on and won't make one for by hand, when
+the model is confident none already exists. The model supplies the identifier (an email it knows or
+asked for, often a `name+site@…` alias so the account self-labels) and, per secret-shaped field,
+a *spec* it read off the page — `{name, minLength?, maxLength?, classes?, allowedSymbols?}` where
+`classes` ⊆ `lower/upper/digit/symbol` (default all four), symbols default `!@#$%^&*`, length
+default 12–16. `genSecret` (agent.js) generates each value with `crypto.randomInt` — one
+guaranteed char per required class, length near the low end, shuffled — and stages the identity
+in the same `activeIdentity` slot `ask_user_login` uses, so `type_saved` fills the form
+identically. `providedSecrets` is a `{name:value}` map for a field only the person can answer (a
+security question) — asked via `ask_user`, passed in so it's typed trusted and saved too. Not
+gated behind `unlock_wallet`: nothing from the phone, no existing secret touched. Email
+verification is just browsing — the agent opens that inbox in the same browser and reads the
+code/link. A rejected secret → call again with an adjusted spec and the same `idField`; the
+model relays the site's rule text, never a value, and a fresh call overwrites the slot (no retry
+state). The saved entry carries `createdByAgent: true`; shape is otherwise a normal identity, so
+reuse works unchanged.
+
 `add_to_wallet({kind})` is the only thing that persists a freshly-collected credential/card —
 called once it's confirmed to have actually worked (no error banner right after submitting).
 No failure counterpart: if it didn't work, nothing gets called, the model just says what

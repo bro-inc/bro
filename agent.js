@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
 import { listFiles } from "./files.js";
@@ -314,6 +314,91 @@ async function resolveAskUserLogin(taskId, userId, { title, clickThrough, idFiel
   return { result: `Collected new ${title} login (not yet saved). ${loginResultMessage(entry, title)} Once you know whether sign-in actually succeeded: if it worked, call add_to_wallet({ kind: "login" }) to save it for next time. If it didn't, there's nothing to call — just tell the user what went wrong and call ask_user_login again (pass \`last: true\` to pre-fill what was just entered) to retry.` };
 }
 
+// --- account creation ------------------------------------------------------------------------
+// The third sign-in path, next to load_login (reuse) and ask_user_login (a human-held credential
+// typed on the phone): for a site the person has no account on and won't set one up by hand, the
+// agent makes one they own. The model never invents or sees a password: it reads the site's RULES off
+// the page (length, which character classes are required, which symbols are legal — none of that
+// is sensitive) and passes them as a spec; genSecret makes the value and hands it straight to
+// the same activeIdentity slot ask_user_login fills, so type_saved types it identically.
+const SECRET_CLASS_CHARS = {
+  lower: "abcdefghijklmnopqrstuvwxyz",
+  upper: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  digit: "0123456789",
+};
+const DEFAULT_SECRET_SYMBOLS = "!@#$%^&*";
+
+function pickChar(chars) {
+  return chars[randomInt(chars.length)];
+}
+
+// spec: { minLength?, maxLength?, classes?: subset of lower/upper/digit/symbol, allowedSymbols? }.
+// Defaults: 12–16 chars, all four classes required, symbols drawn from DEFAULT_SECRET_SYMBOLS.
+// Guarantees at least one character of every required class, aims near the low end of the length
+// range so the value is never length-borderline, and shuffles so the guaranteed picks aren't in
+// predictable positions. Uses crypto randomInt throughout — this is a real credential.
+function genSecret({ minLength, maxLength, classes, allowedSymbols } = {}) {
+  const required = classes?.length ? classes : ["lower", "upper", "digit", "symbol"];
+  const symbols = (allowedSymbols || DEFAULT_SECRET_SYMBOLS).split("");
+  const charsFor = (c) => (c === "symbol" ? symbols : (SECRET_CLASS_CHARS[c] ?? "").split(""));
+  const pool = required.flatMap(charsFor);
+  if (!pool.length) throw new Error(`no usable character classes in [${required.join(", ")}]`);
+
+  const hi = maxLength ?? 16;
+  let lo = minLength ?? Math.min(hi, 12);
+  if (lo > hi) lo = hi;
+  const span = Math.min(hi - lo, 4);
+  const len = lo + (span > 0 ? randomInt(span + 1) : 0);
+
+  const chars = required.map((c) => pickChar(charsFor(c)));
+  while (chars.length < len) chars.push(pickChar(pool));
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
+
+// Not gated behind unlock_wallet (unlike ask_user_login): nothing is collected from the phone and
+// no existing secret is touched — the only wallet write is the ordinary add_to_wallet({kind:
+// "login"}) once sign-up actually works, exactly like a first-time ask_user_login. `providedSecrets`
+// carries a value the person had to answer (a security question) — the model asks via ask_user
+// first and passes it here so it's typed trusted and saved with the rest, never left sitting in a
+// snapshot. On a rejected secret the model just calls this again with an adjusted spec and the
+// same idField — it relays the site's rule TEXT, never a value, and a fresh call just overwrites
+// the slot, so there's no retry state to thread through.
+async function resolveCreateAccount(taskId, userId, { title, idField, generateSecrets = [], providedSecrets = {} }) {
+  if (!title || !idField?.name || !idField?.value) {
+    return { error: "create_account needs `title` and idField: {name, value} — the identifier field and the exact email/username to register. Ask the person via ask_user if you don't know their address." };
+  }
+  const domain = siteKeyFromUrl(await currentUrl(taskId, userId));
+  let generated;
+  try {
+    generated = Object.fromEntries(generateSecrets.map((s) => [s.name, genSecret(s)]));
+  } catch (e) {
+    return { error: `Couldn't generate a secret from that spec: ${e.message}. Adjust classes/allowedSymbols and call again.` };
+  }
+  const entry = {
+    title,
+    clickThrough: false,
+    createdByAgent: true,
+    domain,
+    identifierField: { name: idField.name, value: idField.value },
+    secrets: { ...generated, ...providedSecrets },
+  };
+  const identity = flattenIdentity(entry);
+  activeIdentity.set(taskId, { key: null, entry, identity, pendingAdd: { site: domain, domain, title } });
+  return {
+    result:
+      `New ${title} account staged for ${idField.value} (nothing saved yet). Use type_saved to fill any of: ` +
+      `${Object.keys(identity).join(", ")} — only fields on the current page. Fill the rest of the sign-up form in ` +
+      `the open, accept the terms, and submit. If it needs email verification, open that inbox in the browser, read ` +
+      `the code or link, and finish. Once the account actually exists: call add_to_wallet({ kind: "login" }) to save ` +
+      `it, then tell the person you made it. If the site rejects a generated secret, call create_account again with ` +
+      `an adjusted spec (tighter maxLength, fewer classes, narrower allowedSymbols) and the same idField.`,
+  };
+}
+
 // `load_login` is back — but its job changed from what it used to be. The old one was a
 // tap-through picker (site default, existing-identity list, "add new"), deleted along with the
 // whole reuse feature. This one is the reuse feature: silent, no phone interaction at all,
@@ -439,7 +524,7 @@ async function resolveAddToWallet(taskId, userId, { kind }) {
   if (kind === "login") {
     const active = activeIdentity.get(taskId);
     const pending = active?.pendingAdd;
-    if (!pending) return { error: "No newly-added login is pending — add_to_wallet only applies right after ask_user_login." };
+    if (!pending) return { error: "No newly-added login is pending — add_to_wallet only applies right after ask_user_login or create_account." };
     const key = saveIdentity(userId, active.entry);
     linkIdentityToSite(userId, pending.site, key);
     const saved = getIdentity(userId, key);
@@ -2272,9 +2357,64 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "create_account",
+      description:
+        "Make a brand-new account on the current site for the person, when you're confident they don't already have " +
+        "one and list_saved_logins turned up nothing reusable. You supply the identifier and the RULES for each " +
+        "secret field; this generates the secret " +
+        "VALUES — you never invent or see a password. Args: `title` (a short name for the account — the site or " +
+        "product name); `idField` {name, value} — the identifier field on the form and the exact email/username to " +
+        "register (a \"+tag\" alias like name+acme@gmail.com is a good default so the account self-labels which site " +
+        "it's for; ask the person via ask_user if you don't know their address); `generateSecrets` — one entry per " +
+        "secret-shaped field the form has (password, PIN, ...), each {name, minLength?, maxLength?, classes?, " +
+        "allowedSymbols?}: `name` is the field's exact label, `classes` is which character types the site REQUIRES " +
+        "(any of lower, upper, digit, symbol — default all four), `allowedSymbols` only if the page restricts which " +
+        "symbols are legal (default !@#$%^&*), min/maxLength from the page (default 12-16); `providedSecrets` — a " +
+        "{name: value} map for a field only the person can answer (a security-question answer), which you get via " +
+        "ask_user first and pass here so it's typed trusted and saved with the rest. After this call, type_saved " +
+        "fills those fields like any login; fill the rest of the form in the open, accept the terms, submit, and " +
+        "handle any email verification by reading that inbox in the browser. On a working account call " +
+        "add_to_wallet({kind:\"login\"}). If the site rejects a generated secret, call this again with an adjusted " +
+        "spec and the same idField — you relay the site's rule text, never a value. No phone step, no gate.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          idField: {
+            type: "object",
+            properties: { name: { type: "string" }, value: { type: "string" } },
+            required: ["name", "value"],
+          },
+          generateSecrets: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                minLength: { type: "number" },
+                maxLength: { type: "number" },
+                classes: { type: "array", items: { type: "string", enum: ["lower", "upper", "digit", "symbol"] } },
+                allowedSymbols: { type: "string" },
+              },
+              required: ["name"],
+            },
+          },
+          providedSecrets: {
+            type: "object",
+            description: "Field name -> a value the person supplied (e.g. a security-question answer). Anything generated goes in generateSecrets instead, names only.",
+            additionalProperties: { type: "string" },
+          },
+        },
+        required: ["title", "idField", "generateSecrets"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "add_to_wallet",
       description:
-        "Call this right after CONFIRMING a login that ask_user_login just collected, or a card that " +
+        "Call this right after CONFIRMING a login that ask_user_login or create_account just staged, or a card that " +
         "load_saved_card's \"add new\" branch just collected, THIS task actually worked (not one you picked " +
         "from existing saved ones — those are already trusted, and don't need this). `kind` is \"login\" " +
         "right after a successful sign-in, or \"card\" right after a payment actually goes through. This is " +
@@ -2606,6 +2746,9 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   // by design, not an oversight matching load_saved_card/ask_user_login's pattern.
   if (name === "list_saved_logins") return resolveListSavedLogins(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
+  // Ungated, same as reuse — see resolveCreateAccount's own note (no phone step, no existing
+  // secret touched; the only wallet write is add_to_wallet on success).
+  if (name === "create_account") return resolveCreateAccount(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
   if (name === "notify_user") return resolveNotifyUser(taskId, userId, args);
   if (name === "report_to_thread") return resolveReportToThread(taskId, args?.summary);
@@ -2700,7 +2843,8 @@ const MEMORY_BLOCK =
   "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
 
 const CREDENTIALS_BLOCK =
-  "type_saved fills credential/card fields for you without you ever seeing the value, and does not clear a field first. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. ";
+  "type_saved fills credential/card fields for you without you ever seeing the value, and does not clear a field first. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. " +
+  "When a site needs its own account and you're confident the person doesn't already have one, create_account makes one they own end to end: you pass the sign-up rules, it generates the secrets (you never see them, same as type_saved), and add_to_wallet on success is what turns it into a real reusable login instead of something they can never get back into. ";
 
 const VOICE_PERSONA_BLOCK =
   "Everything you write outside a tool call gets spoken directly to the person (persona: \"Bro\") exactly as written. Short and natural, no markdown, no asterisks/bullets, no emoji — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to hear. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph.";

@@ -147,6 +147,11 @@ function enterApp(sessionToken) {
       remoteLog(`[wakeword] unavailable, staying on direct socket: ${e}`);
       connectBridge(sessionToken);
     });
+
+  // Re-assert the remembered text-mode setting. setTextMode no-ops if BroBackgroundService
+  // hasn't finished starting yet, so also push it once more after a beat.
+  applyTextMode(textMode, { persist: false });
+  setTimeout(() => { BroBackground.setTextMode({ on: textMode }).catch(() => {}); }, 1500);
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -205,6 +210,8 @@ const confirmNo = document.getElementById('confirmNo');
 const confirmYes = document.getElementById('confirmYes');
 const overlay = document.getElementById('overlay');
 const sheetBody = document.getElementById('sheetBody');
+const textModeToggle = document.getElementById('textModeToggle');
+const chatScroll = document.getElementById('chatScroll');
 
 // Robot is a static logo now — no mouth/idle animation. Kept as a named placeholder (rather
 // than inlining text output at each call site) so real TTS playback can be wired in later
@@ -531,15 +538,14 @@ robot.addEventListener('click', () => {
 });
 
 // --- Chat send ---------------------------------------------------------------------------
-// Text in is just the interface — the reply is always spoken, same as it already works for voice,
-// just with the trigger being a message sent instead of a finalized speech segment (see
-// project.md). Fire-and-forget: BroBackground.sendUserMessage forwards straight into
-// BroBackgroundService's own dispatchCheckpoint (the exact same path a spoken utterance takes),
-// over the ONE live bridge socket the service already owns — there's no second socket for this
-// app to open (bridge.js keeps exactly one connection per user), and no separate text-reply
-// channel to wait on; the reply comes out through TTS like any other turn. The only thing worth
-// showing here is a real failure to even send (service not running) — that's not something TTS
-// would ever announce, so it needs its own visible surface.
+// The trigger is a message sent instead of a finalized speech segment; everything else is the
+// same path (see project.md). Fire-and-forget: BroBackground.sendUserMessage forwards straight
+// into BroBackgroundService's own dispatchCheckpoint (the exact same path a spoken utterance
+// takes), over the ONE live bridge socket the service already owns — there's no second socket for
+// this app to open (bridge.js keeps exactly one connection per user), and no separate text-reply
+// channel to wait on. The reply comes back through TTS in voice mode, or as an 'agentText' event
+// rendered into #chatScroll in text mode (see applyTextMode below). A real failure to even send
+// (service not running) has no voice/text-reply path of its own, so it gets a visible surface here.
 async function showTransient(text) {
   if (!text) return;
   await typeBubble(text);
@@ -556,10 +562,56 @@ function updateInputAvailability() {
 }
 
 function sendChatMessage(text) {
+  if (textMode) addChatMsg('me', text);
   BroBackground.sendUserMessage({ text }).catch((e) => {
-    showTransient(`Couldn't send that: ${e.message ?? e}`);
+    if (textMode) addChatMsg('bro', `⚠️ couldn't send that: ${e.message ?? e}`, true);
+    else showTransient(`Couldn't send that: ${e.message ?? e}`);
   });
 }
+
+// --- Text mode ---------------------------------------------------------------------------------
+// A toggle: instead of speaking replies via Fish Audio, the background service forwards them here
+// as 'agentText' events (see BroBackgroundService.kt's speak()), and we render a plain WhatsApp-
+// style transcript. Typed sends work identically either way — only the OUTPUT changes. State is
+// remembered across launches and re-pushed to the native side on every load.
+let textMode = false;
+try { textMode = localStorage.getItem('bro-text-mode') === '1'; } catch {}
+
+function applyTextMode(on, { persist = true } = {}) {
+  textMode = on;
+  if (persist) { try { localStorage.setItem('bro-text-mode', on ? '1' : '0'); } catch {} }
+  document.getElementById('main-screen').classList.toggle('text-mode', on);
+  chatScroll.classList.toggle('hidden', !on);
+  textModeToggle.classList.toggle('on', on);
+  textModeToggle.setAttribute('aria-pressed', String(on));
+  textModeToggle.textContent = on ? '🎙️ Voice' : '💬 Text';
+  BroBackground.setTextMode({ on }).catch(() => {});
+  if (on) {
+    hideBubble();
+    setTimeout(() => { chatScroll.scrollTop = chatScroll.scrollHeight; askInput.focus(); }, 0);
+  }
+}
+
+textModeToggle.addEventListener('click', () => applyTextMode(!textMode));
+
+function addChatMsg(side, text, isError) {
+  const row = document.createElement('div');
+  row.className = `chat-row ${side === 'me' ? 'me' : 'bro'}`;
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-bubble' + (isError ? ' err' : '');
+  bubble.textContent = text;
+  const meta = document.createElement('span');
+  meta.className = 'chat-meta';
+  meta.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  bubble.appendChild(meta);
+  row.appendChild(bubble);
+  chatScroll.appendChild(row);
+  requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+}
+
+BroBackground.addListener('agentText', ({ text }) => {
+  if (text && text.trim()) addChatMsg('bro', text);
+});
 
 // --- request_confirmation: Yes/No -----------------------------------------------------------
 // Replaces the entire input row (not just disables it) — this isn't an open question, it's a

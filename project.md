@@ -317,6 +317,15 @@ wins). A debounced "still typing" ping (`BroBackground.typing()` →
 `markUserActivity`, currently a no-op there (the watchdog it used to feed is gone — see
 Missed-tool-call check above) but kept as a call site in case that changes again.
 
+**Text mode** (`#textModeToggle` in the topbar, remembered in `localStorage`): flips the
+service via `BroBackground.setTextMode({on})`. When on, `BroBackgroundService.speak()` forwards
+the reply to the WebView as an `agentText` event (rendered as a WhatsApp-style transcript in
+`#chatScroll`) instead of hitting `/tts`, and the mic path goes inert (`handleSttMessage`
+returns early, no real audio to Deepgram). Typed sends are unchanged. For iterating on agent
+behavior without the voice pipeline in the loop. Also available as a standalone page at
+`GET /text` off the API server (`ui/text/`) — same `/bridge` + `mainAgentTurn` path, no app
+build needed. Android only so far; the iOS `speak()` needs the matching branch.
+
 Sign-in: Google Sign-In (`@capawesome/capacitor-google-sign-in`) or a dev-only no-login path
 (`/auth/dev`, gated by `ALLOW_DEV_LOGIN=1` — never set in production) that issues a session
 for a fixed shared test account, for local iteration without OAuth friction each rebuild.

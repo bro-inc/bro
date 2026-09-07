@@ -34,7 +34,7 @@
 //                        on purpose (debug-only, touches no per-user state).
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity } from "./agent.js";
@@ -123,6 +123,20 @@ httpServer.on("request", (req, res) => {
   const reqRecvAt = Date.now();
   if (pathname === "/chat-test" || pathname === "/tts") {
     diagLog(`[diag] ${req.method} ${pathname} received`); // diagLog's own prefix already timestamps this
+  }
+
+  // Text-mode chat UI (ui/text/) — a plain WhatsApp-style page for typing back and forth with the
+  // main agent over the SAME /bridge socket + mainAgentTurn path the voice app uses, so it's real
+  // end-to-end iteration with no STT/TTS in the way. Served straight off this process so `npm run
+  // server` is the only thing you need running. Static, tiny, allow-listed to two files with no
+  // path handling — nothing else under ui/ is reachable.
+  if (req.method === "GET" && (pathname === "/text" || pathname === "/text/" || pathname === "/text/index.html" || pathname === "/text/main.js")) {
+    const file = pathname === "/text/main.js" ? "ui/text/main.js" : "ui/text/index.html";
+    const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8";
+    readFile(new URL(file, import.meta.url))
+      .then((buf) => { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(buf); })
+      .catch(() => { res.writeHead(404); res.end("not found"); });
+    return;
   }
 
   if (pathname === "/auth/google" && req.method === "OPTIONS") {

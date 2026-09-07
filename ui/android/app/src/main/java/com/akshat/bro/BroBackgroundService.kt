@@ -151,6 +151,18 @@ class BroBackgroundService : Service() {
   // instant it opens, before any conversation has happened.
   @Volatile private var isIdle = true
 
+  // Text mode: the user is typing in the app and wants replies as text, not speech. When on,
+  // speak() forwards the reply to JS (BroBackgroundPlugin -> app.js's 'agentText' listener)
+  // instead of hitting /tts, and the mic path is inert (handleSttMessage returns early, and no
+  // real audio is sent to Deepgram — see startContinuousListening). Typed messages still flow
+  // through sendUserMessageFromJs -> dispatchCheckpoint exactly as before. Set from JS via
+  // BroBackground.setTextMode({on}); defaults off (voice).
+  @Volatile private var textMode = false
+  fun setTextMode(on: Boolean) {
+    textMode = on
+    remoteLog("textMode = $on")
+  }
+
   // Direct counterparts of ui/conversation/main.js's own assistantSpeaking/pendingProactive —
   // both have to be clear before an unprompted push is allowed through: a checkpoint still
   // in-flight (inFlightCheckpointId != null) or the assistant still speaking both mean "don't cut
@@ -478,7 +490,7 @@ class BroBackgroundService : Service() {
         // someone else's nearby chatter (far) back into the pipeline, so silence (an all-zero
         // buffer, same sample count) substitutes for it rather than real mic input.
         SharedMicInput.startCapture { samples ->
-          val sendReal = !ttsMuted && ProximityGate.isNearOrRecent
+          val sendReal = !ttsMuted && !textMode && ProximityGate.isNearOrRecent
           if (sendReal) {
             if (!wasSendingRealAudio) {
               // Gate just opened — flush the real audio buffered during the ramp-up before NEAR
@@ -535,6 +547,7 @@ class BroBackgroundService : Service() {
   }
 
   private fun handleSttMessage(text: String) {
+    if (textMode) return // typing, not talking — the mic path is inert (see textMode)
     val msg = try { JSONObject(text) } catch (e: Exception) { return }
     val alt = msg.optJSONObject("channel")?.optJSONArray("alternatives")?.optJSONObject(0) ?: return
     val piece = alt.optString("transcript")
@@ -793,10 +806,9 @@ class BroBackgroundService : Service() {
 
   /** JS chat-bar entry point — a typed message is really just another way of producing a
    *  candidateText for dispatchCheckpoint, same as a finalized speech_final segment from
-   *  handleSttMessage. No separate reply path: the reply is SPOKEN, exactly like a voice turn's
-   *  (handleCheckpointReply), not returned to JS as text — see project.md, "text in is just the
-   *  interface, always speech out; same way it currently works, just the trigger is a message
-   *  being sent." dispatchCheckpoint's own dedup/supersede/checkpointLocked handling applies
+   *  handleSttMessage. The reply goes back the same way any turn's does: SPOKEN via
+   *  handleCheckpointReply in voice mode, or forwarded to JS as an 'agentText' event in text mode
+   *  (see speak() / textMode). dispatchCheckpoint's own dedup/supersede/checkpointLocked handling applies
    *  identically, so e.g. a typed message sent while the assistant is already speaking is dropped
    *  the same way an interrupting voice utterance would be right now — not a special case.
    *
@@ -889,6 +901,16 @@ class BroBackgroundService : Service() {
    *  would transcribe the assistant's own voice right back at itself (TTS plays through the
    *  speaker, about as physically "near" the mic as a real person's voice ever gets). */
   private fun speak(text: String, onDone: (() -> Unit)?) {
+    // Text mode: hand the line to JS as a chat message instead of speaking it, then let the turn
+    // state machine carry on (onDone runs finishTurn/history bookkeeping exactly as after TTS).
+    // If the app isn't foregrounded to receive it, forwardRaw returns false and the line is
+    // dropped — text mode is an in-app, screen-on interaction by definition.
+    if (textMode) {
+      val delivered = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
+      if (!delivered) remoteLog("textMode: 'agentText' not delivered (app not foregrounded) — line dropped: \"$text\"")
+      onDone?.invoke()
+      return
+    }
     ttsMuted = true
     fetchAndPlayFishTts(text) {
       ttsMuted = false

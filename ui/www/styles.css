@@ -911,3 +911,74 @@ button, input {
   padding: 0 2px 16px;
 }
 
+
+/* --- Text mode: chat transcript instead of speech (see #textModeToggle / applyTextMode) --- */
+.textmode-toggle {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 24px) + 8px);
+  right: 12px;
+  z-index: 60;
+  border: none;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--white);
+  color: var(--purple);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  cursor: pointer;
+}
+.textmode-toggle.on {
+  background: var(--purple);
+  color: #fff;
+}
+
+#main-screen.text-mode .robot,
+#main-screen.text-mode .speech-bubble,
+#main-screen.text-mode #suggestionChip {
+  display: none !important;
+}
+
+.chat-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: calc(env(safe-area-inset-top, 24px) + 48px) 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.chat-row { display: flex; }
+.chat-row.me { justify-content: flex-end; }
+.chat-row.bro { justify-content: flex-start; }
+
+.chat-bubble {
+  max-width: 82%;
+  padding: 7px 11px 9px;
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.36;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: var(--ink);
+}
+.chat-row.me .chat-bubble {
+  background: var(--purple);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+.chat-row.bro .chat-bubble {
+  background: var(--white);
+  border-bottom-left-radius: 4px;
+}
+.chat-bubble.err { background: #e5544b; color: #fff; }
+
+.chat-meta {
+  display: block;
+  text-align: right;
+  font-size: 10px;
+  opacity: 0.6;
+  margin-top: 2px;
+}

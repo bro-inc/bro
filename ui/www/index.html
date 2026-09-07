@@ -41,7 +41,12 @@
          sheet, confirm screen, ask bar, all driven by the same WebSocket protocol, just now
          opened with a session token (?token=...) instead of unauthenticated. -->
     <div class="phone hidden" id="main-screen">
-      <div class="topbar"></div>
+      <div class="topbar">
+        <!-- Text mode: replies come back as chat messages instead of speech (see setTextMode in
+             src/app.js -> BroBackground.setTextMode -> BroBackgroundService.kt). For iterating on
+             the agent without the voice pipeline in the way. -->
+        <button id="textModeToggle" class="textmode-toggle" type="button" aria-pressed="false">💬 Text</button>
+      </div>
 
       <!-- TEMP — live proximity-gate readout for tuning ProximityGate.kt's thresholds by hand
            (see BroBackground's 'proximity' event in app.js). Not a real product surface, just a
@@ -66,6 +71,9 @@
           <p id="speechBubbleText"></p>
         </div>
         <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+        <!-- Shown only in text mode (see #main-screen.text-mode in styles.css). WhatsApp-style
+             transcript: your messages one side, Bro's the other. -->
+        <div id="chatScroll" class="chat-scroll hidden"></div>
       </div>
 
       <div class="bottom">

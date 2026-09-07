@@ -91,8 +91,9 @@ class BroBackgroundPlugin : Plugin() {
   /** Chat-bar send — forwards a typed message into the exact same pipeline a spoken utterance
    *  goes through (BroBackgroundService.sendUserMessageFromJs -> dispatchCheckpoint), over the ONE
    *  live bridge socket the service already owns (there's no second socket for JS to open; see
-   *  project.md). Fire-and-forget: the reply is SPOKEN by the service, not returned here — text in
-   *  is just the interface, always speech out. Rejects synchronously only if the background
+   *  project.md). Fire-and-forget: the reply is not returned here — in voice mode the service
+   *  SPEAKS it, in text mode (setTextMode) it forwards it back as an 'agentText' event. Rejects
+   *  synchronously only if the background
    *  service isn't running at all yet (e.g. WakeWord.start() hasn't resolved, or failed) — callers
    *  should surface that rather than have the message silently vanish. */
   @PluginMethod
@@ -115,6 +116,18 @@ class BroBackgroundPlugin : Plugin() {
   @PluginMethod
   fun typing(call: PluginCall) {
     BroBackgroundService.instance?.sendTypingFromJs()
+    call.resolve()
+  }
+
+  /** Text-mode toggle. On: the service forwards the agent's reply to app.js's 'agentText'
+   *  listener as a chat message instead of speaking it via /tts, and the mic path goes inert.
+   *  Off (default): normal voice. Typed sends (sendUserMessage) work identically either way.
+   *  Resolves even if the service isn't up yet — the toggle is re-applied on next start via the
+   *  same call from app.js. */
+  @PluginMethod
+  fun setTextMode(call: PluginCall) {
+    val on = call.getBoolean("on") ?: false
+    BroBackgroundService.instance?.setTextMode(on)
     call.resolve()
   }
 

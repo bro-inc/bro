@@ -982,7 +982,7 @@ function waitForVoiceResolution(userId, taskId, kind, text) {
 // second, parallel ordering scheme. needsResolution: true for the same reason questions/
 // checkpoints set it — the person saying something relevant (or the main agent's own proactive
 // judgment) is what's expected to eventually release this.
-// `text` is what the main agent actually says (see buildFreshItemNudge below) — for
+// `text` is what the main agent actually says (see offerNudge below) — for
 // load_saved_card it's the fixed "needs a payment method"; for ask_user_login it's whatever
 // `context` the model itself supplied (see that tool's own comment for why: an earlier version
 // tried a `{retry: true}` flag plus two hardcoded phrasings here instead, and it broke exactly
@@ -1070,6 +1070,36 @@ function killThread(userId, taskId) {
   return { status: "killed" };
 }
 
+// Re-surface backoff for an unresolved pending item, indexed by how many times it's been
+// PROACTIVELY pushed (offerCount): 1st proactive push → wait 1m before the next, then 5m, 15m,
+// 30m, 30m… This is what keeps a question the user keeps sidestepping (a lingering "do you still
+// want that Uber?") from firing a proactive check-in on every idle ping — it replaced a hard "one
+// unresolved ask blocks ALL proactive surfacing" gate, which meant a second task finishing while
+// the first sat unanswered was never heard about at all.
+const PENDING_BACKOFF_MS = [60_000, 300_000, 900_000, 1_800_000];
+const PENDING_MIN_GAP_MS = 30_000; // floor after ANY offer (incl. a reactive turn) before a proactive push
+function pendingBackoffMs(offerCount) {
+  return offerCount <= 0 ? PENDING_MIN_GAP_MS : PENDING_BACKOFF_MS[Math.min(offerCount - 1, PENDING_BACKOFF_MS.length - 1)];
+}
+// True if this item still needs resolving and it's outside its backoff window. Never offered →
+// due immediately (a genuinely new item goes through at once). Offered before → wait out
+// pendingBackoffMs from the last offer, with a 30s floor so a proactive push never lands right on
+// the heels of a turn that just raised it. `self_ask` is excluded — it's spliced out on the next
+// reactive turn and never needs a proactive nudge of its own.
+function pendingItemDue(item, now = Date.now()) {
+  if (!item.needsResolution || item.kind === "self_ask") return false;
+  if (!item.lastOfferedAt) return true;
+  return now - item.lastOfferedAt >= pendingBackoffMs(item.offerCount ?? 0);
+}
+function agoText(ts, now = Date.now()) {
+  if (!ts) return "not yet";
+  const s = Math.round((now - ts) / 1000);
+  if (s < 90) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m}m ago`;
+  return `${Math.round(m / 60)}h ago`;
+}
+
 // Just appends — no promotion, no single-slot gate, no batching. Every pending item is always
 // fully visible to the main agent on every turn (see mainAgentTurn); this only exists to also kick
 // off a proactive check the instant something new comes in, in case the client's already idle.
@@ -1080,99 +1110,70 @@ function enqueueVoiceItem(userId, item) {
   const label = tabLabels.get(item.taskId);
   if (label && !item.text?.startsWith(`[${label}]`)) item.text = `[${label}] ${item.text ?? ""}`.trimEnd();
   item.askedAt = Date.now(); // stamped here, not by the caller — every item is live in context immediately, nothing waits to be "promoted"
-  item.mentioned = false; // flips true the first time describePendingItems actually shows this to the model — see its own comment
+  item.mentioned = false;    // true once actually surfaced to the user in a spoken reply (mentionCount > 0)
+  item.mentionCount = 0;     // times it's been surfaced to the user in a spoken reply — shown in describePendingItems so the model can weigh "asked twice already, maybe drop it"
+  item.mentionedAt = null;   // when it was last surfaced to the user
+  item.offerCount = 0;       // times it's been a turn's designated "offer" (spoken or not) — drives the re-surface backoff tier
+  item.lastOfferedAt = null; // when it was last offered — backoff is measured from here
   pendingItems.get(userId).push(item);
   maybeSurfaceNow(userId); // no-ops until the client actually reports being idle — see its own comment
 }
 
-// Builds the system line(s) describing everything currently pending for this user. Split into two
-// groups by `item.mentioned` — set true, right here, the instant an item is shown to the model for
-// the first time (reactive or proactive; see mainAgentTurn). This is the actual fix for a real
-// live bug, by request: the old single block always said "nothing has been said about any of these
-// yet," which stayed literally true forever even after the model had already brought something up —
-// so every later turn looked exactly like the first time, and it kept re-announcing the same thing.
-// Now a "live notification" — something worth deciding whether to surface — is specifically an
-// UNMENTIONED item; once mentioned, it drops out of that framing entirely and becomes plain
-// background fact (still resolvable via tell_thread/kill_task whenever the actual answer comes in,
-// however many turns later that takes), not something nudging toward a repeat mention. No "don't
-// repeat yourself" wording needed for that — simply not framing it as new is enough.
-// Resolution-mode only now — by request, after tracing a real, reproduced hallucination directly:
-// this used to also carry the "say it now, naturally" directive for whichever item was freshest,
-// competing with (and losing to) recency — the model's own LAST message was generic silence
-// filler, while the actual question sat here, earlier in the system prompt, and got missed twice
-// in a row despite being correctly present (confirmed via main_agent_pending_context logs both
-// times). That directive moved entirely to a one-time nudge message mainAgentTurn builds fresh
-// for whichever single item just got marked `mentioned` below, placed as the LAST message instead
-// — maximum recency, built from the item's own real text/kind, not a generic placeholder. This
-// function's only remaining job is telling the model what's still outstanding and what to do once
-// an answer actually comes back (tell_thread/kill_task/unlock_wallet) — never a "say this" push.
-// Fresh vs already-mentioned items no longer need different wording as a result — both render the
-// same way now — but the ONE-per-turn pacing on flipping `mentioned` is unchanged and still
-// matters: it's what keeps maybeSurfaceNow (see its own comment) nudging one thing at a time.
-function describePendingItems(items) {
+// Builds the system line(s) laying out EVERYTHING currently pending for this user — all of it,
+// every turn, reactive or proactive. No "one fresh item per turn, rest hidden" gate anymore (that
+// meant a second task finishing while the first sat unanswered was invisible until the first
+// resolved), and no side effects — this used to flip `item.mentioned` as it rendered, which was
+// its own class of bug (an item marked "shown" with nothing actually telling the model to say it).
+// Each line now carries how many times the item has genuinely been raised with the user and how
+// long ago, so the model can judge whether a re-raise is worth it or it should just let go. The
+// "say this one now" push for whichever single item is due is a separate LAST message mainAgentTurn
+// appends (see offeredItem / offerNudge) — this function never carries it. Resolution guidance
+// (tell_thread/kill_thread/unlock_wallet once the answer's in) stays here.
+function describePendingItems(items, now = Date.now()) {
   if (!items.length) return null;
-  const freshAll = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt);
-  // mentionedAt stamps the moment this became "the model's problem to resolve" — background-
-  // checked (see mainAgentTurn's own comment) so the model speaking an item's answer/acknowledgment
-  // but never actually calling tell_thread/kill_task/unlock_wallet can't silently wedge
-  // hasActiveUnresolvedAsk shut for this user forever the way it once did.
-  if (freshAll.length) { freshAll[0].mentioned = true; freshAll[0].mentionedAt = Date.now(); } // this turn's one nudge-worthy item, if any
-  // Anything still unmentioned past that (a second, third... fresh item queued behind it) stays
-  // genuinely invisible here — not shown, not marked — so it gets its own real turn later instead
-  // of being buried under this one. Only items that have actually been shown (just-flipped above,
-  // or already mentioned on some earlier turn) appear at all.
-  const visible = items.filter((item) => item.mentioned);
-  if (!visible.length) return null;
-
-  const lines = visible.map((item) => {
-    if (item.kind === "wallet_pending") {
-      return `- task ${item.taskId} ${item.text} — still hasn't reached their phone; call ` +
-        `unlock_wallet(${JSON.stringify(item.taskId)}) whenever it's actually the right moment — that's the ` +
-        `thing that actually sends it. Call it bare; say something about it out loud in your NEXT response ` +
-        `instead (content in this same response as the call is never spoken).`;
-    }
+  // Pure now — no side effects. Every pending item is shown, every turn (reactive or proactive);
+  // nothing is hidden behind a "one fresh per turn" gate anymore. Each line carries how many times
+  // the item has actually been raised with the user and how long ago the last time was, so the
+  // model can make a real call about whether to bring it up again or let it go ("you've asked
+  // about the Uber twice, last 14m ago — maybe drop it"). Which single item (if any) the model is
+  // nudged to raise THIS turn is decided separately in mainAgentTurn (`offeredItem`); this
+  // function just lays out the full picture.
+  const lines = items.map((item) => {
     if (item.kind === "self_ask") {
-      // No taskId, no tell_thread/kill_task — this isn't task-originated, see flagQuestion's own
-      // comment. It clears itself the moment a real reactive turn happens; nothing to call here.
+      // No taskId, no tell_thread/kill_task — not task-originated (see flagQuestion). Clears itself
+      // on the next reactive turn; nothing to call here.
       return `- you asked: "${item.text}" — still waiting on their answer.`;
     }
-    return `- task ${item.taskId}: "${item.text}" — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once resolved.`;
+    const hist = item.mentionCount
+      ? ` [raised with them ${item.mentionCount}× so far, last ${agoText(item.mentionedAt, now)}]`
+      : ` [not raised with them yet]`;
+    if (item.kind === "wallet_pending") {
+      return `- task ${item.taskId} ${item.text}${hist} — still hasn't reached their phone; call ` +
+        `unlock_wallet(${JSON.stringify(item.taskId)}) bare when it's actually the right moment (that's what ` +
+        `sends it), then say something about it in your NEXT response.`;
+    }
+    return `- task ${item.taskId}: "${item.text}"${hist} — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once it's resolved.`;
   });
-  return `Pending, for your own context — resolve once you actually know the answer:\n${lines.join("\n")}`;
+  return `Everything still pending, for your context — you decide which of these (if any) is worth raising right now, and raise at most one:\n${lines.join("\n")}`;
 }
 
-// Builds the one-time "say this now" nudge for whichever single item describePendingItems just
-// marked fresh (see its own comment for why this moved out of the system prompt) — per-kind,
-// mirroring the same real content that used to live in describePendingItems' fresh-item text.
-// Used on BOTH proactive and reactive turns now — confirmed directly as a real, live bug, by
-// request: describePendingItems flips `mentioned` the instant an item is shown, on every turn,
-// but this nudge used to only ever get attached on a proactive turn (built as the whole final
-// message). A REACTIVE turn that happened to run describePendingItems right when an item went
-// fresh still flipped it to `mentioned: true` — with nothing anywhere actually telling the model
-// to say it — so it silently became "already asked" without ever being asked, permanently
-// blocking every later proactive check-in too (hasActiveUnresolvedAsk never clears). Now every
-// turn that marks something fresh also carries this nudge, one way or another — see the two call
-// sites below for how it's attached differently reactive vs proactive. Persisted into
-// mainAgentHistory like any other message once this turn completes (no sanitizing/stripping, by
-// request) — the model is expected to correctly read it later as "a background task told me
-// this," the same way it already has to distinguish other injected content (e.g. "(the user just
-// said, mid-task): ..." in runTask's own loop) from real speech.
-function buildFreshItemNudge(item) {
+// The per-item body of the "you may raise this one now" nudge mainAgentTurn appends for whichever
+// single item is currently due (see `offeredItem` there). Carries the item's own real text plus,
+// once it's been raised before, how many times and how long ago — so a re-raise reads as "still
+// need X?" rather than a cold first ask. Persisted into mainAgentHistory like any other message;
+// the model is expected to read it back later as injected context, not something the user said —
+// the same distinction it already makes for runTask's "(the user just said, mid-task): ..." lines.
+function offerNudge(item) {
   if (item.kind === "wallet_pending") {
-    // `item.text` already IS the thing worth saying — load_saved_card's fixed "needs a payment
-    // method," or whatever `context` the model gave ask_user_login (could be first-time
-    // collection, could be a retry explaining what just went wrong — this function doesn't need
-    // to know which; the model already said the right thing once, when it called the tool).
-    return `(A background task needs its login/payment released to your phone now — call ` +
-      `unlock_wallet(${JSON.stringify(item.taskId)}) bare, no reply text in this same response (it's silently ` +
-      `discarded); then, in your very next response, mention it naturally, in your own words, not a verbatim ` +
-      `read-out: "${item.text}")`;
+    return `a background task needs its login/payment released to the phone — call ` +
+      `unlock_wallet(${JSON.stringify(item.taskId)}) bare (no reply text in that same response, it's discarded), ` +
+      `then in your next response say, in your own words: "${item.text}".`;
   }
-  return `(A thread you own just reported back: "${item.text}" — this is just letting you know, not an ` +
-    `instruction to say anything right now. It's your call: bring it up in your own words if this is genuinely ` +
-    `worth telling the person about at this moment, resolve it yourself via tell_thread if you already have the ` +
-    `answer, or reply with nothing and no tool call if there's nothing worth saying yet — e.g. you're waiting ` +
-    `on sibling threads before you have a real answer to give.)`;
+  const hist = item.mentionCount
+    ? `you've already raised this ${item.mentionCount}× (last ${agoText(item.mentionedAt)}), so weigh whether ` +
+      `it's still worth another nudge or better to just let it go — `
+    : ``;
+  return `"${item.text}" — ${hist}your own words, not a verbatim read-out.`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
@@ -1189,21 +1190,26 @@ async function maybeSurfaceNow(userId) {
   // from the outside. Logged unconditionally (every call, not just the interesting ones) so the
   // full sequence of attempts is visible in diag.log, not just the one that (maybe) worked.
   const items = pendingItems.get(userId) ?? [];
-  const hasFreshItem = items.some((i) => !i.mentioned);
-  if (!hasFreshItem) { log("maybe_surface_now_skip", { userId, reason: "no_fresh_item" }); return; }
-  // Confirmed directly as a real gap, by request: without this, a fresh item could fire a
-  // proactive check-in while an EARLIER item was already asked and still sitting unresolved
-  // (mentioned: true, needsResolution: true — every kind sets this, see pendingItems' own
-  // comment) — piling a second thing onto the user on top of a question they haven't answered
-  // yet, instead of waiting for that one to actually resolve first. One outstanding ask at a
-  // time, same discipline describePendingItems already enforces for what's shown in a single
-  // turn (see its own comment), extended here to when a turn gets triggered at all.
-  const hasActiveUnresolvedAsk = items.some((i) => i.mentioned && i.needsResolution);
-  if (hasActiveUnresolvedAsk) { log("maybe_surface_now_skip", { userId, reason: "already_has_unresolved_ask" }); return; }
+  const now = Date.now();
+  if (!items.some((i) => i.needsResolution)) { log("maybe_surface_now_skip", { userId, reason: "nothing_unresolved" }); return; }
   if (dndUsers.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "dnd" }); return; }
   if (!clientIdle.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "not_confirmed_idle" }); return; }
+  // No more "one unresolved ask blocks everything" gate. Instead: fire only if at least one item is
+  // actually DUE — a fresh one, or one whose re-surface backoff has elapsed (pendingItemDue /
+  // PENDING_BACKOFF_MS). A question the user keeps not answering escalates 0 → 1m → 5m → 15m → 30m,
+  // so it stops re-pushing on every idle ping, while a genuinely new item from another task still
+  // gets through immediately. The model itself, given the full list plus how often/recently each
+  // has been raised, decides which single one (if any) is worth actually saying.
+  const due = items.filter((i) => pendingItemDue(i, now));
+  if (!due.length) {
+    const waits = items
+      .filter((i) => i.needsResolution && i.kind !== "self_ask")
+      .map((i) => (i.lastOfferedAt ?? now) + pendingBackoffMs(i.offerCount ?? 0) - now);
+    log("maybe_surface_now_skip", { userId, reason: "all_backing_off", nextDueInMs: waits.length ? Math.max(0, Math.min(...waits)) : null });
+    return;
+  }
   clientIdle.delete(userId); // consumed — about to occupy the conversation again
-  log("maybe_surface_now_firing", { userId });
+  log("maybe_surface_now_firing", { userId, dueCount: due.length, totalPending: items.length });
   // try/catch, not a bare await — confirmed directly as a real gap: nothing here used to catch a
   // thrown error, so a failure would just vanish as an unhandled rejection with zero trace in
   // diag.log, indistinguishable from "this branch was never reached at all." Whatever actually
@@ -1466,14 +1472,18 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     );
   }
 
-  // Captured BEFORE describePendingItems runs (which flips `mentioned` on this exact same object)
-  // so mainAgentTurn still knows which single item — if any — is the one worth nudging about this
-  // turn, without duplicating describePendingItems' own fresh/oldest-first selection logic. Used
-  // below to build the nudge (see buildFreshItemNudge's own comment for why that's a separate
-  // message/append rather than folded into pendingLine itself, and why it fires on reactive turns
-  // too now, not just proactive ones).
-  const freshItem = items.filter((item) => !item.mentioned).sort((a, b) => a.askedAt - b.askedAt)[0] ?? null;
-  const pendingLine = describePendingItems(items);
+  // The one pending item — if any — the model gets an explicit "you may raise this now" nudge for
+  // this turn: the oldest one currently DUE (fresh, or past its re-surface backoff — see
+  // pendingItemDue). Everything pending is still shown in full by describePendingItems; this only
+  // picks which single one gets the nudge, so the model isn't handed several to raise at once.
+  // Whether it actually raises it stays the model's call — it can stay silent, or resolve it via
+  // tell_thread/kill_thread if the user's message just answered it. Backoff bookkeeping for this
+  // item happens after the turn completes (see below).
+  const now = Date.now();
+  const offeredItem = items
+    .filter((i) => pendingItemDue(i, now))
+    .sort((a, b) => a.askedAt - b.askedAt)[0] ?? null;
+  const pendingLine = describePendingItems(items, now);
   if (pendingLine) systemLines.push(pendingLine);
 
   // Logged every turn, reactive or proactive, regardless of whether anything's pending — added
@@ -1481,11 +1491,16 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // hallucinate 'nothing pending' when something was really there." `pendingLine` is the literal
   // text (or null) that went into the system prompt this turn — the actual ground truth of what
   // the model was shown, not an inference from its own claims. `items` is the raw list underneath
-  // it (kind/mentioned/needsResolution per item) — note `mentioned` reflects state AFTER
-  // describePendingItems just ran (it flips true the instant an item is shown), not before.
+  // it (kind/needsResolution/mentionCount/offerCount per item, plus which one — if any — is the
+  // designated offer this turn). describePendingItems is pure now, so nothing here is a side effect.
   log("main_agent_pending_context", {
     proactive: !message,
-    items: items.map((i) => ({ taskId: i.taskId, kind: i.kind, mentioned: i.mentioned, needsResolution: i.needsResolution, text: i.text })),
+    offeredTaskId: offeredItem?.taskId ?? null,
+    items: items.map((i) => ({
+      taskId: i.taskId, kind: i.kind, needsResolution: i.needsResolution,
+      mentionCount: i.mentionCount ?? 0, offerCount: i.offerCount ?? 0,
+      dueNow: pendingItemDue(i, now), text: i.text,
+    })),
     pendingLine,
   }, { maxLen: 4000 });
 
@@ -1526,24 +1541,21 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     { role: "system", content: systemLines.join("\n\n") },
     ...priorMessages,
   ];
-  // No generic silence placeholder anymore — deleted outright, by request: the real proactive call
-  // site (maybeSurfaceNow) never invokes this with message:null unless hasFreshItem was already
-  // true, so `freshItem` is guaranteed non-null on the proactive branch below — there was never
-  // actually a case for a placeholder that just says "if nothing's pending, say nothing." Instead
-  // the whole message is the real, concrete nudge for whatever's actually pending (see
-  // buildFreshItemNudge's own comment for why this replaced the old generic version).
-  //
-  // On a REACTIVE turn (message present), `freshItem` might ALSO be non-null — describePendingItems
-  // just flipped it fresh as a side effect of building this exact turn's context, same as it would
-  // on a proactive one. Appending the nudge to the real message (not replacing it) is what actually
-  // fixes the bug this whole mechanism exists to prevent: an item marked "shown" with nothing
-  // anywhere actually telling the model to say it. "Answer what was just said, then fold this in"
-  // — never the other way around, and never silently skipped.
+  // REACTIVE turn (message present): answer what they said; then, if there's an offered item, the
+  // model either resolves it (their message was the answer) or decides whether it's worth folding a
+  // brief reminder in — its call, not forced. PROACTIVE turn (message null): maybeSurfaceNow only
+  // fires this when something's due, so offeredItem is non-null; the whole message is the check-in
+  // nudge. Either way the nudge is appended, never replaces the real message, and always says
+  // "answer them first."
   messages.push({
     role: "user",
     content: message
-      ? (freshItem ? `${message}\n\n(Also — answer that first, then fold this in naturally in the same reply: ${buildFreshItemNudge(freshItem)})` : message)
-      : buildFreshItemNudge(freshItem),
+      ? (offeredItem
+          ? `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`
+          : message)
+      : (offeredItem
+          ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Raise AT MOST ONE, and only if it's genuinely worth interrupting them for right now — e.g. "still want that Uber, or should I drop it?" — otherwise reply with nothing and no tool call. Best candidate: ${offerNudge(offeredItem)})`
+          : `(Nothing pending is due right now — reply with nothing and no tool call.)`),
   });
 
   const taskIds = [];
@@ -1627,6 +1639,28 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   }
   if (reply === null) reply = "Got it, I'll let you know."; // canned fallback — avoids ever coming back with nothing to speak
 
+  // Backoff bookkeeping for the item we offered this turn. `offerCount`/`lastOfferedAt` advance
+  // `lastOfferedAt` always advances — so a proactive check-in never fires again in the very next
+  // breath after any turn that just offered this item. `offerCount` (the backoff TIER: 0 → 1m → 5m
+  // → 15m → 30m, see pendingBackoffMs) advances only on PROACTIVE offers — the escalation is
+  // specifically about "stop proactively re-pushing the same unanswered thing," not about how much
+  // the user happens to be talking. `mentionCount`/`mentionedAt` (what the model sees as "raised
+  // with them N×") advance only when a proactive turn produced real spoken output that could have
+  // carried it — never on a reactive turn, whose reply is for the user's own message and can't be
+  // cleanly attributed. If the model resolved the item via tell_thread/kill_thread this turn it's
+  // already off the list and the `.includes` guard no-ops.
+  if (offeredItem && (pendingItems.get(userId) ?? []).includes(offeredItem)) {
+    offeredItem.lastOfferedAt = Date.now();
+    if (!message) {
+      offeredItem.offerCount = (offeredItem.offerCount ?? 0) + 1;
+      if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
+        offeredItem.mentionCount = (offeredItem.mentionCount ?? 0) + 1;
+        offeredItem.mentionedAt = Date.now();
+        offeredItem.mentioned = true;
+      }
+    }
+  }
+
   // Tells the client whether to stay in real-listening mode without needing the wake word again —
   // true whenever a real question is still pending, unanswered (dismissed-but-unresolved still
   // counts, same as never-dismissed — the sub-agent's still waiting either way), regardless of how
@@ -1668,7 +1702,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
 
 // Real text, not null — pushed through the same `message` path a genuine user turn uses, so it
 // reads to the model as one more thing in the conversation to react to, same convention every
-// other injected instruction here already uses (buildFreshItemNudge's nudges, runTask's own
+// other injected instruction here already uses (offerNudge's nudges, runTask's own
 // "(the user just said, mid-task): ..." lines) — no separate prompt-building path needed.
 const MISSED_TOOL_CALL_CHECK_PROMPT =
   "(Self-check, not a real message from them: last turn you called no tools, but something above is still " +
@@ -1680,7 +1714,7 @@ const MISSED_TOOL_CALL_CHECK_PROMPT =
 // Replaces the old timer-based watchdog (checkStuckItems/remindStuckItem/STUCK_REMINDER_MS/
 // liveTurnInFlight/recentlyActive, all deleted) that used to catch exactly one failure mode,
 // confirmed live: the model speaks an item's acknowledgment/answer out loud but never actually
-// calls tell_thread/kill_thread/unlock_wallet, silently wedging hasActiveUnresolvedAsk shut for that
+// calls tell_thread/kill_thread/unlock_wallet, silently leaving an item unresolvable for that
 // user forever, with nothing anywhere pointing at why. That version polled every 10s on a 90s
 // per-item clock, and needed its own race-avoidance machinery (liveTurnInFlight/recentlyActive) to
 // keep from firing into an answer that was already on its way in.

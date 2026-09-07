@@ -590,6 +590,100 @@ export function stripHrefLines(text) {
   return text.replace(/^[ \t]*- \/url: .*\n?/gm, "");
 }
 
+// --- [managed] annotation: mark form controls whose value the page owns in JS state, so a
+// synthetic `exec_js` write (el.value = ..., el.checked = ...) sets the DOM but never reaches
+// the framework — it looks filled, then submit reports it empty (hit directly on an Ashby form).
+// The accessibility tree can't show this: a React-controlled <input> and a plain one are both
+// just `textbox`. So we resolve each control line to its live DOM node and check for the generic
+// tells — no per-framework or per-site logic, just "is a JS layer between me and this value":
+//   * contentEditable            -> no .value to write at all
+//   * el._valueTracker           -> React is rendering this input (controlled or not)
+//   * __reactFiber$/__reactProps -> React-attached node
+//   * __vue__ / Vue3 / Angular   -> other frameworks attached
+//   * ARIA widget, non-native tag -> value lives in component state, only a real gesture moves it
+// A `[managed]` tag means: use typeText / clickRef (real keystrokes/clicks), not a value-set.
+// Over-tagging is safe — real gestures work on plain inputs too; the reverse is what fails.
+//
+// Second job of the same DOM pass: report what the FRAMEWORK thinks the value is, so a click
+// or type that set the DOM but never reached the framework (React radio whose onChange never
+// fired, etc.) is visible on the very next snapshot instead of only at submit. We read React's
+// rendered prop (el[__reactProps$…].value/.checked), falling back to el._valueTracker — React's
+// own "last value I synced" record — and compare it to the element's own DOM value/checked
+// (read here in the same pass, NOT parsed out of the aria text, which renders some values as a
+// child line rather than inline and would give false mismatches). Emitted as `[react: …]` ONLY
+// on disagreement; a clean line means it registered. Sensitive refs (type_saved) never print
+// the value — just `[react: differs]`.
+const FIELD_STATE = (el) => {
+  const out = { managed: false, kind: null, mismatch: false, reactShows: null };
+  if (!el) return out;
+  const own = Object.keys(el);
+  const reactKey = own.find((k) => k.startsWith("__reactProps$"));
+  out.managed =
+    el.isContentEditable ||
+    !!el._valueTracker ||
+    !!reactKey ||
+    own.some((k) => k.startsWith("__reactFiber$")) ||
+    !!(el.__vue__ || el.__vueParentComponent) ||
+    "__ngContext__" in el ||
+    ((el.tagName !== "INPUT" && el.tagName !== "SELECT" && el.tagName !== "TEXTAREA") &&
+      !!el.matches &&
+      el.matches(
+        "[role=combobox],[role=listbox],[role=checkbox],[role=radio],[role=switch],[role=spinbutton],[role=slider],[role=textbox],[role=searchbox]",
+      ));
+
+  const props = reactKey ? el[reactKey] : null;
+  const type = el.getAttribute ? el.getAttribute("type") || "" : "";
+  if (el.tagName === "INPUT" && (type === "checkbox" || type === "radio")) {
+    let react = null;
+    if (props && typeof props.checked === "boolean") react = props.checked;
+    else if (el._valueTracker) react = el._valueTracker.getValue() === "true";
+    if (react !== null && react !== el.checked) {
+      out.kind = "toggle";
+      out.mismatch = true;
+      out.reactShows = react ? "checked" : "unchecked";
+    }
+  } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+    let react = null;
+    if (props && props.value != null) react = String(props.value);
+    else if (el._valueTracker) react = el._valueTracker.getValue();
+    if (react !== null && react.trim() !== String(el.value).trim()) {
+      out.kind = "text";
+      out.mismatch = true;
+      out.reactShows = react.trim() === "" ? "empty" : react.trim().slice(0, 80);
+    }
+  }
+  return out;
+};
+// Only worth the DOM round trip for lines that are actually a value-bearing control.
+const CONTROL_LINE = /\b(textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider)\b/;
+
+async function annotateManaged(taskId, root, snap) {
+  const tracked = sensitiveRefs.get(taskId) ?? new Set();
+  const lines = [...snap.matchAll(/^[^\n]*\[ref=([a-z0-9]+)\][^\n]*$/gm)].filter((m) => CONTROL_LINE.test(m[0]));
+  if (lines.length === 0) return snap;
+  const states = await Promise.all(
+    lines.map((m) => root.locator(`aria-ref=${m[1]}`).evaluate(FIELD_STATE).catch(() => ({ managed: false }))),
+  );
+  let out = snap;
+  lines.forEach((m, i) => {
+    const line = m[0];
+    const ref = m[1];
+    const st = states[i] || {};
+    let add = "";
+    if (st.managed && !line.includes("[managed]")) add += " [managed]";
+    if (st.mismatch && !line.includes("[react:")) {
+      add +=
+        st.kind === "text" && tracked.has(ref)
+          ? " [react: differs]"
+          : st.kind === "text"
+            ? ` [react: ${st.reactShows === "empty" ? "empty" : JSON.stringify(st.reactShows)}]`
+            : ` [react: ${st.reactShows}]`;
+    }
+    if (add) out = out.replace(line, line.replace(`[ref=${ref}]`, `[ref=${ref}]${add}`));
+  });
+  return out;
+}
+
 export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame, interactive = true } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
@@ -614,6 +708,10 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
   // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
   // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
   if (interactive) snap = filterInteractive(snap);
+  // After filtering (fewer refs to resolve): tag [managed] controls (page owns the value in JS
+  // state) and flag any [react: …] mismatch where a fill didn't reach the framework — see
+  // annotateManaged.
+  snap = await annotateManaged(taskId, root, snap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -839,15 +937,25 @@ function redactSecretValuesDeep(taskId, result) {
 // widgets (autocomplete/typeahead especially) only respond to genuine input.
 // locator.pressSequentially / .press go through Input.dispatchKeyEvent, which is
 // indistinguishable from real hardware at the browser level. ---
-
-export async function typeText(taskId, userId, { ref, text, pressEnter = false, frame, timeout = 5000 } = {}) {
+//
+// No timeout on the typing itself (timeout: 0 — omitting it falls back to Playwright's 30s
+// default, which is still a budget): at ~15ms/keystroke a long free-text answer (an
+// essay-length "why this company") blows past any fixed budget and Playwright aborts
+// mid-string, leaving a half-typed field. A partial type is worse than a slow one —
+// the model then re-types and the leftover text lands wherever the caret stopped,
+// scrambling the field. The focus click keeps a short timeout so a stale ref still
+// fails fast; once we're actually typing we let it run to completion.
+// Field is selected + cleared first so a re-call overwrites rather than appends.
+export async function typeText(taskId, userId, { ref, text, pressEnter = false, frame } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   try {
     const locator = root.locator(`aria-ref=${ref}`);
-    await locator.click({ timeout }); // real click to focus, same trust concern as typing
-    await locator.pressSequentially(text, { delay: 30, timeout });
-    if (pressEnter) await locator.press("Enter", { timeout });
+    await locator.click({ timeout: 5000 }); // real click to focus, same trust concern as typing
+    await locator.press("ControlOrMeta+a", { timeout: 0 }).catch(() => {});
+    await locator.press("Delete", { timeout: 0 }).catch(() => {});
+    await locator.pressSequentially(text, { delay: 15, timeout: 0 });
+    if (pressEnter) await locator.press("Enter", { timeout: 0 });
     return { result: "typed" };
   } catch (e) {
     return { error: String(e.message ?? e) };

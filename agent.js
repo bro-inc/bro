@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, clickRef, currentUrl, fileUpload, runShell, drainRecentDownloads } from "./tools.js";
 import { listFiles } from "./files.js";
 import {
   PROVIDERS as LOGIN_PROVIDERS,
@@ -523,7 +523,7 @@ const tools = [
     type: "function",
     function: {
       name: "exec_js",
-      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'.",
+      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type into a plain field: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'. This does NOT work on fields the snapshot marks [managed] (a JS framework owns the value) — use type_text / click_ref for those.",
       parameters: {
         type: "object",
         properties: {
@@ -532,6 +532,52 @@ const tools = [
           frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
         },
         required: ["js"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "type_text",
+      description:
+        "Type into a field with real CDP keystrokes (clicks it to focus, then types character by " +
+        "character) — indistinguishable from a human at the browser level. Use this instead of exec_js " +
+        "for any field the snapshot marks [managed]: those are owned by a JS framework (React/Vue/etc.) " +
+        "or are custom widgets, and a synthetic value-set sets the DOM but never reaches the framework, " +
+        "so the form still treats the field as empty on submit. Also use it for masked inputs, " +
+        "type-ahead/autocomplete, and anything that reacts per keystroke. Not for credentials/card fields " +
+        "— use type_saved for those. REPLACES the field's entire contents (it selects-all + deletes " +
+        "first), so always pass the complete final value — never a fragment to append. No length or time " +
+        "limit; a long essay answer in one call is fine.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the field, from a snapshot" },
+          text: { type: "string", description: "Text to type" },
+          pressEnter: { type: "boolean", description: "Press Enter after typing (e.g. to pick a typed-in autocomplete option)" },
+          frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
+        },
+        required: ["ref", "text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "click_ref",
+      description:
+        "Click an element with a real CDP mouse event (trusted input). Use this instead of exec_js el.click() " +
+        "for [managed] choice controls — radios, checkboxes, switches, and the options inside a custom " +
+        "dropdown/listbox/radiogroup: setting el.checked or el.value won't register with the framework. " +
+        "Flow for a custom dropdown: click_ref the trigger to open it, snapshot, then click_ref the option " +
+        "by its ref. Also the right call for Submit/Confirm/Pay buttons that gate on trusted input.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the element to click, from a snapshot" },
+          frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
+        },
+        required: ["ref"],
       },
     },
   },
@@ -808,6 +854,8 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "diff") { const r = await diffSnapshots(taskId, userId, args); maybeUnlockGrep(taskId, r); return r; }
   if (name === "grep") return runGrep(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
+  if (name === "type_text") return typeText(taskId, userId, args);
+  if (name === "click_ref") return clickRef(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   if (name === "load_saved_card") return resolveLoadSavedCard(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
@@ -871,6 +919,7 @@ export async function runTask(userId, userPrompt) {
         "Prefer navigate over guessing through a search engine when you already know the target site's URL. After any action that should change the page, prefer diff over re-snapshotting blind — it directly shows what changed instead of making you search for it. " +
         "Re-snapshot if a ref stops resolving (the page changed). When a modal/dialog/drawer/popup just opened (e.g. right after a click), snapshot it directly with { selector: '[role=\"dialog\"]' } (or whatever selector fits) instead of snapshotting the whole page — cheaper, and less to read. " +
         "When reading exec_js results with many similar items (e.g. seat availability), batch the query into one call (map/filter/join) rather than querying one item per tool call — that wastes turns fast. " +
+        "Filling form fields: a snapshot marks a field [managed] when a JS framework (React/Vue/etc.) or a custom widget owns its value. On a [managed] field an exec_js value-set (el.value = ..., el.checked = ...) updates the DOM but never reaches the framework — it looks filled, then the form rejects it as empty on submit. Use type_text for [managed] text fields and click_ref for [managed] choice controls (radio/checkbox/switch, and options inside a custom dropdown: click_ref the trigger, snapshot, click_ref the option). Plain (unmarked) fields are fine to set with exec_js. A `[react: ...]` tag on a field means the framework's value disagrees with what's on screen — your fill didn't register; redo it with type_text / click_ref and re-snapshot until the tag is gone. A snapshot with no [react: ...] tags means everything registered. " +
         "Ask, don't guess: call ask_user for anything you're missing (quantity, date, which option, which linked account) rather than inventing a realistic-looking value. " +
         "For anything involving documents — applying to a job, uploading a résumé or cover letter, downloading or editing a file — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (use its `selector` arg for the hidden file inputs job forms use), and shell runs commands inside that workspace only (install packages, rewrite a PDF/DOCX with python, etc.) — it can't see anything outside it. Downloads save into the workspace on their own — clicking a real download link works, and so does navigating straight to a file's download URL (e.g. a Google Doc's /export?format=docx). Start such a task by calling list_files. " +
         "Never type a username/password/card value yourself, not even via exec_js — a snapshot shows real field values as plain text, so anything typed that way leaks straight back into your own context on the next snapshot. Use type_saved instead. Reading a value back out the same way (el.value, outerHTML, or any exec_js on/near a field type_saved just filled) is redacted too and won't tell you anything — if you need to know whether a type_saved field is accepted, check for a validation state (an \"invalid\"/error class or message near it), not its contents. " +
@@ -927,7 +976,9 @@ export async function runTask(userId, userPrompt) {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);
     needsGrep.delete(taskId);
-    await closePage(taskId);
+    // KEEP_OPEN=1 (CLI dev only): leave the headed Chromium up on whatever page the run
+    // ended on so a human can eyeball / finish the last click. Process is parked below.
+    if (process.env.KEEP_OPEN !== "1") await closePage(taskId);
     benchReport(Date.now() - runStartedAt);
   }
 
@@ -946,5 +997,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
     console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);
+    if (process.env.KEEP_OPEN === "1") {
+      console.log("\n🪟  KEEP_OPEN=1 — browser left open. Ctrl+C this process to close it.");
+      setInterval(() => {}, 1 << 30); // park forever
+    }
   });
 }

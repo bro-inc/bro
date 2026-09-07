@@ -18,7 +18,7 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
-const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
@@ -320,6 +320,23 @@ async function resolvePage(taskId, userId) {
     const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
     context = browser.contexts()[0];
     cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
+  } else if (process.env.REMOTE_CDP_URL) {
+    // Our own cloud-browser box (see cloud-browser/): one long-lived headful Chrome in a
+    // container, its DevTools port fronted by a token-checked proxy, profile dir on a persistent
+    // volume so cookies/localStorage/IndexedDB survive restarts — the self-hosted equivalent of
+    // the Browserbase persistent Context below. Same attach-only shape as LOCAL_CDP_URL: connect,
+    // reuse the one persistent context, open a fresh tab. REMOTE_CDP_TOKEN rides in the
+    // Authorization header (Playwright sends it on both the /json/version probe and the websocket
+    // upgrade) rather than the URL, so it can't land in a log line the way a query param would.
+    // Single container = single browser = single context: concurrent tasks share it as separate
+    // tabs, not isolated sessions — fine for one user iterating, not a multi-tenant story.
+    const browser = await chromium.connectOverCDP(process.env.REMOTE_CDP_URL, {
+      headers: process.env.REMOTE_CDP_TOKEN
+        ? { Authorization: `Bearer ${process.env.REMOTE_CDP_TOKEN}` }
+        : undefined,
+    });
+    context = browser.contexts()[0];
+    cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
@@ -353,7 +370,7 @@ async function resolvePage(taskId, userId) {
   // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
   // blank page anyway, so opening a new one is harmless there too. Browserbase sessions start from
   // a single blank page already, so pages()[0] there is unambiguous and left as-is.
-  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
+  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);
@@ -618,6 +635,104 @@ export function stripHrefLines(text) {
   return text.replace(/^[ \t]*- \/url: .*\n?/gm, "");
 }
 
+// --- [managed] / [react: …] annotation: mark form controls whose value the page owns in JS
+// state, so a synthetic `exec_js` write (el.value = …, el.checked = …) sets the DOM but never
+// reaches the framework — it looks filled, then submit reports it empty (hit directly on an
+// Ashby form). The accessibility tree can't show this: a React-controlled <input> and a plain
+// one are both just `textbox`. So we resolve each control line to its live DOM node and check
+// the generic tells — no per-framework or per-site logic, just "is a JS layer between me and
+// this value":
+//   * contentEditable            -> no .value to write at all
+//   * el._valueTracker           -> React is rendering this input (controlled or not)
+//   * __reactFiber$/__reactProps -> React-attached node
+//   * __vue__ / Angular          -> other frameworks attached
+//   * ARIA widget, non-native tag -> value lives in component state, only a real gesture moves it
+// A `[managed]` tag means: use type_text / click_ref (real keystrokes/clicks), not a value-set.
+// Over-tagging is safe — real gestures work on plain inputs too; the reverse is what fails.
+//
+// Second job of the same DOM pass: report what the FRAMEWORK thinks the value is, so a click or
+// type that set the DOM but never reached the framework (a React radio whose onChange never
+// fired, etc.) is visible on the very next snapshot instead of only at submit. We read React's
+// rendered prop (el[__reactProps$…].value/.checked), falling back to el._valueTracker — React's
+// own "last value I synced" record — and compare it to the element's own DOM value/checked (read
+// here in the same pass, NOT parsed out of the aria text, which renders some values as a child
+// line and would give false mismatches). Emitted as `[react: …]` ONLY on disagreement; a clean
+// line means it registered. A framework value that hits the same redaction as the snapshot text
+// (a credential/card value type_saved filled) prints as `[react: differs]`, never the value.
+const FIELD_STATE = (el) => {
+  const out = { managed: false, kind: null, mismatch: false, reactShows: null };
+  if (!el) return out;
+  const own = Object.keys(el);
+  const reactKey = own.find((k) => k.startsWith("__reactProps$"));
+  out.managed =
+    el.isContentEditable ||
+    !!el._valueTracker ||
+    !!reactKey ||
+    own.some((k) => k.startsWith("__reactFiber$")) ||
+    !!(el.__vue__ || el.__vueParentComponent) ||
+    "__ngContext__" in el ||
+    ((el.tagName !== "INPUT" && el.tagName !== "SELECT" && el.tagName !== "TEXTAREA") &&
+      !!el.matches &&
+      el.matches(
+        "[role=combobox],[role=listbox],[role=checkbox],[role=radio],[role=switch],[role=spinbutton],[role=slider],[role=textbox],[role=searchbox]",
+      ));
+
+  const props = reactKey ? el[reactKey] : null;
+  const type = el.getAttribute ? el.getAttribute("type") || "" : "";
+  if (el.tagName === "INPUT" && (type === "checkbox" || type === "radio")) {
+    let react = null;
+    if (props && typeof props.checked === "boolean") react = props.checked;
+    else if (el._valueTracker) react = el._valueTracker.getValue() === "true";
+    if (react !== null && react !== el.checked) {
+      out.kind = "toggle";
+      out.mismatch = true;
+      out.reactShows = react ? "checked" : "unchecked";
+    }
+  } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+    let react = null;
+    if (props && props.value != null) react = String(props.value);
+    else if (el._valueTracker) react = el._valueTracker.getValue();
+    if (react !== null && react.trim() !== String(el.value).trim()) {
+      out.kind = "text";
+      out.mismatch = true;
+      out.reactShows = react.trim() === "" ? "empty" : react.trim().slice(0, 80);
+    }
+  }
+  return out;
+};
+// Only worth the DOM round trip for lines that are actually a value-bearing control.
+const CONTROL_LINE = /\b(textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider)\b/;
+
+async function annotateManaged(taskId, root, snap) {
+  const lines = [...snap.matchAll(/^[^\n]*\[ref=([a-z0-9]+)\][^\n]*$/gm)].filter((m) => CONTROL_LINE.test(m[0]));
+  if (lines.length === 0) return snap;
+  const states = await Promise.all(
+    lines.map((m) => root.locator(`aria-ref=${m[1]}`).evaluate(FIELD_STATE).catch(() => ({ managed: false }))),
+  );
+  let out = snap;
+  lines.forEach((m, i) => {
+    const line = m[0];
+    const ref = m[1];
+    const st = states[i] || {};
+    let add = "";
+    if (st.managed && !line.includes("[managed]")) add += " [managed]";
+    if (st.mismatch && !line.includes("[react:")) {
+      if (st.kind === "text") {
+        // Route the framework's value through the same redaction the snapshot text got — if it
+        // comes back changed, it was a credential/card value: say "differs", never print it.
+        const safe = redactSnapshot(taskId, st.reactShows);
+        add += safe !== st.reactShows
+          ? " [react: differs]"
+          : ` [react: ${st.reactShows === "empty" ? "empty" : JSON.stringify(st.reactShows)}]`;
+      } else {
+        add += ` [react: ${st.reactShows}]`;
+      }
+    }
+    if (add) out = out.replace(line, line.replace(`[ref=${ref}]`, `[ref=${ref}]${add}`));
+  });
+  return out;
+}
+
 export async function takeSnapshot(taskId, userId, { ref, selector, scope = "main", frame, interactive = true } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
@@ -642,6 +757,10 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
   // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
   // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
   if (interactive) snap = filterInteractive(snap);
+  // After filtering (fewer refs left to resolve): tag [managed] controls (page owns the value in
+  // JS state) and flag any [react: …] mismatch where a fill didn't reach the framework — see
+  // annotateManaged.
+  snap = await annotateManaged(taskId, root, snap);
 
   const path = `${SNAPSHOT_DIR}${Date.now()}.txt`;
   await fs.promises.writeFile(path, snap);
@@ -868,22 +987,29 @@ function redactSecretValuesDeep(taskId, result) {
 // locator.pressSequentially / .press go through Input.dispatchKeyEvent, which is
 // indistinguishable from real hardware at the browser level. ---
 
-export async function typeText(taskId, userId, { ref, text, pressEnter = false, frame, timeout = 5000 } = {}) {
+// No timeout on the typing itself: at ~15ms/keystroke a long free-text answer (an essay-length
+// "why this company") blows past any fixed budget and Playwright aborts mid-string, leaving a
+// half-typed field — worse than a slow one, because the model then re-types and the leftover
+// lands wherever the caret stopped, scrambling the field. The focus click keeps a short timeout
+// so a stale ref still fails fast; once we're actually typing we let it run to completion.
+//
+// Select the field's whole contents first so a re-call OVERWRITES instead of appending at the
+// caret (typing replaces a live selection). An earlier version pulled clearing out entirely over
+// a Mac-vs-Linux keybinding worry (Control+a is "move to line start" in a macOS-hosted Chrome
+// field, not select-all) — and confirmed directly that `press("ControlOrMeta+a")` doesn't
+// reliably trigger the browser's select-all edit command over CDP anyway (it appended).
+// `selectText()` is a real DOM selection, not a keybinding, so it's the portable form; best-effort
+// (`.catch`), so on an element where it doesn't apply this degrades to plain append rather than
+// throwing.
+export async function typeText(taskId, userId, { ref, text, pressEnter = false, frame } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
   try {
     const locator = root.locator(`aria-ref=${ref}`);
-    await locator.click({ timeout }); // real click to focus, same trust concern as typing
-    // No baked-in select-all/clear here — tried keyboard-shortcut clearing twice (first
-    // Control+a, then Home/Shift+End when that turned out to be a Mac-vs-Linux keybinding
-    // mismatch — Control+a isn't select-all in a macOS-hosted Chrome text field, it's "move to
-    // start of line") and pulled both back out, by request: a fixed keystroke sequence baked into
-    // this primitive is exactly the kind of thing that silently behaves differently across
-    // machines/frameworks, and the failure mode (prepending or appending onto a wrong value
-    // instead of replacing it) is invisible from here. The model is expected to know whether a
-    // field actually needs clearing first from context (e.g. a retry) and do it itself.
-    await locator.pressSequentially(text, { delay: 30, timeout });
-    if (pressEnter) await locator.press("Enter", { timeout });
+    await locator.click({ timeout: 5000 }); // real click to focus, same trust concern as typing
+    await locator.selectText({ timeout: 2000 }).catch(() => {});
+    await locator.pressSequentially(text, { delay: 15, timeout: 0 });
+    if (pressEnter) await locator.press("Enter", { timeout: 0 });
     return { result: "typed" };
   } catch (e) {
     return { error: String(e.message ?? e) };
@@ -908,7 +1034,12 @@ export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout });
-    // No baked-in clear here either — same reasoning as typeText above.
+    // Select the field's whole contents first so a retry OVERWRITES rather than appending onto a
+    // wrong value (hit directly: a "verify password" field re-typed after a mismatch ended up
+    // holding both values concatenated, so it still didn't match). selectText() is a real DOM
+    // selection, not a keybinding, so it's portable where Control+a wasn't — see typeText's own
+    // note. Best-effort: on a widget where it doesn't apply this degrades to plain append.
+    await locator.selectText({ timeout: 2000 }).catch(() => {});
     await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {

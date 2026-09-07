@@ -138,10 +138,25 @@ blast radius from scraped content), and `exec_js` (run JS against a ref or the p
 an async-function body, so `await` — a timed wait or a poll loop — works directly in one
 call). `click_ref` is a real, trusted Playwright click by ref, preferred whenever a ref is in
 hand; `exec_js`'s own click is the documented fallback for widgets a trusted click doesn't
-move. `type_saved({fields: [{ref, field}, ...]})` types one or more saved credential/card
+move. `type_text({ref, text})` types real CDP keystrokes into a field (selects the existing
+contents first so it overwrites, not appends; no keystroke timeout so a long free-text answer
+doesn't truncate mid-string). Both `type_text` and `click_ref` are the required path for a
+field the snapshot marks `[managed]` — see below. `type_saved({fields: [{ref, field}, ...]})` types one or more saved credential/card
 values via real keystrokes in one call — the value never becomes a string the model wrote or
 read, and the field is redacted in every later snapshot; returns a per-field ok/error rather
 than failing the whole call on one miss.
+
+`[managed]` / `[react:]` snapshot tags (`annotateManaged` in `tools.js`, one batched DOM pass
+in `takeSnapshot` after interactive-filtering): a JS framework (React/Vue/Angular) or a custom
+ARIA widget accepts a synthetic `exec_js` value-set into the DOM but never tells the framework,
+so a form looks filled then rejects the field as empty on submit. Each control the page owns in
+JS state (`_valueTracker` / `__reactFiber$` / `__vue__` / `__ngContext__` / contenteditable /
+ARIA-widget-on-non-native-tag) is tagged `[managed]` — the model is steered to `type_text` /
+`click_ref` for those, never `exec_js`. The same pass appends `[react: <value>]` when the
+framework's own value disagrees with the DOM value (a fill that didn't register), so it's
+visible on the next snapshot instead of only at submit; a value that hits the credential/card
+redaction prints `[react: differs]`, never the value. Over-tagging is safe (real gestures work
+on plain inputs too); the reverse is the failure.
 
 Two sub-agent-only tools: `search` (see below) and `spawn_tabs` (see Architecture above).
 File tools (`list_files`/`upload_file`/`shell`) are covered in File workspace below.
@@ -291,7 +306,7 @@ the model skips driving a search-engine page. Pluggable behind `SEARCH_PROVIDER`
 to tasks and tabs, not the main agent.
 
 ## Local vs. production browser (`resolvePage` in `tools.js`)
-Three paths, tried in this order:
+Four paths, tried in this order:
 
 - **`LOCAL_STORAGE_STATE_FILE`** — every task gets its own real, disposable Chrome process,
   seeded with cookies/localStorage from a small storageState snapshot (not a full profile
@@ -306,6 +321,15 @@ Three paths, tried in this order:
   shares that one browser process (not real concurrency), and its cookies persist across
   runs — useful for driving one already-logged-in browser directly, or for capturing a
   storageState snapshot from it.
+- **`REMOTE_CDP_URL`** (+ `REMOTE_CDP_TOKEN`) — our own self-hosted cloud browser (see
+  `cloud-browser/`): one long-lived headful Chromium in a Railway container, DevTools port
+  fronted by a token-checked proxy (`cloud-browser/proxy.mjs`), profile dir on a persistent
+  volume so cookies/localStorage/IndexedDB survive restarts. Attach-only, same shape as
+  `LOCAL_CDP_URL` but remote and authenticated; the token rides in the `Authorization`
+  header, never the URL. One container = one browser = one shared context: concurrent tasks
+  are separate tabs in it, not isolated sessions. The self-hosted equivalent of the
+  Browserbase Context, on a box you can shell into; flat ~$5–10/mo instead of per-session
+  metering, at the cost of no CAPTCHA/proxy/stealth infra and no real fan-out.
 - **Browserbase** (production/cloud) — every session runs against one persistent Browserbase
   Context (`getOrCreateContextId`, cached to `data/browserbase/context.json`), so
   cookies/localStorage carry over between runs instead of starting cold. `closePage`
@@ -401,7 +425,8 @@ on a slower ARM target).
 `.env` (gitignored) needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY`
 (`MODEL_PROVIDER=grok`), `WALLET_MASTER_KEY` (any long random string), and either
 `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or a local browser path (see above). Optional:
-`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev), `PORT`/
+`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev),
+`REMOTE_CDP_URL`+`REMOTE_CDP_TOKEN` (self-hosted cloud browser, `cloud-browser/`), `PORT`/
 `UI_BRIDGE_PORT` (server listen port — `PORT` wins, it's the PaaS convention), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 

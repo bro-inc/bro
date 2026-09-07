@@ -6,6 +6,7 @@ import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import Browserbase from "@browserbasehq/sdk";
 import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
+import { siteMemoryForUrl } from "./memory.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -402,7 +403,18 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
   const page = await resolvePage(taskId, userId);
   try {
     await page.goto(url, { waitUntil: "load", timeout });
-    return { result: page.url() };
+    const landed = page.url();
+    // Fold in whatever the assistant has saved about this site (past orders, which login to use,
+    // the résumé filename) so the thread has it the moment it arrives — it's the only way that
+    // memory reaches a thread (there's no read tool).
+    // Best-effort: a memory read must never turn a successful navigation into an error.
+    let siteMemory = "";
+    try {
+      siteMemory = siteMemoryForUrl(userId, landed);
+    } catch {
+      /* ignore — navigation still succeeded */
+    }
+    return { result: landed, ...(siteMemory ? { site_memory: siteMemory } : {}) };
   } catch (e) {
     const msg = String(e.message ?? e);
     // Navigating straight to a file URL (a Google Docs `/export?format=docx`, a direct PDF

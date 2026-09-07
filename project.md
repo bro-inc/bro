@@ -14,11 +14,13 @@ OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=deepseek|grok` in `.env`
 Three layers, one shared execution primitive underneath:
 
 - **Main agent** (`agent.js`'s `mainAgentTurn`) — the only thing the user talks to. Small
-  and fast, no browser/wallet tools, five tools total: `run_thread`/`tell_thread`/
-  `kill_thread`, `unlock_wallet`, `flag_question`. Starts, redirects, and ends threads;
-  relays questions between a thread and the person. No scripted rules for *when* to do any
-  of this — the system prompt states the goal (be proactive, do the work, only involve the
-  user when you genuinely need them) and leaves the judgment calls to the model.
+  and fast, no browser/wallet tools: `run_thread`/`tell_thread`/`kill_thread`,
+  `unlock_wallet`, `flag_question`, plus a jailed `shell` (its one job here: editing the
+  long-term memory files — memory is otherwise always auto-injected, no read tool). Starts,
+  redirects, and ends threads; relays questions between a thread and the person. No scripted
+  rules for *when* to do any of this — the system prompt states the goal (be proactive, do
+  the work, only involve the user when you genuinely need them) and leaves the judgment calls
+  to the model.
 - **Threads** (`runTask`, depth 0) — one per real piece of work ("book these movie
   tickets," "apply to this job"), each with its own real Chrome tab and the full
   browser/wallet/file tool surface. Any number run concurrently.
@@ -233,6 +235,26 @@ after 120s, and on macOS run under `sandbox-exec` denying `file-read-data` (cont
 path metadata — a blanket path-level deny broke Java's classloader) and all writes under
 `$HOME` except the workspace subtree. Network is allowed (pip needs it). No jail on Linux yet
 (Railway) beyond cwd + stripped env — a real container/nsjail boundary isn't built.
+
+## Long-term memory (`memory.js`)
+The assistant's own notebook about the person, plain markdown. A hidden subtree of the file
+workspace so the jailed `shell` reaches it by relative path and `list_files` (skips dotfiles)
+never surfaces it: `<workspace>/.memory/MEMORY.md` (global — preferences, people, recurring
+facts) and `<workspace>/.memory/sites/<domain>.md` (per-site — what was ordered here last
+time, which login is used, the résumé filename). Single-machine known gap, same as the
+workspace itself. Never executed, only read back as prose.
+
+**No memory tools.** Reading is pure auto-injection: global memory into every main-agent turn
+(a `systemLines` block), per-site memory into a thread the moment it lands — `navigateTo`
+folds `siteMemoryForUrl(userId, landedUrl)` into its result as `site_memory` (exact host,
+then registrable parent, so `order.dominos.com` picks up a `dominos.com` note). Writing is
+the ordinary `shell`: `cat`/`grep`/`sed`/`>>` against `.memory/…` to append a fact, fix a
+line, merge duplicates, reorganize. `memory.js` is just path resolution + the read helpers.
+
+`shell` is therefore now on the **main agent** too (its only use there) — same `runShell`
+jail as threads (cwd = workspace, secrets stripped from the child env, macOS `sandbox-exec`).
+Soft size guidance only (`GLOBAL_MEMORY_SOFT_CAP` = 12k, surfaced in the prompt); nothing
+enforces it. Card numbers / passwords never go here — that's the wallet.
 
 ## Search (`search.js`)
 `search({query, numResults})` — web results (title, url, snippet) straight into context, so

@@ -917,15 +917,17 @@ class BroBackgroundService : Service() {
    *  would transcribe the assistant's own voice right back at itself (TTS plays through the
    *  speaker, about as physically "near" the mic as a real person's voice ever gets). */
   private fun speak(text: String, onDone: (() -> Unit)?) {
-    // Always mirror the line to the app's transcript (shown as chat in text mode, kept for
-    // scrollback otherwise). `appOpen` = a JS listener actually received it ≈ WebView foregrounded.
-    val appOpen = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
+    // Always mirror the line to the app's transcript (rendered as chat in text mode, kept for
+    // scrollback otherwise). Fire-and-forget — a no-op if the WebView isn't there to receive it.
+    BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
 
-    // Text mode suppresses speech ONLY while the app is foregrounded — you're looking at a bubble
-    // you can read. Backgrounded (a proactive push, or a reply to something you said while away),
-    // text is useless, so speak it. Second clause is the hands-off gate: hands-off off + app not
-    // foregrounded = stay fully silent (turned off because it's mis-hearing, or out of range).
-    val shouldSpeak = (!textMode || !appOpen) && (handsOff || appOpen)
+    // `foregrounded` = the Activity is actually VISIBLE (between onStart/onStop), not just "process
+    // alive" — pressing Home flips it false even though the plugin instance is still around.
+    // Text mode suppresses speech ONLY while foregrounded (you're looking at a bubble you can
+    // read); backgrounded, text is useless so it speaks. Second clause is the hands-off gate:
+    // hands-off off + not foregrounded = stay fully silent (mis-hearing, or out of range).
+    val foregrounded = BroBackgroundPlugin.isForegrounded()
+    val shouldSpeak = (!textMode || !foregrounded) && (handsOff || foregrounded)
     if (!shouldSpeak) {
       onDone?.invoke()
       return

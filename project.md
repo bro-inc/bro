@@ -328,10 +328,13 @@ service on launch):
 - **text** (`setTextMode`, default off) — OUTPUT. On: `speak()` renders the reply as an
   `agentText` chat message instead of hitting `/tts`. Doesn't touch the mic.
 
-`speak()` = `(!textMode || !appOpen) && (handsOff || appOpen)`: text mode silences speech only
-while the app is foregrounded (you can read the bubble); backgrounded, everything — proactive
-pushes included — is spoken. The `handsOff`-off + not-foregrounded case stays fully silent.
-It **always** mirrors the line to the WebView as `agentText`, and every
+`speak()` = `(!textMode || !fg) && (handsOff || fg)` where `fg` is
+`BroBackgroundPlugin.isForegrounded()` — a real visibility flag toggled in the plugin's
+`handleOnStart`/`handleOnStop`, not "process alive" (pressing Home flips it false while the
+plugin instance lives on). Text mode silences speech only while foregrounded (you can read the
+bubble); backgrounded, everything — proactive pushes included — is spoken. The `handsOff`-off +
+not-foregrounded case stays fully silent. It **always** mirrors the line to the WebView as
+`agentText`, and every
 dispatched voice segment is mirrored as `userText` — so `#chatScroll` is the full scrollable
 history (voice + typed), persisted to `localStorage` (`bro-chat-log`), shown whenever text
 mode is on. Also a standalone page at `GET /text` off the API server (`ui/text/`) — same

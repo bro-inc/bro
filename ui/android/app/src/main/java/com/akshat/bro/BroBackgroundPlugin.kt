@@ -24,6 +24,14 @@ class BroBackgroundPlugin : Plugin() {
   companion object {
     private var current: BroBackgroundPlugin? = null
 
+    // True while the app's Activity is actually VISIBLE (between onStart and onStop) — not just
+    // "the process is alive." `current != null` only means the Activity hasn't been destroyed, so
+    // it stays true when the app is merely backgrounded; this is the real "is the user looking at
+    // it" signal the service needs to decide speech vs. a text bubble (see BroBackgroundService's
+    // speak()).
+    @Volatile private var foregrounded = false
+    fun isForegrounded(): Boolean = foregrounded
+
     /** Raw passthrough (e.g. task_done/task_error) — no id/type/payload envelope needed. */
     fun forwardRaw(event: String, jsonText: String): Boolean {
       val plugin = current ?: return false
@@ -49,7 +57,18 @@ class BroBackgroundPlugin : Plugin() {
     current = this
   }
 
+  override fun handleOnStart() {
+    foregrounded = true
+    super.handleOnStart()
+  }
+
+  override fun handleOnStop() {
+    foregrounded = false
+    super.handleOnStop()
+  }
+
   override fun handleOnDestroy() {
+    foregrounded = false
     if (current === this) current = null
     super.handleOnDestroy()
   }

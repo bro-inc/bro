@@ -138,10 +138,25 @@ blast radius from scraped content), and `exec_js` (run JS against a ref or the p
 an async-function body, so `await` — a timed wait or a poll loop — works directly in one
 call). `click_ref` is a real, trusted Playwright click by ref, preferred whenever a ref is in
 hand; `exec_js`'s own click is the documented fallback for widgets a trusted click doesn't
-move. `type_saved({fields: [{ref, field}, ...]})` types one or more saved credential/card
+move. `type_text({ref, text})` types real CDP keystrokes into a field (selects the existing
+contents first so it overwrites, not appends; no keystroke timeout so a long free-text answer
+doesn't truncate mid-string). Both `type_text` and `click_ref` are the required path for a
+field the snapshot marks `[managed]` — see below. `type_saved({fields: [{ref, field}, ...]})` types one or more saved credential/card
 values via real keystrokes in one call — the value never becomes a string the model wrote or
 read, and the field is redacted in every later snapshot; returns a per-field ok/error rather
 than failing the whole call on one miss.
+
+`[managed]` / `[react:]` snapshot tags (`annotateManaged` in `tools.js`, one batched DOM pass
+in `takeSnapshot` after interactive-filtering): a JS framework (React/Vue/Angular) or a custom
+ARIA widget accepts a synthetic `exec_js` value-set into the DOM but never tells the framework,
+so a form looks filled then rejects the field as empty on submit. Each control the page owns in
+JS state (`_valueTracker` / `__reactFiber$` / `__vue__` / `__ngContext__` / contenteditable /
+ARIA-widget-on-non-native-tag) is tagged `[managed]` — the model is steered to `type_text` /
+`click_ref` for those, never `exec_js`. The same pass appends `[react: <value>]` when the
+framework's own value disagrees with the DOM value (a fill that didn't register), so it's
+visible on the next snapshot instead of only at submit; a value that hits the credential/card
+redaction prints `[react: differs]`, never the value. Over-tagging is safe (real gestures work
+on plain inputs too); the reverse is the failure.
 
 Two sub-agent-only tools: `search` (see below) and `spawn_tabs` (see Architecture above).
 File tools (`list_files`/`upload_file`/`shell`) are covered in File workspace below.

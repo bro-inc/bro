@@ -198,6 +198,52 @@ button, input {
   flex-shrink: 0;
 }
 
+/* TEMP — see index.html's own comment on #proximityBadge. Three separate pills instead of one
+   crowded line — state+ILD, L, and R each get their own bubble so the numbers are readable at a
+   glance while testing, not just present. */
+.proximity-badge-group {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 24px) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.proximity-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-variant-numeric: tabular-nums;
+  transition: background-color 120ms ease-out;
+}
+.proximity-pill-state {
+  transition: background-color 120ms ease-out;
+}
+.proximity-badge-group.proximity-far .proximity-pill-state {
+  background: #6b7280; /* neutral gray — far/idle */
+}
+.proximity-badge-group.proximity-near .proximity-pill-state {
+  background: #16a34a; /* green — near, gate open */
+}
+#proximityDb {
+  opacity: 0.85;
+}
+.proximity-pill-l,
+.proximity-pill-r {
+  background: #1f2937; /* dark neutral — these are raw per-mic readouts, not a near/far verdict */
+}
+.proximity-pill-label {
+  opacity: 0.6;
+  font-weight: 700;
+}
+
 .stage {
   position: relative;
   flex: 1;
@@ -696,19 +742,6 @@ button, input {
 
 .add-row .label img, .add-row .label svg { width: 16px; height: 16px; flex-shrink: 0; }
 
-/* Shown on a retry after report_credential_result(success: false, reason) — see
-   handleCollectIdentity/handleCollectCard in app.js. The model's real, page-grounded reason,
-   not a generic "something went wrong". */
-.form-error {
-  background: #fdeceb;
-  border: 1px solid #f6c9c5;
-  color: #a4302a;
-  font-size: 13.5px;
-  line-height: 1.4;
-  border-radius: 12px;
-  padding: 10px 12px;
-  margin: 0 2px 14px;
-}
 
 .form-wrap { padding: 2px 2px 0; }
 
@@ -878,3 +911,82 @@ button, input {
   padding: 0 2px 16px;
 }
 
+
+/* --- Mode toggles: hands-off (input) + text (output) — see applyHandsOff / applyTextMode --- */
+.mode-toggles {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 24px) + 8px);
+  right: 12px;
+  z-index: 60;
+  display: flex;
+  gap: 6px;
+}
+.mode-toggle {
+  border: none;
+  border-radius: 999px;
+  padding: 7px 12px;
+  font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--white);
+  color: var(--purple);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  cursor: pointer;
+}
+.mode-toggle.on {
+  background: var(--purple);
+  color: #fff;
+}
+#handsOffToggle.off {
+  background: #e5544b;
+  color: #fff;
+}
+
+#main-screen.text-mode .robot,
+#main-screen.text-mode .speech-bubble,
+#main-screen.text-mode #suggestionChip {
+  display: none !important;
+}
+
+.chat-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: calc(env(safe-area-inset-top, 24px) + 48px) 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.chat-row { display: flex; }
+.chat-row.me { justify-content: flex-end; }
+.chat-row.bro { justify-content: flex-start; }
+
+.chat-bubble {
+  max-width: 82%;
+  padding: 7px 11px 9px;
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.36;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: var(--ink);
+}
+.chat-row.me .chat-bubble {
+  background: var(--purple);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+.chat-row.bro .chat-bubble {
+  background: var(--white);
+  border-bottom-left-radius: 4px;
+}
+.chat-bubble.err { background: #e5544b; color: #fff; }
+
+.chat-meta {
+  display: block;
+  text-align: right;
+  font-size: 10px;
+  opacity: 0.6;
+  margin-top: 2px;
+}

@@ -1,375 +1,418 @@
 # Project: browser-agent
 
 ## Overview
-A tool-use agent that drives a live browser through five primitives, calling either
-DeepSeek (`deepseek-v4-flash`, the default — cheaper and faster) or Grok (`grok-4.5`)
-as the brain via their OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=deepseek|grok`
-in `.env`: `navigate` (real `page.goto`, actually waits for load),
-`snapshot` (dump the page's accessibility tree to a file — small results also come back
-inline), `diff` (compare two snapshot files, ignoring ref-renumbering noise), `grep`
-(the only way to explore a large snapshot file — no general bash, to limit blast radius
-from prompt injection in scraped page content), and `exec_js` (run JS against a ref from
-a grep match, or page-level; supports `frame` for iframe content). Content never
-round-trips through the model's context except what grep or exec_js explicitly return.
+A voice-first agent that does real browser work on someone's behalf — booking, buying,
+applying, checking — driven entirely by talk, no screen required. Target form factor is a
+hands-free wearable; the phone app (`ui/`) is a prototype toward that, not the end target —
+every voice-interaction decision is judged against "does this make sense on a wearable with
+no screen," not "does this make sense as a phone app."
 
-`typeText`/`clickRef` (real CDP-level keystrokes/clicks, indistinguishable from a human)
-exist in `tools.js` but are intentionally not wired into `agent.js` as model-facing tools
-— synthetic `exec_js` events (value set + dispatched `input`/`keydown` +
-`form.requestSubmit()` fallback) have been enough for every case hit so far, including
-sites that reject purely-synthetic single-event input. `typeText`'s real-keystroke path is
-reused internally by the credential/card tools below, where trusted input matters more.
+The brain is DeepSeek (`deepseek-v4-flash`, default) or Grok (`grok-4.5`) via their
+OpenAI-compatible APIs, switchable with `MODEL_PROVIDER=deepseek|grok` in `.env`.
 
-Five more tools handle logins, payments, and human-in-the-loop gates: `type_saved({fields:
-[{ref, field}, ...]})` takes one or more `{ref, field}` pairs in a single call (a batch of
-one is just one) and types each saved credential/card value straight into its field via
-real keystrokes — the value never becomes a string the model wrote or read, and each field
-is redacted in every later snapshot. Real keystrokes are inherently sequential/per-element
-(no such thing as one trusted browser operation that fills 8 fields at once), so batching
-only collapses the tool-call round trip, not the underlying keystrokes — it still does N
-real click+type operations, just from one model turn instead of N. Returns a per-field
-ok/error outcome rather than failing the whole call on the first miss, so a stale ref or a
-popup stealing focus only needs that one field re-snapshotted and retried, not the whole
-form re-typed. `load_saved_card()` and `load_login({providers})` always show a picker (even
-with one saved option, or none) so a card/identity can be selected, added, or the flow
-cancelled, before any field is used — there's no separate discovery call, the picker itself
-is the discovery mechanism for both. `ask_user({questions})` asks a batch of plain-text
-questions in the terminal — quantities, dates, which linked account, a one-time code, or
-anything else that isn't a login/payment method (those go through `load_login`/
-`load_saved_card` instead). `request_confirmation({summary})` is a general pre-commit gate
-(Book/Pay/Submit/Confirm/Send, not just payments) — declining stops the task.
+## Architecture at a glance
+Three layers, one shared execution primitive underneath:
 
-## Current State
-Card/payment flow: working, run repeatedly against real sites (Fandango showtime/seat
-lookups) and, separately, a local test harness (fake login + checkout page) — verified end
-to end: saved credentials resolve and type correctly, the always-shown card picker works,
-all six card fields fill via `type_saved`, `request_confirmation` gates the final Pay
-click, and no plaintext secret appears anywhere in a snapshot, a log line, or the model's
-context at any point.
+- **Main agent** (`agent.js`'s `mainAgentTurn`) — the only thing the user talks to. Small
+  and fast, no browser/wallet tools: `run_thread`/`tell_thread`/`kill_thread`,
+  `unlock_wallet`, `flag_question` (long-term memory is auto-injected read-only; a background
+  pass writes it off the critical path — see Long-term memory). Starts,
+  redirects, and ends threads; relays questions between a thread and the person. No scripted
+  rules for *when* to do any of this — the system prompt states the goal (be proactive, do
+  the work, only involve the user when you genuinely need them) and leaves the judgment calls
+  to the model.
+- **Threads** (`runTask`, depth 0) — one per real piece of work ("book these movie
+  tickets," "apply to this job"), each with its own real Chrome tab and the full
+  browser/wallet/file tool surface. Any number run concurrently.
+- **Tabs** (`runTask`, depth 1) — a thread's own parallel branches, spun up via
+  `spawn_tabs` (e.g. checking five theatres at once). A thread is to its tabs exactly what
+  the main agent is to threads — same relationship, one level down, same underlying `runTask`
+  loop just called at `depth+1`.
 
-Card storage is genuinely zero-knowledge now, not just moving toward it (goal: prove
-1Password-grade trust for putting a real card in). The core problem, thought through
-explicitly rather than assumed away: true zero-knowledge (server never *can* decrypt) is
-structurally incompatible with a scheduled/unattended task, since decrypt capability has to
-live somewhere reachable by automation if no human's device is present when it fires —
-that's not an engineering gap, it's a hard tradeoff. The resolution: cards specifically CAN
-be zero-knowledge, because a card is only ever used at a moment that already needs live
-human approval before money moves (`request_confirmation`) — so the decrypt key can live
-only on the user's phone and get invoked at that same approval moment, never held by the
-backend at rest. Logins used for pure unattended browsing/monitoring (no purchase) can't get
-this — they have to work with nobody present — so they stay on a separate, narrower-scoped
-model (KMS-backed, audited, per-task-scoped access), not attempted yet.
+Nesting is capped at depth 1 (a tab has no `spawn_tabs` tool). `runTask`/`taskId` is the one
+generic primitive both threads and tabs run on — "thread" and "tab" are what depth 0 and
+depth 1 instances are called, not separate implementations. Every instance has its own
+`taskId`, the key for its live browser `Page` and every other per-instance map (snapshots,
+sensitive refs, file downloads, inbox) — a distinct id is a distinct tab with zero extra
+plumbing.
 
-An earlier version of this (per-card AES encryption, still keyed off `WALLET_MASTER_KEY`)
-looked like progress but wasn't, really — worth recording why, since it was a real
-misjudgment: the backend already had a procedural gate (`load_saved_card`'s picker,
-`resolveLoadSavedCard` in `agent.js`), and per-card encryption only narrowed what was
-exposed in memory at a given instant. It didn't change WHO could decrypt — the same process
-holding `WALLET_MASTER_KEY` could call `getCard()` for any label at any time, gate or not
-(confirmed directly — the verification scripts for that step did exactly this, bypassing the
-picker entirely). The picker was never a security boundary, only a UI convention; nothing
-about encryption granularity fixes that.
+## Checking in, ending, and being ended
+There's one way for a thread (or tab) to talk to whoever's above it: `ask_user({questions})` —
+a real question (quantity, date, which option, a one-time code), a pre-commit gate
+(Book/Pay/Submit/Confirm/Send), or a checkpoint that genuinely needs direction. It pauses the
+thread and waits, so it's only for things that actually block — not a general "report
+progress" tool. Checking in on a milestone is just `ask_user` used for that ("toilet paper's
+in the cart, want me to check out?"), and it's entirely its own initiative: nothing forces it
+to check in.
 
-What actually fixes it, built and verified: `phone.js` holds a separate RSA keypair whose
-private key is wrapped by its own passphrase — structurally independent from
-`WALLET_MASTER_KEY`, never stored in `.env` or anywhere the backend reads on its own. Card
-secrets use hybrid encryption (`encryptCardSecret`/`decryptCardSecret` in `wallet.js`): a
-random per-card AES-256-GCM key encrypts the real fields, and that small AES key is
-RSA-OAEP-wrapped to the phone's public key. `WALLET_MASTER_KEY` still gates the outer wallet
-file (labels, `brand`/`last4`, which cards exist), but getting past that only ever reveals
-opaque ciphertext — decrypting requires `phoneUnlockAesKey`, which always prompts live for
-the phone passphrase (`askSecret`, currently the same terminal used for everything else —
-a real push+biometric mobile flow is a front-end swap on top of this same keypair-custody
-model later, not a rebuild of it). `getCard`/`saveCard` are async now to reflect that a real
-decrypt always means a live prompt, no synchronous/cached path exists.
+**Nothing ends itself.** If it stops calling tools with nothing to ask (a bare reply), that
+doesn't end anything — it pauses and waits, tab and full context intact, exactly like a real
+question would (`endOrCheckpoint`/`waitForCheckpoint`). Only being killed by whoever's above
+it actually ends something:
 
-Verified directly, not just claimed: saved a card (triggers first-time phone keystore
-setup), decrypted it with the correct passphrase (succeeds), decrypted with the wrong
-passphrase (fails cleanly — "Wrong phone passphrase — card use denied"), and — the actual
-proof — simulated a fully compromised backend with real `WALLET_MASTER_KEY` and full
-filesystem read access to both `data/wallet/` and `data/phone-keystore/`: it can read
-`brand`/`last4` (fine, always could) but cannot derive the card's AES key or unwrap the
-phone's private key by any means, because that key was never related to `WALLET_MASTER_KEY`
-at all. Confirmed the attempt fails on the auth tag, not just "the UI doesn't offer this
-path" — the ciphertext is genuinely opaque without the phone passphrase.
+- **`kill_thread(thread_id)`** (main agent, over its threads) / **`kill_tab({label|labels|
+  all})`** (a thread, over its own tabs) — ends it outright, in any state. If it's paused
+  waiting on something, that wait resolves with a shared `{ __finish: true }` signal
+  (`interpretReply`, recognized uniformly by `ask_user`/a bare-reply
+  pause) that stops its loop. If it's actively running, its tab closes immediately and a
+  flag (`tabKilled`, checked at the top of every `runTask` iteration regardless of depth)
+  stops it at its next turn boundary. No scripted rule for when to call this — a thread or
+  tab *reporting back* isn't the same as being *done*, and killing something still working
+  is sometimes right too (one parallel branch already found a good enough answer).
+- **`tell_thread(thread_id, message)`** / **`tell_tab(label, message)`** — resolves a paused
+  wait with `message` as the next instruction (resumes exactly where it left off), or, if
+  it isn't currently waiting on anything, drops the message in its inbox (`taskInboxes`)
+  for its next loop iteration to pick up.
 
-Not done: an actual mobile app / push-notification + biometric flow (currently a terminal
-`askSecret` prompt stands in for "the phone"); multi-card/multi-user phone-passphrase
-management if this ever serves more than one person; and the login/identity side still uses
-the older `WALLET_MASTER_KEY`-only model by design (unattended browsing needs to work with
-nobody present, so it can't get this same treatment — see PROVIDERS/`load_login` above).
+A tab's `ask_user` still goes straight to the person, not its
+owner — a tab can't invent a salary or approve a charge. Only the "is this branch worth
+keeping alive" judgment is delegated to the owner; a tab's bare reply reports up to its
+owner thread (`report_to_thread` → `reportToParent`) and pauses there instead.
 
-Two more real gaps identified and reasoned through (the phone unlocking a card is not the
-end of the exposure — the backend still momentarily holds the plaintext to actually type it,
-since something has to hold the value locally to drive Browserbase's CDP keystroke commands
-at all; that part is structurally unavoidable given this architecture, not a bug):
+**An owner doesn't wait for every tab before it can act, but it does genuinely wait for
+at least one.** `runTask`'s own loop never calls the LLM again while an owner has tabs
+still outstanding and nothing new to react to (`waitForTaskWake`/`wakeTask`, `agent.js`) —
+no polling, no timer. The moment any single tab reports back, dies without finishing, a
+mid-task message arrives, or the owner itself gets killed, that's what resolves the wait and
+triggers the next real turn — independent of whether every other tab has checked in. This
+replaced a real, confirmed bug: the loop used to call the LLM again immediately on every
+turn regardless of whether anything had changed, and since a bare "nothing to report yet"
+reply was disallowed, a handful of these back-to-back turns — seconds of real time, not the
+minutes a real booking-engine flow needs — was enough to talk the model into judging tabs
+stuck and killing them mid-flight. Now it just waits for real. This is what lets an owner
+act the instant one branch is good enough ("Metreon found good seats — book it, kill the
+others still searching") instead of sitting blocked until every tab checks in.
 
-- **Server ↔ Browserbase channel**: verified directly — `connectUrl` is `wss://` (TLS), the
-  REST API (`sessions.create`) is `https://api.browserbase.com` by SDK default, and
-  `connectUrl` is used exactly once inline in `tools.js`, never logged/persisted/returned to
-  the model. Passive interception isn't a real risk here. Two things that remain true but
-  aren't "fixed" by anything in this codebase: that URL is a bearer credential (whoever has
-  it can join the live session — has to stay un-logged as the code evolves, not
-  self-enforcing), and Browserbase's own infrastructure runs the actual browser process, so
-  trusting them not to observe DOM/keystroke data inside hosted sessions is an inherent
-  vendor-trust decision, not something engineerable away.
-- **Card residency window in server memory**: this WAS a real bug, now fixed.
-  `activeCard` (`agent.js`) previously only got cleared in `runTask`'s `finally` — meaning a
-  card unlocked early in a task stayed in server memory for however long the *rest* of the
-  task took, possibly many more turns/minutes, not just the few seconds needed to fill six
-  fields. `setActiveCard`/`clearActiveCard` now bound this to a fixed `CARD_TTL_MS` (60s)
-  regardless of what else the task does afterward — verified the timer mechanism directly
-  (present immediately, still present before TTL, gone after). This bounds the exposure, it
-  doesn't eliminate it — the only way to eliminate it entirely would be the phone (or a
-  phone-controlled proxy) driving the CDP session directly for just the typing step, never
-  handing plaintext to this backend at all; that's a real architectural option for later, not
-  built. For the exposure that remains, a merchant-locked/spend-capped virtual card number
-  (issuer-enforced, not app-enforced) is still the strongest available mitigant, discussed
-  but not implemented.
+Ending a thread's own tabs only happens when the thread itself genuinely ends (real
+completion, or `kill_thread` on it) — never as a side effect of it merely checking in. A
+tab mid-form-fill isn't collateral damage just because its owner reported a milestone.
 
-Login flow: rebuilt around `load_login`/identities (see below). The wallet layer
-(`saveIdentity`, `linkIdentityToSite`, `describeIdentity`, `listIdentitiesByType`) is
-verified directly (same identity reused across two sites without retyping the secret,
-per-site default resolves correctly). Two real live runs against Uber/Google surfaced three
-bugs, all fixed since — none re-verified live yet, that's the next real test:
+## Pending items — one flat list per user, not a queue
+`pendingItems` (`agent.js`): every user's array of `{taskId, kind, text, resolve,
+needsResolution, mentioned}`. Kinds: `ask_user` (covers real questions, confirmations, and
+checkpoints alike — one blocking channel, not three), `checkpoint` (a bare-reply
+pause), `wallet_pending` (a `load_saved_card`/`ask_user_login` call waiting on
+`unlock_wallet`), and `self_ask` (the main agent's own `flag_question`, no thread behind it).
+Only the single oldest not-yet-shown item is ever visible in a given turn — everything
+behind it stays genuinely invisible until its own turn, rather than piling several asks into
+one reply. This is what keeps the design proactive without ever asking the user five things
+from five different threads at once. An item leaves the list when
+`tell_thread`/`kill_thread`/`unlock_wallet` resolves it; `self_ask` clears itself
+unconditionally on the next reactive turn instead.
 
-1. The model guessed provider type `"password"` off a page that only showed a single
-   identity field + Continue, before any password field was actually visible — Uber's real
-   flow decides password vs. OTP only on the next screen. `load_login`'s tool description
-   now tells the model not to commit to `"password"` until a password field is actually on
-   screen.
-2. That same ambiguous field ("Enter phone number or email") was being forced into
-   `email_otp` even when the value was a phone number — a real UX complaint (the picker
-   showed "email code" for what might be a phone login). Added `phone_otp` as its own
-   `PROVIDERS` entry, labeled plainly ("Email" / "Phone number", not the OTP mechanism).
-   The full "don't guess password too early" paragraph was cut down to trust the model to
-   pass every plausible option and let the picker sort it out — but that regressed live: the
-   model (DeepSeek) went right back to guessing `"password"` for a bare "phone number or
-   email" + Continue field with no password input anywhere on screen. Trusting it fully
-   didn't hold up in practice, so one clause is back (not the paragraph): `"password"` means
-   an actual password field is visible right now, a bare identity field with just a
-   Continue/Next button isn't one yet.
-3. Picking "Continue with Google" then typing the Google password/email typed them straight
-   into the *original* site's own form instead of ever clicking through, because
-   `load_login`'s confirmation message didn't say where those fields actually belonged.
-   Fixed with a `clickThrough` flag on `PROVIDERS` (true for every OAuth-style + `sso`
-   entry) and a branched message (`loginResultMessage` in `agent.js`) that explicitly
-   sequences "click this button first, only type on the page it lands on" for those
-   providers, vs. "type directly here" for `password`. This bug also had a root cause one
-   layer down in `tools.js`: Google's sign-in opened a genuinely new browser tab/window, and
-   the click-through fix above would have kept targeting the original, now-stale tab either
-   way. `tools.js` tracked exactly one `Page` per task with no popup awareness at all —
-   fixed with `page.on("popup", ...)` tracking (page-scoped deliberately, not
-   context-level — the LOCAL_CDP_URL context is the real shared browser profile, and a
-   context-level listener would reassign the task's active page for a popup opened by a
-   totally unrelated tab), including reverting back to the opener when the popup closes
-   itself (Google's common pattern on successful sign-in). This is also what makes "click
-   whichever already-signed-in Google account" actually reachable — that click was always
-   supposed to just work as plain browsing, but had nothing to click on since the popup
-   wasn't tracked at all.
+**Missed-tool-call check** (`checkMissedToolCall`): catches the model acknowledging an item
+out loud but never calling the tool that actually clears it — the failure mode that silently
+wedges every future proactive check-in shut, with nothing pointing at why. No timer: it fires
+once, immediately after any REAL reactive turn (an actual message from the user) that called
+no tools while something is still unresolved — never after a proactive/self-check turn itself,
+since those have no user reply to have missed in the first place. Runs a bare follow-up turn
+against the same conversation, telling the model to call the tool now if the user's last
+message actually answered it, or do nothing if it genuinely didn't. Its own reply is never
+spoken — logged for diagnostics only, never passed to notify() — since anything it says is
+internal bookkeeping, not something meant to reach dialogue.
 
-Needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY` (if `MODEL_PROVIDER=grok`),
-`WALLET_MASTER_KEY` (any long random string — encrypts the wallet), plus either
-`BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or `LOCAL_CDP_URL` (see below), in `.env`
-(gitignored), plus `npm install`.
+**Proactive surfacing** (`maybeSurfaceNow`): fires the moment a fresh item is queued, but
+only actually speaks if the client's last ping said it's genuinely idle, nothing else is
+already unresolved (one thing at a time), and the user isn't in do-not-disturb. Before
+`tell_thread`-ing a relayed question, the main agent checks whether the conversation already
+answers it (the user said it earlier, or answered the same thing for a sibling task) and
+relays that instead of asking twice — covers "three parallel job applications all want
+salary expectations," answer once, forward to the rest.
 
-Can drive either a Browserbase session or a real local Chrome profile — set `LOCAL_CDP_URL`
-(e.g. `http://localhost:9223`) to attach to a Chrome instance launched against
-`chrome-profile-copy/` (real logins/cookies/geolocation), started with:
-`Google Chrome --remote-debugging-port=9223 --user-data-dir=.../chrome-profile-copy --no-first-run --no-default-browser-check`.
-That profile's cookies persist across runs — a prior run's location/site-state can leak
-into the next one (seen with Fandango's zip cookie carrying over between tasks).
+## Logging
+`tasks.log` is every task/tab's own turn-by-turn detail (one line per completion: timing,
+reasoning, every tool call + result), tagged by taskId. `diag.log` is the main agent only —
+`main_agent_turn` (same shape) plus `main_agent_pending_context` (the literal pending-items
+text the model was actually shown that turn, so "did it really see this" is never a guess).
+Split so debugging the conversation never means scrolling past a task's own browsing steps.
+A blocking task call (`ask_user`/`ask_user_login`/`load_saved_card`)
+logs the moment it starts, not just once it resolves — otherwise a call that might never
+resolve leaves no trace at all that it happened.
 
-Browserbase sessions are no longer one-shot — every session now runs against one persistent
-Browserbase Context (`getOrCreateContextId` in `tools.js`), the cloud equivalent of
-`chrome-profile-copy/`: cookies/localStorage/IndexedDB carry over between runs instead of
-starting cold each time, so a login done once (e.g. Google) doesn't have to happen again on
-a later session. Context ID is created lazily on first real Browserbase use and cached to
-`data/browserbase/context.json` (gitignored) — single-user for now, same posture as
-`WALLET_MASTER_KEY`; per-user context provisioning is the multi-tenant version of this,
-same shape as the wallet's already-known single-user gap. `closePage` requests a clean
-release (`sessions.update(id, {status: "REQUEST_RELEASE"})`) before disconnecting, not just
-a raw CDP disconnect, specifically so Browserbase actually flushes state into the Context
-rather than relying on idle-timeout cleanup — verified directly: two separate task runs
-reused the exact same context ID (no new one created), and both sessions showed `COMPLETED`
-via `bb.sessions.list()` right after, not left dangling.
+## Browser tools (`tools.js`, exposed via `agent.js`)
+`navigate` (real `page.goto`, waits for load), `snapshot` (accessibility tree — small results
+come back inline, large ones return a file path), `diff` (snapshot again, show only what
+changed since last time), `grep` (the only way to read an oversized snapshot file — page
+content never reaches the model except through `grep`/`exec_js`, to limit prompt-injection
+blast radius from scraped content), and `exec_js` (run JS against a ref or the page; runs as
+an async-function body, so `await` — a timed wait or a poll loop — works directly in one
+call). `click_ref` is a real, trusted Playwright click by ref, preferred whenever a ref is in
+hand; `exec_js`'s own click is the documented fallback for widgets a trusted click doesn't
+move. `type_saved({fields: [{ref, field}, ...]})` types one or more saved credential/card
+values via real keystrokes in one call — the value never becomes a string the model wrote or
+read, and the field is redacted in every later snapshot; returns a per-field ok/error rather
+than failing the whole call on one miss.
 
-Real login into this persistent context (e.g. signing into a Google account so future
-sessions skip that step entirely) has to be done by a real terminal session, not this one —
-`ask_user`/`load_login`'s email/password prompts need an actual human typing at a real TTY;
-non-interactive invocations here just read empty piped input and auto-cancel any picker.
-Run `LOCAL_CDP_URL= node --env-file=.env agent.js "go to accounts.google.com and sign in to
-my Google account"` directly in your own terminal (the leading `LOCAL_CDP_URL=` override
-forces this specific run onto Browserbase despite it being set in `.env` for local dev) —
-whatever you log into that way persists in the Context for every future Browserbase session
-without needing to log in again.
+Two sub-agent-only tools: `search` (see below) and `spawn_tabs` (see Architecture above).
+File tools (`list_files`/`upload_file`/`shell`) are covered in File workspace below.
 
-For `LOCAL_CDP_URL` specifically, every task always opens a fresh, dedicated tab
-(`context.newPage()`), never `context.pages()[0]` — confirmed directly that a real,
-already-busy profile (dozens of unrelated tabs open) makes `pages()[0]` grab whichever tab
-happened to be first, not the intended one, silently hijacking it. Also confirmed directly:
-closing that connection at the end of a task (`closePage`) only disconnects Playwright's
-remote session — it does not close the real browser or any other tab, including the one
-the task itself opened, which is left sitting open afterward rather than auto-closed
-(minor, not yet cleaned up).
+Redaction is plaintext-match, not ref-based: `redactSnapshot` scans for literal occurrences
+of every value `type_saved` has typed this task and blanks them wherever they appear,
+regardless of role or ref (ref numbers reassign on every snapshot, so a ref-based check
+can't reliably re-identify a field later anyway). A live `input[type="password"]` is also
+always redacted regardless of who typed into it, as a backstop. This plaintext match is also
+`exec_js`'s only real protection against reading a credential's actual content — it catches
+a literal read but not a transform (reversed/hashed) or a comparison query (length, a
+char-by-char guess); the actual boundary is a hard rule on both tools' descriptions that
+there's never a legitimate reason to attempt it, not a technical block (none exists that
+doesn't also break legitimate DOM access).
 
-The wallet (`wallet.js`) is local-only, single-user right now (`WALLET_MASTER_KEY`
-directly derives the encryption key — no per-user derivation yet). One encrypted file,
-`data/wallet/wallet.enc.json` (gitignored), AES-256-GCM, scrypt-derived key. Three
-namespaces: `identities` (global, keyed by `"type:identityValue"` — e.g.
-`"google_oauth:name@gmail.com"` — not by domain, since a sign-in method is reused across
-sites the same way a card is), `siteLogins` (keyed by domain, a thin pointer holding which
-identity keys have been used at that site and which one is the default — no credential data
-lives here), and `cards` (keyed by a label you choose, unchanged). This un-defers what used
-to be a known gap: two Google accounts used to fight over one `accounts.google.com` slot;
-now they're just two `identities` rows, and any site can point its default at either one.
-New cards are validated at entry (Luhn checksum, expiry not already past, CVV length
-matched to detected brand, zip format) the same way a password manager does —
-typo-catching only, not proof the card is real/active/funded. No `type="password"` guard on
-which fields `type_saved` will type into (removed by design — the risk direction is a page
-faking a field as a credential target, not the tool typing into the wrong one; a redaction
-pass in `takeSnapshot` still independently blanks any live `input[type="password"]`
-regardless of which tool touched it, as defense in depth on top of the tracked-ref
-redaction).
+## Wallet & payments (`wallet.js`, `phone.js`)
+Per-user encrypted file (`data/wallet/<safe userId>.enc.json`), AES-256-GCM keyed off
+`WALLET_MASTER_KEY` + userId for everything except card secrets (see below). No provider
+type table — the model reads each sign-in page live, governed by one rule: there's always
+exactly one identifier field and it's never a secret (type it in the open, the moment it's
+visible); only an actual secret-shaped field (password, OTP, security answer) makes it a
+save-worthy identity. A one-time code is never saved even though it's secret-shaped — always
+collected fresh via plain `ask_user`.
 
-`PROVIDERS` (in `wallet.js`) is a small hardcoded table — logo, `identityFields`,
-`secretFields` — for the handful of branded sign-in methods (`password`, `google_oauth`,
-`apple_oauth`, `github_oauth`, `microsoft_oauth`) plus two generic-icon fallbacks that cover
-everything else without needing per-institution knowledge: `sso` (identity = org email,
-secrets = username + password — nearly all enterprise/school IdPs collapse to this
-underneath their branding) and `email_otp` (identity = email, no secrets at all — a fresh
-code every time, nothing to store). Adding a provider is never a page visit: it's exactly
-`provider.identityFields.concat(provider.secretFields)` asked in order, same as
-`collectNewCard`.
+**New/retried login** — `ask_user_login({title, clickThrough, idField: {name, value?},
+secretFields, context, last?})`, gated behind `unlock_wallet`. `idField.value` covers both
+shapes a login takes: single-page (identifier + secret together — pass `idField: {name}`,
+no value) and multi-page/SSO (identifier screen first, typed directly in the open via
+`ask_user`, then `ask_user_login` again once the secret field renders, `idField: {name,
+value}` already filled). `context` is the exact line the main agent speaks before releasing
+the gate — first-time and retry are just different `context` strings, no branching. `last:
+true` pre-fills from whatever just failed, so a retry is a one-field fix.
 
-`load_login({providers})` replaces the old `sites`/`authMethod`/`list_saved_fields`
-machinery in one tool, mirroring `load_saved_card` exactly — no separate discovery call,
-the picker is the discovery mechanism. `providers` is whatever sign-in options the model
-actually read off the current page (type + exact button label), so "add new X" only ever
-offers methods the site actually supports. Flow: if the site has a saved default identity,
-ask "use this?" (one yes/no, the common case) — otherwise, or on "no", show every identity
-already used at this site *plus* any other wallet identity matching one of the site's
-supported provider types (so a Google identity added on one site shows up unprompted on the
-next site that also offers Google, no retyping — verified directly against `wallet.js`:
-linking the same identity key to two different domains needs the secret typed exactly
-once), plus one "Add new X" row per supported provider. Picking "add new" asks exactly that
-provider's fields and saves+links it as a reusable identity; picking an existing one just
-links it. Sets the task's active identity either way, consumed by `type_saved`'s
-`email`/`username`/`password` fields the same way `load_saved_card` feeds its card fields.
+**Reuse** — `list_saved_logins()` returns every reusable identity (global click-through ones,
+plus any already used at the current site) as plain `{title, id, clickThrough,
+usedAtThisSite}`; the model reasons about which applies (no type/icon matching — it just
+reads `title`) and calls `load_login(title, id)`, no gate, no phone round trip, straight
+decrypt. Identities are keyed on `credentialDomain:identifierValue`, not provider type or
+originating site, so two UW sites that both redirect through `weblogin.washington.edu`
+resolve to one saved identity, not two.
 
-Google/Apple/GitHub sign-in is **not** treated as unsupported — "Continue with Google" is
-just one more provider row in `load_login`'s picker, clicked once selected/added like any
-other UI element. The only real stop condition is something genuinely out-of-band that
-can't be clicked or typed through at all — a CAPTCHA, or a passkey/biometric prompt. An
-OTP code is not out-of-band in that sense: `email_otp` is a normal provider (identity =
-email, no stored secret), and the code itself is collected each time via plain `ask_user`
-— structurally unresolvable by `type_saved` since it has no field for it, so nothing has to
-tell the model not to try.
+**Agent-created account** — `create_account({title, idField:{name,value}, generateSecrets,
+providedSecrets})`, for a site the person has no account on and won't make one for by hand, when
+the model is confident none already exists. The model supplies the identifier (an email it knows or
+asked for, often a `name+site@…` alias so the account self-labels) and, per secret-shaped field,
+a *spec* it read off the page — `{name, minLength?, maxLength?, classes?, allowedSymbols?}` where
+`classes` ⊆ `lower/upper/digit/symbol` (default all four), symbols default `!@#$%^&*`, length
+default 12–16. `genSecret` (agent.js) generates each value with `crypto.randomInt` — one
+guaranteed char per required class, length near the low end, shuffled — and stages the identity
+in the same `activeIdentity` slot `ask_user_login` uses, so `type_saved` fills the form
+identically. `providedSecrets` is a `{name:value}` map for a field only the person can answer (a
+security question) — asked via `ask_user`, passed in so it's typed trusted and saved too. Not
+gated behind `unlock_wallet`: nothing from the phone, no existing secret touched. Email
+verification is just browsing — the agent opens that inbox in the same browser and reads the
+code/link. A rejected secret → call again with an adjusted spec and the same `idField`; the
+model relays the site's rule text, never a value, and a fresh call overwrites the slot (no retry
+state). The saved entry carries `createdByAgent: true`; shape is otherwise a normal identity, so
+reuse works unchanged.
 
-The system prompt itself carries almost none of this — trimmed to one sentence (never type
-a credential via exec_js, since a snapshot would leak it straight back) since the tool
-descriptions already say the rest: which tool to call when, when to ask, what to do on a
-payment/login page.
+`add_to_wallet({kind})` is the only thing that persists a freshly-collected credential/card —
+called once it's confirmed to have actually worked (no error banner right after submitting).
+No failure counterpart: if it didn't work, nothing gets called, the model just says what
+happened and retries via `ask_user_login`/`load_saved_card`.
 
-## Architecture
-- `tools.js` — `navigateTo`, `takeSnapshot`, `diffSnapshots`, `runGrep`, `execJs`,
-  `typeText`, `clickRef`, `typeSecret` (real-keystroke path for wallet-resolved values,
-  marks the ref sensitive), `currentUrl`, and browser session lifecycle (one active Page per
-  taskId, closed when the task finishes — `trackPage` follows popups/new-tabs via
-  `page.on("popup", ...)`, recursively, and reverts to the opener page if a popup closes
-  itself). For Browserbase specifically: `getOrCreateContextId` creates/caches one
-  persistent Context ID (`data/browserbase/context.json`), and every session is created
-  against it with `persist: true`; `closePage` requests `REQUEST_RELEASE` on the Browserbase
-  session before disconnecting so state actually flushes into the Context. `takeSnapshot`
-  redacts before returning.
-  Primary path: any ref marked sensitive via `typeSecret` — matched on the ref alone, not on
-  the line's accessible role, so a field the wallet filled is redacted no matter what role
-  the page happens to expose it under (a real bug initially: the redaction regex required
-  the line to say "textbox"/"searchbox" before even checking if the ref was tracked, so a
-  card field rendered under a different role, e.g. a custom `combobox`-styled input, silently
-  skipped redaction — caught by testing that exact case, not by inspection). Backstop path:
-  any ref that resolves live to a real `input[type="password"]` regardless of who typed into
-  it — confirmed directly against Playwright's `ariaSnapshot`, which returns live input
-  values verbatim (dots/masking are a rendering-only browser affordance the accessibility
-  tree ignores). The line-matching regex uses `[^\n]*`/`[ \t]*` rather than `.`/`\s*` — `\s`
-  matches newlines, which let a parent line with no value of its own (e.g. a plain container
-  marker ending in `:`) swallow the entire next line, including its own ref, into what looked
-  like the first line's "value" — also caught by testing, not by inspection.
-- `wallet.js` — the encrypted store described above (`identities`, `siteLogins`, `cards`,
-  the `PROVIDERS` table), plus the Luhn/expiry/CVV/zip validators. Card secrets specifically
-  use hybrid encryption to the phone's public key (`encryptCardSecret`/`decryptCardSecret`,
-  going through `phone.js`) rather than `WALLET_MASTER_KEY` — see Current State for why this
-  split exists and what it actually proves against a compromised backend.
-- `phone.js` — owns the RSA keypair that gates card secrets. `getOrCreatePublicKey` generates
-  it once (private key immediately wrapped with its own passphrase, never written unwrapped
-  to disk); `phoneUnlockAesKey` is the only function anywhere that can unwrap a card's AES
-  key, and it always prompts live (`askSecret`) — no cached unlock, no env var bypass. Stands
-  in for a real mobile app; the keypair-custody model underneath doesn't change when that
-  swap happens later, only the passphrase-prompt front-end does.
-- `prompts.js` — terminal I/O for everything that needs a real human: `askPlain`,
-  `askSecret` (plain visible input by default — `WALLET_MASK_SECRETS=1` opts back into
-  masked/asterisk input), `askChoice` (numbered picker, always includes
-  "add new"/"cancel"), `askYesNo`, `collectNewCard` (the validated new-card flow). Reads
-  all of piped/non-TTY stdin up front rather than calling `readline.question()`
-  sequentially — a real Node quirk otherwise silently closes the interface between two
-  calls on non-TTY input (hit directly during testing), unlike a real terminal session
-  which never sends early EOF. `askSecret`'s raw-mode keystroke reader iterates each
-  incoming chunk character by character rather than treating a whole chunk as one
-  keystroke — a real gap the piped-stdin test path never exercised (that hits the
-  non-TTY branch instead), only caught once a real terminal was used: pasting a card
-  number delivers the whole string, often with a trailing newline, as one multi-character
-  chunk, and treating that as a single "character" silently swallowed the paste with
-  nothing ever resolving. Verified directly against a simulated multi-character paste and
-  against normal one-keystroke-at-a-time typing/backspace, both correct.
-- `agent.js` — the tool-call loop against the configured provider, with console logging of
-  every tool call and result (never the resolved secret value itself) so a run can be
-  watched live in the terminal (`node agent.js "<prompt>"`). Tracks which card and which
-  sign-in identity are active per task (`load_saved_card`/`load_login` set them,
-  `type_saved`'s card-field/identity-field branches consume them). Imports wallet's
-  `PROVIDERS` as `LOGIN_PROVIDERS` — `agent.js` already has its own unrelated `PROVIDERS`
-  const for the DeepSeek/Grok model config.
-- Snapshots write to `snapshots/*.txt` (gitignored, not persisted beyond local disk).
+**Cards are genuinely zero-knowledge**, not just heading there — the backend, even fully
+compromised (real `WALLET_MASTER_KEY`, full filesystem read), cannot decrypt a card. Why this
+is possible for cards specifically and not logins: a card is only ever used at a moment that
+already needs live human approval (a pre-commit `ask_user`) before money moves, so the decrypt
+key can live only on the phone and get invoked at that same approval moment. A login used for
+unattended monitoring has no such moment — it has to work with nobody present — so it stays
+on the `WALLET_MASTER_KEY` model instead, a real, accepted tradeoff, not a gap to close later.
+Mechanism: `phone.js` holds an RSA keypair independent of `WALLET_MASTER_KEY` (private key
+wrapped by its own passphrase, never written unwrapped to disk); each card's secrets are
+AES-256-GCM encrypted under a random per-card key, which is RSA-OAEP-wrapped to the phone's
+public key. `WALLET_MASTER_KEY` still gates the outer file (labels, brand/last4 — which cards
+exist), but getting past that only reveals opaque ciphertext; decrypting needs
+`phoneUnlockAesKey`, which always prompts live (`askSecret` today — a real
+push+biometric mobile flow is a front-end swap on the same keypair-custody model, not a
+rebuild). `getCard`/`saveCard` are async to reflect that a real decrypt always means a live
+prompt, never cached.
+
+`activeCard` (a decrypted card briefly held in server memory to actually type it) is bounded
+by a 60s TTL (`setActiveCard`/`clearActiveCard`) regardless of what the rest of the task does
+afterward — the residual exposure window that remains (something has to hold plaintext
+locally to drive keystrokes at all) is structural, not a bug; a phone-controlled proxy
+driving the CDP session directly for just the typing step would eliminate it entirely, not
+built. The `connectUrl`/CDP channel to the browser (Browserbase in production) is `wss://`
+end to end and never logged/persisted; trusting the hosting infrastructure not to observe
+DOM/keystroke data inside its own sessions is an inherent vendor-trust decision either way.
+
+Not built: a real mobile push+biometric flow (terminal prompt stands in for "the phone"
+today), multi-user phone-passphrase management, virtual/spend-capped card numbers.
+
+## File workspace (`files.js`)
+Per-user flat store so a task can carry a résumé between sites — download it, attach it,
+edit it. `list_files` (also the discovery entry point), `upload_file({name, ref|selector})`
+(`selector` is what matters for job forms — their file inputs are almost always hidden
+`opacity:0` behind a styled button, invisible to the accessibility tree, found with one
+`exec_js` DOM query and passed by CSS selector), and `shell({cmd})`. The store is
+deliberately dumb: `data/files/<safe userId>/` **is** the file list, name is the key,
+`_manifest.json` is best-effort metadata only. Downloads are captured automatically
+(`page.on("download")` on every tracked page, including popups) and folded into `list_files`
+for the current task without a diff.
+
+`shell` reintroduces general command execution (needed for an open-ended PDF/DOCX toolchain
+— `pip install`, run a script, write back) but jailed: cwd is the workspace, the child env is
+rebuilt from scratch (no `WALLET_MASTER_KEY`/API keys survive), output capped at 1MB, killed
+after 120s, and on macOS run under `sandbox-exec` denying `file-read-data` (contents, not
+path metadata — a blanket path-level deny broke Java's classloader) and all writes under
+`$HOME` except the workspace subtree. Network is allowed (pip needs it). No jail on Linux yet
+(Railway) beyond cwd + stripped env — a real container/nsjail boundary isn't built.
+
+## Long-term memory (`memory.js` + the background writer in `agent.js`)
+The assistant's own notebook about the person, plain markdown, in a hidden subtree of the
+file workspace (`list_files` skips dotfiles): `<workspace>/.memory/MEMORY.md` (global —
+preferences, people, recurring facts) and `<workspace>/.memory/sites/<domain>.md` (per-site —
+what was ordered here last time, which login is used, the résumé filename). Single-machine
+known gap, same as the workspace itself. Never executed, only read back as prose.
+
+**No memory tools, and nothing on the critical path.** Reading is pure auto-injection: global
+memory into every main-agent turn (a `systemLines` block), per-site memory into a thread the
+moment it lands — `navigateTo` folds `siteMemoryForUrl(userId, landedUrl)` into its result as
+`site_memory` (exact host, then registrable parent, so `order.dominos.com` picks up a
+`dominos.com` note).
+
+Writing is a fire-and-forget **memory subagent**. The end of every real reactive main-agent
+turn, and every finished thread run, calls `queueMemoryUpdate(userId, {transcript, url?})` —
+never awaited, so the spoken reply and the thread's teardown don't wait on it. That spawns a
+tiny shell-only agent loop (`runMemoryAgent`, `provider.model`, ≤6 turns) whose one tool is
+the jailed `shell` (cwd = the file area). It's told to work like editing code: `cat`/`grep
+-n`/`sed -n` to see each file and where a change belongs, then a targeted `sed -i` / `>>` /
+here-doc — consolidate, merge dupes, fix stale lines, not blind-append. Global always; the
+run's landing domain's site file too when there is one.
+
+**Race-free by construction.** `memoryUpdateInFlight` (a `Set<userId>`) is the lock — a memory
+file is only ever touched by one subagent at a time. A second `queueMemoryUpdate` while one
+runs doesn't start a parallel subagent: it appends its transcript to the pending context
+(capped, nothing dropped) and the in-flight loop picks it up next. Different users touch
+different files, so cross-user needs no coordination. Soft caps (`GLOBAL_MEMORY_SOFT_CAP` 12k
+/ `SITE_MEMORY_SOFT_CAP` 6k) are in the subagent's instructions, not enforced (oversize is
+logged). Card numbers / passwords never go here — that's the wallet.
+
+## Search (`search.js`)
+`search({query, numResults})` — web results (title, url, snippet) straight into context, so
+the model skips driving a search-engine page. Pluggable behind `SEARCH_PROVIDER` (default
+`"exa"`, needs `EXA_API_KEY` — missing key returns a routable error, not a crash). Available
+to tasks and tabs, not the main agent.
+
+## Local vs. production browser (`resolvePage` in `tools.js`)
+Three paths, tried in this order:
+
+- **`LOCAL_STORAGE_STATE_FILE`** — every task gets its own real, disposable Chrome process,
+  seeded with cookies/localStorage from a small storageState snapshot (not a full profile
+  copy — copying the real 4.5GB profile per task filled disk outright before doing any real
+  work). What makes concurrent local tasks actually independent (Chrome allows one process
+  per user-data-dir). The snapshot is a point-in-time capture, not a live link — regenerate
+  it with `LOCAL_CDP_URL=http://localhost:PORT node --env-file=.env export-storage-state.js`
+  against a real signed-in Chrome any time a session looks stale or signed out (Google
+  session cookies rotate periodically even when nothing else changed).
+- **`LOCAL_CDP_URL`** (e.g. `http://localhost:9223`) — attach to one already-running Chrome
+  you started by hand (`--remote-debugging-port=9223 --user-data-dir=...`). Every task
+  shares that one browser process (not real concurrency), and its cookies persist across
+  runs — useful for driving one already-logged-in browser directly, or for capturing a
+  storageState snapshot from it.
+- **Browserbase** (production/cloud) — every session runs against one persistent Browserbase
+  Context (`getOrCreateContextId`, cached to `data/browserbase/context.json`), so
+  cookies/localStorage carry over between runs instead of starting cold. `closePage`
+  requests a clean release (`REQUEST_RELEASE`) before disconnecting so state actually
+  flushes into the Context.
+
+For any local path, every task always opens a fresh, dedicated tab (`context.newPage()`),
+never `context.pages()[0]` — a real, already-busy profile can have unrelated tabs open, and
+grabbing whichever one happens to be first silently hijacks it.
 
 ## Mobile app (`ui/`)
-A separate Capacitor project in the same repo (not a standalone project) — one codebase
-targeting iOS and Android. Plain HTML/CSS/JS in `ui/www/`, no framework. iOS platform
-added (`ui/ios/`, committed per Capacitor's own convention — native config like signing/
-entitlements/URL schemes lives there and isn't reproducible from `cap sync` alone);
-Android not added yet.
+Capacitor project, one codebase targeting iOS and Android (`android:allowBackup="false"` in
+the Android manifest — Android's Auto Backup would otherwise silently restore an old session
+on a fresh install, before the login screen ever renders, bypassing whatever account you
+actually meant to use). Plain HTML/CSS/JS in `ui/www/`, no framework.
 
-Design pulled directly from `~/Desktop/bromockup/` (not in the repo): light lavender
-background (`#f1eefb`), deep indigo/violet accent (`#5b3fe5`), white rounded sheets with a
-soft purple-tinted shadow — the same visual language as the account-picker/payment-picker
-mockups, which map directly onto the already-working `load_login`/`load_saved_card`
-backend tools. Font is the system font (`-apple-system` — real SF Pro on iOS, matching the
-mockups; Roboto fallback on Android, an honest cross-platform choice rather than trying to
-license/bundle SF Pro for a platform Apple doesn't intend it for).
+The live voice client is the **native background service**
+(`BroBackgroundService.kt`/`.swift`), not the browser-based `ui/conversation` prototype — it
+drives the `/bridge` protocol (`user_message`/`main_reply`, proactive pushes) directly from
+the phone, wake-word-armed, always listening, independent of the WebView being foregrounded.
+The chat text box still lives in the WebView, but sends through the native layer
+(`BroBackground.sendUserMessage`) into the exact same pipeline a spoken utterance uses, not a
+second connection — two live sockets registered for the same user would silently steal
+replies from each other (`bridge.js`'s socket map is one slot per user, last connection
+wins). A debounced "still typing" ping (`BroBackground.typing()` →
+`BroBackgroundPlugin.typing` → `BroBackgroundService.sendTypingFromJs`) reaches `agent.js`'s
+`markUserActivity`, currently a no-op there (the watchdog it used to feed is gone — see
+Missed-tool-call check above) but kept as a call site in case that changes again.
 
-Login screen (`ui/www/index.html`/`styles.css`/`app.js`) is the first real screen: Google
-Sign-In only, via `@capawesome/capacitor-google-sign-in` (actively maintained, tracks
-current Capacitor versions — the more common `@codetrix-studio/capacitor-google-auth` is
-archived/unmaintained and pinned to Capacitor 5, confirmed via its own GitHub). Mascot
-image cutout from the mockup's white-background product shot via a flood-fill background
-removal (`PIL`, connected-component fill from the border inward so the character's own
-white face — disconnected from the outer background — stays opaque) — verified directly
-both numerically (corner alpha = 0) and visually (zoomed screenshot, no white halo), then
-positioned sitting on the button's top-right edge, offset so it never covers the button's
-own label.
+**Two mode toggles** in the topbar (both remembered in `localStorage`, re-asserted to the
+service on launch):
 
-Needs from a real Google Cloud project (not done — placeholder `REPLACE_ME.apps.googleusercontent.com`
-in `app.js`): OAuth consent screen configured, plus iOS/Android/Web OAuth client IDs (the
-Web client ID is required by this plugin on every platform, including native iOS/Android —
-used as the "server client ID" so the resulting ID token is verifiable). Real Google OAuth
-never yields the account's actual password — only an ID token/session
-(`{idToken, email, displayName, ...}`, confirmed directly against the plugin's own type
-definitions) — this is a real, not-yet-resolved mismatch with `wallet.js`'s current
-`PROVIDERS.google_oauth` shape (`secretFields: ["password"]`), which assumes a typed
-password exists to store. Saving this app login into the wallet should likely mean just
-the email as the identity with no password, same as any first-time site login the backend
-agent hasn't needed a password for yet.
+- **hands-off** (`setHandsOff`, default on) — INPUT. On: the mic is live (voice transcribed
+  and dispatched) and replies are spoken even with the app backgrounded (earbuds). Off:
+  `handleSttMessage` returns early, no real audio goes to Deepgram, and nothing is spoken
+  while the app isn't foregrounded — for when it's mis-hearing someone else or the phone's
+  out of range. Typing still works.
+- **text** (`setTextMode`, default off) — OUTPUT. On: `speak()` renders the reply as an
+  `agentText` chat message instead of hitting `/tts`. Doesn't touch the mic.
 
-Not built: any backend API for the app to actually reach the browser-agent backend at all
-(`saveToWallet` in `app.js` is a logging stub, deliberately not guessing an endpoint shape
-that doesn't exist yet), Android platform, and the phone-side pieces discussed for
-zero-knowledge cards (Secure Enclave/Keystore-backed key custody, push-notification
-approval) — this login screen is Google auth for the app itself, a separate concern from
-that.
+`speak()` = `(!textMode || !fg) && (handsOff || fg)` where `fg` is
+`BroBackgroundPlugin.isForegrounded()` — a real visibility flag toggled in the plugin's
+`handleOnStart`/`handleOnStop`, not "process alive" (pressing Home flips it false while the
+plugin instance lives on). Text mode silences speech only while foregrounded (you can read the
+bubble); backgrounded, everything — proactive pushes included — is spoken. The `handsOff`-off +
+not-foregrounded case stays fully silent. It **always** mirrors the line to the WebView as
+`agentText`, and every
+dispatched voice segment is mirrored as `userText` — so `#chatScroll` is the full scrollable
+history (voice + typed), persisted to `localStorage` (`bro-chat-log`), shown whenever text
+mode is on. Also a standalone page at `GET /text` off the API server (`ui/text/`) — same
+`/bridge` + `mainAgentTurn` path, no app build. Android only so far; iOS `speak()` needs the
+matching branch.
+
+Sign-in: Google Sign-In (`@capawesome/capacitor-google-sign-in`) or a dev-only no-login path
+(`/auth/dev`, gated by `ALLOW_DEV_LOGIN=1` — never set in production) that issues a session
+for a fixed shared test account, for local iteration without OAuth friction each rebuild.
+
+**Wake word**: openWakeWord's "hey_jarvis" ONNX model, fully on-device, its own isolated mic
+stream and constraints, completely separate from the STT capture stream.
+
+**Turn-taking**: reacts to Deepgram's `speech_final` directly via speculative commit — fires
+immediately without stopping the mic, so a false "they're done" just folds into the growing
+sentence on the next pause instead of cutting anyone off; only a checkpoint still current
+when its reply arrives actually commits. After any reply, the next 20s of speech is heard
+without needing the wake word again (a real back-and-forth doesn't require re-triggering
+every turn) — directedness during that window is judged by the main agent itself
+(`directednessCheckNeeded`), biased toward silently discarding when uncertain (a wrongly-
+skipped reply costs nothing; answering into an unrelated conversation is the expensive
+failure). A rearmable giveup timer returns to wake-word-only listening if nothing new is
+said.
+
+**Style**: every reply is told to talk like a 20-year-old friend texting — a few lines, not
+a paragraph, opinionated, casual — and never to expose internal machinery (tasks, tools,
+"running in the background") the way a status report would. Voice-only framing is explicit
+in the task-agent system prompt too: the person can never see the browser or any screen, so
+every question/summary has to describe what's actually there in words, never "does this look
+right?" — the one exception is the wallet's own phone-native forms, which really are looked
+at and tapped.
+
+## Voice isolation
+`SharedMicInput.kt` captures genuine stereo (two physical mics) and already computes a live
+inter-channel level difference for wake-trigger proximity gating. `SpatialVoiceMask` extends
+that into continuous per-frequency-band suppression: a small in-place FFT splits each ~16ms
+hop into log-spaced bands, and for each band maps that instant's unsigned level difference
+through a sigmoid into a 0-1 gain (dominant-mic content passed through, roughly-equal-loudness
+content — someone else talking nearby — turned down), applied to the mono downmix before
+both wake-word detection and STT capture. No model, no enrollment, no per-speaker identity —
+can't distinguish two voices arriving from the same direction, an accepted gap — but adds
+negligible compute (~0.3% of the real-time budget on desktop-JVM, comfortable headroom even
+on a slower ARM target).
+
+## Config
+`.env` (gitignored) needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY`
+(`MODEL_PROVIDER=grok`), `WALLET_MASTER_KEY` (any long random string), and either
+`BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or a local browser path (see above). Optional:
+`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev), `PORT`/
+`UI_BRIDGE_PORT` (server listen port — `PORT` wins, it's the PaaS convention), `ALLOW_DEV_LOGIN=1`
+(dev-only no-login route, never in production).
+
+## Known gaps
+- No mobile push+biometric flow for wallet approvals yet (terminal prompt stands in).
+- Login/identity secrets stay on the `WALLET_MASTER_KEY` model by design (see Wallet above)
+  — not a gap to close, a deliberate scope boundary for unattended access.
+- `checkpoint`-kind pending items go through the same missed-tool-call check as real
+  questions — an owner legitimately waiting on a tab could in principle get checked as if
+  it forgot something; excluding that kind is deferred, not built.
+- No real sandbox on Linux (Railway) for the `shell` tool beyond cwd + stripped env.
+- Parallel tabs interleave terminal output, so a CLI question mid-run is hard to answer
+  (only matters for the direct-CLI dev path, not the phone/server path).
+- Not re-verified live against a real SSO flow recently.

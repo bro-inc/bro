@@ -5,11 +5,29 @@ import { registerPlugin } from "@capacitor/core";
 // Local native plugin (Android only for now — see ui/android/app/src/main/java/com/akshat/bro/
 // BroBackgroundPlugin.kt) — not an npm package, so no dependency to add; registerPlugin() just
 // creates a JS proxy that calls into whatever's registered under this name on the native side.
-// Calls simply reject on platforms without an implementation yet (iOS). See startTask()/
-// onTaskDone()/onTaskError() below for the handoff, and BroBackgroundService.kt for why it
-// exists: it's the one thing that can keep speaking + listening alive while the app isn't in the
-// foreground.
+// Calls simply reject on platforms without an implementation yet (iOS). See sendChatMessage()
+// below for the chat bar's own use of it, and BroBackgroundService.kt for why it exists: it's
+// the one thing that can keep speaking + listening alive while the app isn't in the foreground.
 const BroBackground = registerPlugin("BroBackground");
+
+// Native on-device wake-word detection — same JS call site on both platforms, real
+// implementations on both (ui/ios/App/App/WakeWordDetector.swift, ui/android's
+// WakeWordDetector.kt). Currently listens for "hey jarvis" as a stand-in for "hey bro" (that
+// needs a real trained model — see project.md). On trigger, WakeWordPlugin hands off entirely
+// natively to BroBackgroundService's own wake-triggered flow — speaks, listens, and sends the
+// command over the bridge socket itself via mainAgentTurn's user_message protocol, with no JS
+// involved, so it works with the screen off/app backgrounded, not just foregrounded. The 'wake'
+// event below (see the addListener call further down) is only a best-effort UI hook for whenever
+// the app happens to be open when it fires.
+const WakeWord = registerPlugin("WakeWord");
+
+// On-device card vault (Android only for now — see CardVaultPlugin.kt for the full reasoning):
+// cards are generated, stored, AND decrypted entirely on this device, gated by a real
+// hardware-backed biometric prompt for every decrypt, no exceptions. Replaces the old
+// phone.js/wallet.js server-side design, where the server held both the ciphertext and the
+// passphrase-wrapped key and did the actual decrypt math itself — see handlePickCard/
+// handleCollectCard below for what changed.
+const CardVault = registerPlugin("CardVault");
 
 // TODO(you): the Web client ID from Google Cloud Console — required on ALL platforms per the
 // plugin's own docs, even for the native iOS/Android flows (it's used as the "server client
@@ -77,10 +95,10 @@ async function handleSignIn() {
     // result: { idToken, userId, email, displayName, givenName, familyName, imageUrl,
     // accessToken, serverAuthCode }. Real Google OAuth never hands you the account's actual
     // password — this is an ID token/session, not a credential you can later replay by typing
-    // it into a form. That's separate from (and unrelated to) wallet.js's own
-    // PROVIDERS.google_oauth shape, which is about a THIRD-PARTY site's own "Continue with
-    // Google" button (e.g. signing into DoorDash) — this sign-in is just what identifies YOU to
-    // Bro itself, and only ever needs the idToken, verified server-side (auth.js).
+    // it into a form. That's separate from (and unrelated to) an "oauth"-icon wallet identity
+    // (wallet.js), which is about a THIRD-PARTY site's own "Continue with Google" button (e.g.
+    // signing into DoorDash) — this sign-in is just what identifies YOU to Bro itself, and only
+    // ever needs the idToken, verified server-side (auth.js).
     await authenticateWithBackend(result.idToken);
   } catch (e) {
     setBusy(false);
@@ -109,8 +127,35 @@ function enterApp(sessionToken) {
   currentSessionToken = sessionToken;
   loginScreen.classList.add("hidden");
   mainScreen.classList.remove("hidden");
-  connectBridge(sessionToken);
   checkPendingBackgroundRequest();
+  // Arms hands-free activation for the whole session — on Android this starts
+  // BroBackgroundService (see WakeWordPlugin.kt/BroBackgroundService.kt), which owns its OWN
+  // native /bridge connection for as long as the session runs. connectBridge() below is
+  // deliberately NOT also called unconditionally here anymore — confirmed directly as a real bug:
+  // this app's own JS-level socket and BroBackgroundService's native one both connecting for the
+  // same userId at launch silently double-registers it server-side (bridge.js's `sockets` map is
+  // one slot per user, last (re)connected wins), so a reply meant for whichever one ISN'T
+  // currently occupying that slot just vanishes — no error, no log, indistinguishable from the
+  // background service simply never getting an answer. Only fall back to this socket if the
+  // native background path genuinely isn't available (a real runtime failure, e.g. the
+  // foreground-service start itself got rejected, or no native impl on this platform yet).
+  // token/apiBase are captured natively for reuse on every future trigger, not just this call —
+  // see WakeWordPlugin.swift.
+  WakeWord.start({ token: sessionToken, apiBase: API_BASE })
+    .then(() => remoteLog('[wakeword] detector armed'))
+    .catch((e) => {
+      remoteLog(`[wakeword] unavailable, staying on direct socket: ${e}`);
+      connectBridge(sessionToken);
+    });
+
+  // Re-assert the remembered mode settings. setTextMode/setHandsOff no-op if BroBackgroundService
+  // hasn't finished starting yet, so also push them once more after a beat.
+  applyTextMode(textMode, { persist: false });
+  applyHandsOff(handsOff, { persist: false });
+  setTimeout(() => {
+    BroBackground.setTextMode({ on: textMode }).catch(() => {});
+    BroBackground.setHandsOff({ on: handsOff }).catch(() => {});
+  }, 1500);
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -169,6 +214,9 @@ const confirmNo = document.getElementById('confirmNo');
 const confirmYes = document.getElementById('confirmYes');
 const overlay = document.getElementById('overlay');
 const sheetBody = document.getElementById('sheetBody');
+const textModeToggle = document.getElementById('textModeToggle');
+const handsOffToggle = document.getElementById('handsOffToggle');
+const chatScroll = document.getElementById('chatScroll');
 
 // Robot is a static logo now — no mouth/idle animation. Kept as a named placeholder (rather
 // than inlining text output at each call site) so real TTS playback can be wired in later
@@ -439,8 +487,8 @@ function submitAsk() {
   if (!value) return;
   if (pendingResolve) {
     resolveQuestion(value);
-  } else if (!taskRunning) {
-    startTask(value);
+  } else {
+    sendChatMessage(value);
   }
   askInput.value = '';
   updateMicIconMode();
@@ -461,9 +509,22 @@ micBtn.addEventListener('click', () => {
   }
 });
 
+// Debounced "still typing" ping — sent to agent.js's markUserActivity, currently a no-op there
+// (the watchdog it used to feed is gone) but kept as a call site in case that changes again.
+// Trailing-edge debounce (not throttled to fire on every keystroke): typing is bursty, and a raw
+// per-keystroke send would just be noise the server does nothing extra with anyway. Fire-and-forget;
+// BroBackground.typing() itself already no-ops safely if the
+// background service isn't up yet, so nothing here needs its own catch.
+let typingDebounce = null;
+function pingTyping() {
+  clearTimeout(typingDebounce);
+  typingDebounce = setTimeout(() => { BroBackground.typing().catch(() => {}); }, 400);
+}
+
 askInput.addEventListener('input', () => {
   updateMicIconMode();
   autoGrowInput();
+  pingTyping();
 });
 
 askInput.addEventListener('keydown', (e) => {
@@ -481,70 +542,122 @@ robot.addEventListener('click', () => {
   if (!inputRow.classList.contains('hidden') && !askInput.disabled) askInput.focus();
 });
 
-// --- Task lifecycle ---------------------------------------------------------------------
-// One task at a time (see project notes on concurrency) — the input bar is disabled for
-// *starting a new task* while one is running, but stays enabled to answer that task's own
-// ask_user questions (see updateInputAvailability — it checks pendingResolve, not just
-// taskRunning).
-let taskRunning = false;
-
-function updateInputAvailability() {
-  const block = taskRunning && !pendingResolve;
-  askInput.disabled = block;
-  micBtn.disabled = block;
-  askInput.placeholder = block ? 'Bro is working…' : 'Ask Bro anything...';
-}
-
-function startTask(prompt) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
-    speak("Not connected to Bro's backend yet.");
-    return;
-  }
-  taskRunning = true;
-  updateInputAvailability();
-  socket.send(JSON.stringify({ type: 'start_task', prompt }));
-
-  // Hand the connection off to BroBackgroundService for the task's duration (see the listeners
-  // above) — it's the one that can keep speaking/listening with the screen off. suspendReconnect
-  // stops this socket's own close handler from racing the handoff and reconnecting on top of it.
-  suspendReconnect = true;
-  socket.close();
-  BroBackground.start({ token: currentSessionToken, apiBase: API_BASE }).catch((e) => {
-    // No native impl on this platform (iOS, for now) — fall back to the direct-socket path so
-    // the app still works, just without the hands-free background loop.
-    console.warn('[bro-background] unavailable, staying on direct socket', e);
-    suspendReconnect = false;
-    connectBridge(currentSessionToken);
-  });
-}
-
+// --- Chat send ---------------------------------------------------------------------------
+// The trigger is a message sent instead of a finalized speech segment; everything else is the
+// same path (see project.md). Fire-and-forget: BroBackground.sendUserMessage forwards straight
+// into BroBackgroundService's own dispatchCheckpoint (the exact same path a spoken utterance
+// takes), over the ONE live bridge socket the service already owns — there's no second socket for
+// this app to open (bridge.js keeps exactly one connection per user), and no separate text-reply
+// channel to wait on. The reply comes back through TTS in voice mode, or as an 'agentText' event
+// rendered into #chatScroll in text mode (see applyTextMode below). A real failure to even send
+// (service not running) has no voice/text-reply path of its own, so it gets a visible surface here.
 async function showTransient(text) {
   if (!text) return;
   await typeBubble(text);
   setTimeout(hideBubble, 2600);
 }
 
-function resumeDirectSocket() {
-  // No-op if BroBackground was never actually running (e.g. the iOS fallback in startTask()
-  // already left the direct socket connected) — stop() is harmless either way.
-  BroBackground.stop().catch(() => {});
-  suspendReconnect = false;
-  if (!socket || socket.readyState === WebSocket.CLOSED) connectBridge(currentSessionToken);
+// Sending is fire-and-forget now (see above) — nothing left to block the input on. Kept as a
+// function, not inlined, since askQuestion() (pendingResolve's own flow) still calls this to make
+// sure the input is usable the moment a question needs answering.
+function updateInputAvailability() {
+  askInput.disabled = false;
+  micBtn.disabled = false;
+  askInput.placeholder = 'Ask Bro anything...';
 }
 
-function onTaskDone(result) {
-  taskRunning = false;
-  updateInputAvailability();
-  resumeDirectSocket();
-  showTransient(result);
+function sendChatMessage(text) {
+  addChatMsg('me', text); // always logged to the transcript (voice turns come from 'userText')
+  BroBackground.sendUserMessage({ text }).catch((e) => {
+    addChatMsg('bro', `⚠️ couldn't send that: ${e.message ?? e}`, true);
+    if (!textMode) showTransient(`Couldn't send that: ${e.message ?? e}`);
+  });
 }
 
-function onTaskError(error) {
-  taskRunning = false;
-  updateInputAvailability();
-  resumeDirectSocket();
-  showTransient(`Something went wrong: ${error}`);
+// --- Modes: text (output) + hands-off (input) -------------------------------------------------
+// Two independent switches, each remembered in localStorage and re-asserted to the native
+// service on launch:
+//   textMode  — replies render as chat bubbles instead of being spoken (BroBackgroundService's
+//               speak()). Doesn't touch the mic.
+//   handsOff  — the mic is live and it speaks while backgrounded. Turn off when it's mis-hearing
+//               someone else, or the phone's out of range. Typing still works.
+// The chat transcript (#chatScroll) is ALWAYS populated — every dispatched voice segment
+// ('userText') and every reply ('agentText') — and persisted, so it's the full scrollable
+// history whenever text mode is on, regardless of how a turn happened.
+let textMode = false;
+let handsOff = true;
+try { textMode = localStorage.getItem('bro-text-mode') === '1'; } catch {}
+try { const h = localStorage.getItem('bro-hands-off'); if (h !== null) handsOff = h === '1'; } catch {}
+
+function applyTextMode(on, { persist = true } = {}) {
+  textMode = on;
+  if (persist) { try { localStorage.setItem('bro-text-mode', on ? '1' : '0'); } catch {} }
+  document.getElementById('main-screen').classList.toggle('text-mode', on);
+  chatScroll.classList.toggle('hidden', !on);
+  textModeToggle.classList.toggle('on', on);
+  textModeToggle.setAttribute('aria-pressed', String(on));
+  textModeToggle.textContent = on ? '💬 Text' : '🔊 Speak'; // shows the CURRENT mode, not the action
+  BroBackground.setTextMode({ on }).catch(() => {});
+  if (on) {
+    hideBubble();
+    setTimeout(() => { chatScroll.scrollTop = chatScroll.scrollHeight; askInput.focus(); }, 0);
+  }
 }
+
+function applyHandsOff(on, { persist = true } = {}) {
+  handsOff = on;
+  if (persist) { try { localStorage.setItem('bro-hands-off', on ? '1' : '0'); } catch {} }
+  handsOffToggle.classList.toggle('on', on);
+  handsOffToggle.classList.toggle('off', !on);
+  handsOffToggle.setAttribute('aria-pressed', String(on));
+  handsOffToggle.textContent = on ? '🎙️ Hands-off' : '🎙️ Off';
+  BroBackground.setHandsOff({ on }).catch(() => {});
+}
+
+textModeToggle.addEventListener('click', () => applyTextMode(!textMode));
+handsOffToggle.addEventListener('click', () => applyHandsOff(!handsOff));
+
+// Transcript persistence — a bounded local log so scrollback survives an app restart. Display
+// continuity only; the server keeps its own memory of the conversation.
+const CHAT_LOG_KEY = 'bro-chat-log';
+let chatLog = [];
+try { const raw = localStorage.getItem(CHAT_LOG_KEY); chatLog = raw ? JSON.parse(raw) : []; } catch {}
+if (!Array.isArray(chatLog)) chatLog = [];
+
+function renderChatLog() {
+  chatScroll.innerHTML = '';
+  for (const m of chatLog.slice(-250)) addChatMsg(m.side, m.text, m.err, { replay: true, at: m.at });
+}
+
+function addChatMsg(side, text, isError, { replay = false, at } = {}) {
+  const row = document.createElement('div');
+  row.className = `chat-row ${side === 'me' ? 'me' : 'bro'}`;
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-bubble' + (isError ? ' err' : '');
+  bubble.textContent = text;
+  const meta = document.createElement('span');
+  meta.className = 'chat-meta';
+  const when = at ? new Date(at) : new Date();
+  meta.textContent = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  bubble.appendChild(meta);
+  row.appendChild(bubble);
+  chatScroll.appendChild(row);
+  requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+  if (!replay) {
+    chatLog.push({ side, text, err: !!isError, at: Date.now() });
+    if (chatLog.length > 300) chatLog = chatLog.slice(-300);
+    try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+  }
+}
+
+BroBackground.addListener('agentText', ({ text }) => {
+  if (text && text.trim()) addChatMsg('bro', text);
+});
+BroBackground.addListener('userText', ({ text }) => {
+  if (text && text.trim()) addChatMsg('me', text);
+});
+
+renderChatLog();
 
 // --- request_confirmation: Yes/No -----------------------------------------------------------
 // Replaces the entire input row (not just disables it) — this isn't an open question, it's a
@@ -572,12 +685,13 @@ function showConfirm(summary) {
 }
 
 // --- Wallet sheet ----------------------------------------------------------------------------
-// One bottom-sheet surface reused for every load_login/load_saved_card step plus the phone
-// passphrase prompt. `cancelHandler`, when set, fires on a backdrop tap — only the "pick" steps
-// support cancelling this way; the two collect-a-form steps (collectIdentity/collectCard) don't,
-// since bridge.js's contract for those has no cancelled outcome to send back (see agent.js —
-// resolveLoadLogin/resolveLoadSavedCard call them only after a real "add new" pick already
-// happened, so backing out there would leave nothing sensible to resolve with).
+// One bottom-sheet surface reused for every load_saved_card step (pickCard/collectCard) plus
+// ask_user_login's collectIdentity and the phone passphrase prompt. `cancelHandler`, when set, fires
+// on a backdrop tap — only pickCard supports cancelling this way; the collect-a-form steps
+// (collectIdentity/collectCard) don't, since bridge.js's contract for those has no cancelled
+// outcome to send back (see agent.js — resolveAskUserLogin/pickOrAddCard call them only once
+// there's actually a form worth filling, so backing out there would leave nothing sensible to
+// resolve with).
 let cancelHandler = null;
 
 function openSheet(html, { onCancel = null } = {}) {
@@ -601,134 +715,29 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// Site favicon for the login sheet header — best-effort, falls back to a plain initial when a
-// site has no discoverable favicon (or the request fails/is blocked). No local logo table to
-// maintain; the tradeoff is the domain itself is sent to this favicon service each time.
-function siteIconHtml(site) {
-  const letter = escapeHtml((site || '?').charAt(0).toUpperCase());
-  const url = `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(site || '')}`;
-  return `<span>${letter}</span><img src="${url}" alt="" onerror="this.style.display='none'">`;
-}
+// No provider icon at all for now — deliberately pulled back out (was a small closed bucket set,
+// oauth/sso/password/otp) rather than left half-built. Every sign-in row just shows its `title`/
+// `label` text; nothing here classifies what kind of login it is. Can come back later without
+// touching the identity shape (wallet.js) at all.
 
-// Provider icons — real inline SVGs for the branded ones, simple line icons for the rest.
-// wallet.js's PROVIDERS.logo (emoji) is a server-side display fallback only; the UI always uses
-// this table when it has the providerType, which every wallet-sheet payload does.
-const PROVIDER_ICON = {
-  google_oauth: `<svg viewBox="0 0 48 48"><path fill="#4285F4" d="M45.1 24.5c0-1.6-.1-3.1-.4-4.6H24v9h11.8c-.5 2.8-2.1 5.1-4.4 6.7v5.6h7.1c4.2-3.9 6.6-9.6 6.6-16.7z"/><path fill="#34A853" d="M24 46c6 0 11-2 14.6-5.4l-7.1-5.6c-2 1.3-4.5 2.1-7.5 2.1-5.8 0-10.7-3.9-12.4-9.1H4.3v5.7C7.9 41 15.4 46 24 46z"/><path fill="#FBBC05" d="M11.6 27.9c-.4-1.3-.7-2.6-.7-3.9s.3-2.7.7-3.9v-5.7H4.3C2.8 17.5 2 20.6 2 24s.8 6.5 2.3 9.6l7.3-5.7z"/><path fill="#EA4335" d="M24 10.9c3.3 0 6.2 1.1 8.5 3.3l6.3-6.3C34.9 4.2 30 2 24 2 15.4 2 7.9 7 4.3 14.4l7.3 5.7c1.7-5.2 6.6-9.2 12.4-9.2z"/></svg>`,
-  github_oauth: `<svg viewBox="0 0 16 16" fill="#181717"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`,
-  apple_oauth: `<svg viewBox="0 0 24 24" fill="#111"><path d="M16.4 12.9c0-2 1.6-2.9 1.7-3-1-1.4-2.5-1.6-3-1.6-1.3-.1-2.5.8-3.1.8-.6 0-1.6-.7-2.7-.7-1.4 0-2.7.8-3.4 2-1.5 2.5-.4 6.2 1 8.2.7 1 1.5 2.1 2.6 2 1-.1 1.4-.7 2.7-.7s1.6.7 2.7.6c1.1 0 1.8-1 2.5-2 .8-1.2 1.1-2.3 1.1-2.4-.1 0-2.1-.8-2.1-3.2zM14.4 6.6c.6-.7 1-1.7.9-2.6-.9 0-1.9.6-2.5 1.3-.5.6-1 1.6-.9 2.5 1 .1 1.9-.5 2.5-1.2z"/></svg>`,
-  microsoft_oauth: `<svg viewBox="0 0 23 23"><path fill="#f25022" d="M1 1h10v10H1z"/><path fill="#7fba00" d="M12 1h10v10H12z"/><path fill="#00a4ef" d="M1 12h10v10H1z"/><path fill="#ffb900" d="M12 12h10v10H12z"/></svg>`,
-  sso: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M8 8h2M8 12h2M8 16h2M14 8h2M14 12h2M14 16h2"/></svg>`,
-  password: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>`,
-  email_otp: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>`,
-  phone_otp: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>`,
-};
-
-function providerIconHtml(type) {
-  return PROVIDER_ICON[type] || PROVIDER_ICON.password;
-}
-
-const PROVIDER_LABEL = {
-  password: 'Password', google_oauth: 'Google', apple_oauth: 'Apple', github_oauth: 'GitHub',
-  microsoft_oauth: 'Microsoft', sso: 'SSO', email_otp: 'Email', phone_otp: 'Phone number',
-};
-
+// Field names are still whatever the model reads off the real page (username, email, netid,
+// security_answer, ...) — this is a friendly-casing fallback for the handful of common ones, with
+// the raw field name shown as-is for anything else.
 const FIELD_LABEL = { email: 'Email', phone: 'Phone number', username: 'Username', password: 'Password', name: 'Full name' };
 
-// describeIdentity (wallet.js) already prefixes the label with an emoji ("🔴 Google — you@x.com")
-// as a server-side display fallback — strip that leading token since the sheet renders its own
-// SVG icon instead.
-function stripEmojiPrefix(label) {
-  return label.replace(/^\S+\s/, '');
-}
-
-// --- wallet_confirm_default_login: "use this again?" ---------------------------------------
-function handleConfirmDefaultLogin({ site, identityLabel }) {
-  return new Promise((resolve) => {
-    function finish(value) {
-      closeSheet();
-      resolve({ value });
-    }
-    openSheet(
-      `
-      <div class="sheet-header">
-        <div class="site-icon">${siteIconHtml(site)}</div>
-        <div class="title">Login to ${escapeHtml(site)}</div>
-      </div>
-      <div class="sheet-row" id="rowUse">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg></div>
-        <div class="label">Use ${escapeHtml(stripEmojiPrefix(identityLabel))}</div>
-      </div>
-      <div class="sheet-row" id="rowOther">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="#8f8aa8" stroke-width="2"><path d="M4 12h16M4 6h16M4 18h16"/></svg></div>
-        <div class="label">No, choose another</div>
-      </div>
-    `,
-      { onCancel: () => finish(false) },
-    );
-    document.getElementById('rowUse').onclick = () => finish(true);
-    document.getElementById('rowOther').onclick = () => finish(false);
-  });
-}
-
-// --- wallet_pick_login: pick an identity or add a new one ----------------------------------
-function handlePickLogin({ site, candidates, addRows }) {
-  return new Promise((resolve) => {
-    function finish(payload) {
-      closeSheet();
-      resolve(payload);
-    }
-
-    // usedAt truthy ("used at this site before") sorts above identities only known from
-    // elsewhere in the wallet — see bridge.js's comment on pickLogin.
-    const sorted = [...candidates].sort((a, b) => (b.usedAt ? 1 : 0) - (a.usedAt ? 1 : 0));
-
-    const rows = sorted
-      .map(
-        (c, i) => `
-      <div class="sheet-row" data-pick="${escapeHtml(c.key)}">
-        <div class="icon">${providerIconHtml(c.providerType)}</div>
-        <div class="label">${escapeHtml(stripEmojiPrefix(c.label))}</div>
-        ${c.usedAt ? '<div class="star"><svg width="16" height="16" viewBox="0 0 24 24" fill="#6d28d9"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.3 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8L12 2z"/></svg></div>' : ''}
-      </div>`,
-      )
-      .join('');
-
-    const addHtml = addRows
-      .map(
-        (a) => `
-      <div class="add-row" data-add="${escapeHtml(a.providerType)}">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>
-        <div class="label">${providerIconHtml(a.providerType)} ${escapeHtml(a.label)}</div>
-      </div>`,
-      )
-      .join('');
-
-    openSheet(
-      `
-      <div class="sheet-header">
-        <div class="site-icon">${siteIconHtml(site)}</div>
-        <div class="title">Login to ${escapeHtml(site)}</div>
-        <div class="cancel" id="sheetCancel">Cancel</div>
-      </div>
-      ${rows ? `<div class="section-label">Sign in with</div>${rows}<div class="sheet-divider"></div>` : ''}
-      ${addHtml}
-    `,
-      { onCancel: () => finish({ cancelled: true }) },
-    );
-
-    document.getElementById('sheetCancel').onclick = () => finish({ cancelled: true });
-    sheetBody.querySelectorAll('[data-pick]').forEach((el) => (el.onclick = () => finish({ pick: el.dataset.pick })));
-    sheetBody.querySelectorAll('[data-add]').forEach((el) => (el.onclick = () => finish({ addNew: el.dataset.add })));
-  });
-}
+// wallet_confirm_default_login/wallet_pick_login handlers used to live here — removed along
+// with the load_login tool (agent.js) and confirmDefaultLogin/pickLogin (bridge.js): both were
+// phone-sheet tap flows for a saved-identity reuse path that doesn't exist right now. Rebuild
+// voice-first, not as these same two functions, when that path comes back.
 
 // --- wallet_collect_identity: add-new form --------------------------------------------------
-// `previousValues`/`error` are only set on a retry, after report_credential_result(kind:
-// "login", success: false, reason) — agent.js reopens this exact same form instead of the
-// picker, pre-filled with what was just typed, so a wrong password is a one-field fix. The
-// error banner shows the real reason the model gave, not a generic "something went wrong".
-function handleCollectIdentity({ type, label, identityFields, secretFields, previousValues, error }) {
+// `previousValues` is set when the model passed `last: true` on a retry (agent.js's
+// ask_user_login) — same form reopens pre-filled with what was just typed, so a wrong password
+// is a one-field fix. No error banner here — there's no dedicated failure tool call at all any
+// more (see agent.js's resolveAddToWallet); the main agent just speaks whatever `context` the
+// retry's ask_user_login call supplied, before this form even opens — nothing left to show
+// visually; a red bar duplicating what was just heard was worse, not better.
+function handleCollectIdentity({ label, identityFields, secretFields, previousValues }) {
   return new Promise((resolve) => {
     const fields = [...identityFields, ...secretFields];
     const fieldsHtml = fields
@@ -744,10 +753,8 @@ function handleCollectIdentity({ type, label, identityFields, secretFields, prev
 
     openSheet(`
       <div class="sheet-header">
-        <div class="provider-icon">${providerIconHtml(type)}</div>
         <div class="title">Sign in to ${escapeHtml(label)}</div>
       </div>
-      ${error ? `<div class="form-error">${escapeHtml(error)}</div>` : ''}
       <div class="form-wrap">
         ${fieldsHtml}
         <button class="sheet-btn-primary" id="submitIdentity">Sign in</button>
@@ -789,7 +796,15 @@ const BRAND_SKIN = { visa: 'visa-purple', mastercard: 'pastel', amex: 'gold', di
 const BRAND_LABEL = { visa: 'VISA', mastercard: 'MASTERCARD', amex: 'AMEX', discover: 'DISCOVER', unknown: 'CARD' };
 
 // --- wallet_pick_card: pick a saved card or add a new one -----------------------------------
-function handlePickCard({ cards }) {
+// No longer takes `cards` from the server — the server doesn't hold any card data at all anymore
+// (see CardVaultPlugin.kt's header). This device is the only source of truth for what's saved, so
+// the list comes from CardVault.listCards() (metadata only, no decrypt) right here. Picking a row
+// triggers CardVault.useCard(label), which fires a real biometric prompt and — only on success —
+// returns the actual decrypted card; `finish` below forwards whatever that resolves to (a real
+// card, or { cancelled: true } if the prompt was declined/failed) straight back to the server as
+// this whole call's result, so a tap-to-use is genuinely one round trip end to end.
+async function handlePickCard() {
+  const { cards } = await CardVault.listCards();
   return new Promise((resolve) => {
     function finish(payload) {
       closeSheet();
@@ -830,7 +845,23 @@ function handlePickCard({ cards }) {
 
     document.getElementById('sheetCancel').onclick = () => finish({ cancelled: true });
     document.getElementById('rowAddCard').onclick = () => finish({ addNew: true });
-    sheetBody.querySelectorAll('[data-pick]').forEach((el) => (el.onclick = () => finish({ pick: el.dataset.pick })));
+    // One tap = one biometric prompt + decrypt, in a single native round trip — see this
+    // function's own header. `busy` guards against a fast double-tap firing two concurrent
+    // prompts (the system only really supports one at a time anyway).
+    let busy = false;
+    sheetBody.querySelectorAll('[data-pick]').forEach((el) => {
+      el.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          finish(await CardVault.useCard({ label: el.dataset.pick }));
+        } catch (e) {
+          finish({ cancelled: true });
+        } finally {
+          busy = false;
+        }
+      };
+    });
   });
 }
 
@@ -856,13 +887,15 @@ function formatCardNumber(digits, brand) {
   return digits.replace(/(.{4})/g, '$1 ').trim();
 }
 
-// `previousCard`/`error` are only set on a retry, after report_credential_result(kind: "card",
-// success: false, reason) — agent.js reopens this exact form instead of the picker. CVV is
-// deliberately never pre-filled even on retry (same practice as a real card form — it's not
-// something worth re-displaying even within this local session).
-function handleCollectCard({ previousCard, error } = {}) {
+// No pre-fill on a retry — a card retry (agent.js's pickOrAddCard, reached via calling
+// load_saved_card fresh again) just starts blank now, by request; simpler than carrying the
+// same `last`-style pre-fill the login side has. No error banner either — the main agent speaks
+// what went wrong out loud before this form ever (re)opens, same reasoning as
+// handleCollectIdentity. `p` stays an empty object rather than being removed outright — every
+// field below reads from it the same way whether or not pre-fill ever comes back.
+function handleCollectCard() {
   return new Promise((resolve) => {
-    const p = previousCard || {};
+    const p = {};
     const expiryPrefill = p.expiryMonth && p.expiryYear ? `${String(p.expiryMonth).padStart(2, '0')}/${String(p.expiryYear).slice(-2)}` : '';
 
     openSheet(`
@@ -872,7 +905,6 @@ function handleCollectCard({ previousCard, error } = {}) {
         </div>
         <div class="title">Add Card</div>
       </div>
-      ${error ? `<div class="form-error">Your card failed. Check if you entered everything correctly.</div>` : ''}
 
       <div class="card-preview visa-purple" id="preview">
         <div class="chip"></div>
@@ -970,6 +1002,12 @@ function handleCollectCard({ previousCard, error } = {}) {
     nameInput.addEventListener('input', () => { updatePreview(); validate(); });
     zipInput.addEventListener('input', () => { zipInput.value = zipInput.value.replace(/[^\d-]/g, ''); validate(); });
 
+    // Deliberately does NOT persist to CardVault here — same "not saved until it's actually
+    // worked" property the wallet always had (see agent.js's resolveAddToWallet): a mistyped or
+    // declined card shouldn't earn a permanent spot on-device just for having been typed once.
+    // This only resolves the plaintext straight back for THIS task's immediate use;
+    // handleSaveCard (below) is what actually calls CardVault.addCard, fired only once
+    // add_to_wallet({ kind: "card" }) confirms it really worked.
     submitBtn.onclick = () => {
       if (submitBtn.disabled) return;
       const digits = numberInput.value.replace(/\D/g, '');
@@ -998,40 +1036,28 @@ function handleCollectCard({ previousCard, error } = {}) {
     };
 
     updatePreview();
-    validate(); // reflects any prefilled values from a retry — CVV is always blank, so this
-                // stays disabled until it's re-entered even when everything else carried over
+    validate(); // everything starts blank now, so this always leaves the button disabled on open
   });
 }
 
-// --- unlock_phone: passphrase prompt ---------------------------------------------------------
-function handleUnlockPhone({ reason }) {
-  return new Promise((resolve) => {
-    const isSetup = reason === 'set';
-    openSheet(
-      `
-      <div class="sheet-header"><div class="title">${isSetup ? 'Set Up Card Storage' : 'Unlock Wallet'}</div></div>
-      <div class="unlock-copy">${
-        isSetup
-          ? "This passphrase will be required every time a saved card is actually used — it's separate from anything else and is never stored anywhere the backend can read on its own."
-          : 'A saved card is about to be used. Enter your phone passphrase to allow it — never stored, asked fresh every time.'
-      }</div>
-      <div class="form-wrap">
-        <input class="field-input" id="passphrase" type="password" placeholder="Passphrase" autocomplete="off">
-        <button class="sheet-btn-primary" id="submitUnlock">${isSetup ? 'Set passphrase' : 'Unlock'}</button>
-      </div>
-    `,
-      { onCancel: () => finish('') },
-    );
-
-    const input = document.getElementById('passphrase');
-    function finish(value) {
-      closeSheet();
-      resolve({ value });
-    }
-    document.getElementById('submitUnlock').onclick = () => finish(input.value);
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value); });
-    input.focus();
+// --- wallet_save_card: persist a just-verified card on-device -------------------------------
+// Fired only once agent.js's add_to_wallet({ kind: "card" }) confirms a
+// freshly-collected card actually worked — see handleCollectCard's own comment for why this
+// isn't called at collection time. No UI, no biometric (same public-key-encrypt-only reasoning
+// as CardVault.addCard itself) — this just needs to finish before the caller reports back.
+async function handleSaveCard({ label, card }) {
+  await CardVault.addCard({
+    label,
+    brand: getCardBrand(card.cardNumber),
+    last4: String(card.cardNumber).slice(-4),
+    expiryMonth: Number(card.expiryMonth),
+    expiryYear: Number(card.expiryYear),
+    cardNumber: card.cardNumber,
+    cvv: card.cvv,
+    name: card.name,
+    zip: card.zip,
   });
+  return {};
 }
 
 // --- ask_user: sequential free-text questions -------------------------------------------------
@@ -1049,32 +1075,28 @@ async function handleConfirmAction({ summary }) {
 
 // --- Bridge (WebSocket) -----------------------------------------------------------------------
 // server.js's /bridge endpoint: bridge.js's human-in-the-loop requests arrive here as { id,
-// type, payload } and are answered with { id, payload }; task lifecycle messages (start_task /
-// task_done / task_error) have no id — they're not part of that request/reply protocol, just
-// plain notifications in either direction. `sessionToken` (from the sign-in flow above) is what
-// makes this connection someone's — server.js verifies it before the upgrade even completes and
-// scopes everything from here on to that one userId.
+// type, payload } and are answered with { id, payload }. This socket is only ever opened as a
+// fallback (see enterApp()) — normally BroBackgroundService owns the one live connection instead,
+// and the chat bar talks to it via BroBackground.sendUserMessage(), not this socket at all.
+// `sessionToken` (from the sign-in flow above) is what makes this connection someone's —
+// server.js verifies it before the upgrade even completes and scopes everything from here on to
+// that one userId.
 let socket = null;
-// Set while BroBackgroundService owns the /bridge connection instead (see startTask()) — stops
-// this socket's own close handler from racing it to reconnect.
-let suspendReconnect = false;
 
 const HANDLERS = {
-  wallet_confirm_default_login: handleConfirmDefaultLogin,
-  wallet_pick_login: handlePickLogin,
   wallet_collect_identity: handleCollectIdentity,
   wallet_pick_card: handlePickCard,
   wallet_collect_card: handleCollectCard,
+  wallet_save_card: handleSaveCard,
   ask_questions: handleAskQuestions,
   confirm_action: handleConfirmAction,
-  unlock_phone: handleUnlockPhone,
 };
 
 function connectBridge(sessionToken) {
   const wsBase = API_BASE.replace(/^http/, 'ws');
   socket = new WebSocket(`${wsBase}/bridge?token=${encodeURIComponent(sessionToken)}`);
-  socket.addEventListener('open', () => console.log('[bridge] connected'));
-  socket.addEventListener('close', () => { if (!suspendReconnect) setTimeout(() => connectBridge(sessionToken), 2000); });
+  socket.addEventListener('open', () => remoteLog('[bridge] connected'));
+  socket.addEventListener('close', () => setTimeout(() => connectBridge(sessionToken), 2000));
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
     let msg;
@@ -1088,11 +1110,11 @@ function reply(id, payload) {
 }
 
 async function handleBridgeMessage(msg) {
-  if (!msg.id) {
-    if (msg.type === 'task_done') onTaskDone(msg.result);
-    else if (msg.type === 'task_error') onTaskError(msg.error);
-    return;
-  }
+  // start_task/task_done/task_error (the old protocol) are gone — the server only ever speaks
+  // user_message/main_reply now (see server.js), and this direct-socket path is itself only a
+  // fallback for when BroBackgroundService can't run at all (see connectBridge's callers). A
+  // no-id message reaching here today is unexpected; nothing left to do with one.
+  if (!msg.id) return;
 
   const handler = HANDLERS[msg.type];
   if (!handler) return;
@@ -1100,12 +1122,12 @@ async function handleBridgeMessage(msg) {
 }
 
 // --- BroBackgroundService handoff (Android) --------------------------------------------------
-// Once a task starts, BroBackgroundService becomes the sole owner of the /bridge connection —
-// see startTask() below — so it can keep speaking questions and listening for answers with the
-// screen off. Everything it can't answer itself (wallet_*, unlock_phone) gets forwarded here
-// live if the app is open ('bridgeMessage'), rendered with the exact same handlers/sheet UI as
-// the direct-socket path above, and the reply is routed back through the service (not this
-// socket, which is intentionally not connected while a task is running) via BroBackground.reply.
+// BroBackgroundService is the sole owner of the /bridge connection for the whole session (see
+// enterApp()), so it can keep speaking/listening with the screen off. Everything it can't answer
+// itself (wallet_*, unlock_phone) gets forwarded here live if the app is open ('bridgeMessage'),
+// rendered with the exact same handlers/sheet UI as the direct-socket path above, and the reply
+// is routed back through the service (not this socket, which is normally not even connected —
+// see `socket`'s own comment) via BroBackground.reply.
 BroBackground.addListener('bridgeMessage', async (msg) => {
   const handler = HANDLERS[msg.type];
   if (!handler) return;
@@ -1113,11 +1135,60 @@ BroBackground.addListener('bridgeMessage', async (msg) => {
   BroBackground.reply({ id: msg.id, payload });
 });
 
-// task_done/task_error can arrive over the native connection just as easily as this one — same
-// handlers either way.
-BroBackground.addListener('taskFinished', (msg) => {
-  if (msg.type === 'task_done') onTaskDone(msg.result);
-  else if (msg.type === 'task_error') onTaskError(msg.error);
+// taskFinished (start_task/task_done/task_error) was the old protocol's completion signal — gone
+// along with start_task itself (see handleBridgeMessage above and server.js). A task's completion
+// now arrives as a proactive main_reply, which BroBackgroundService already speaks natively; there
+// is nothing left for this listener to do.
+
+// --- Wake-word activation (iOS) ---------------------------------------------------------------
+// Fires the moment WakeWordDetector.swift detects "hey jarvis" (stand-in for "hey bro" — see
+// project.md) — but by the time this listener runs, BroBackgroundService.startFromWake() has
+// already spoken, listened, and started the task natively (see WakeWordPlugin.swift); this fires
+// purely as a best-effort UI hook for whenever the app happens to be foregrounded when it
+// happens, and nothing about the actual task depends on it running.
+WakeWord.addListener('wake', ({ score }) => {
+  remoteLog(`[wakeword] triggered (score=${score})`);
+});
+
+// TEMP — live readout of ProximityGate.kt's near/far verdict. Proximity IS the real trigger now
+// (BroBackgroundService.kt's onStartCommand wires ProximityGate.onStateChanged straight into
+// starting/ending a conversation) — this badge is just a visible dial for hand-tuning
+// NEAR_THRESHOLD_DB/FAR_THRESHOLD_DB against how the phone's actually held, not load-bearing
+// logic itself. Android only — the event just never fires on iOS, same silent-no-op-if-no-
+// listener contract every BroBackground event already has. Safe to rip out, along with
+// #proximityBadge in index.html/styles.css, once thresholds are settled.
+const proximityBadge = document.getElementById('proximityBadge');
+const proximityState = document.getElementById('proximityState');
+const proximityDb = document.getElementById('proximityDb');
+const proximityL = document.getElementById('proximityL');
+const proximityR = document.getElementById('proximityR');
+// dbL/dbR — per-mic dBFS (bottom/top, whichever is actually channel 0/1 on this device — see
+// SharedMicInput.kt's own comment), smoothed the same ~480ms as ildDb before this ever arrives —
+// added alongside the existing ILD readout so an absolute-volume-only hypothesis (e.g. "just gate
+// on the bottom mic being loud enough, skip the ratio entirely") can be eyeballed live against the
+// same real audio, not just reasoned about.
+BroBackground.addListener('proximity', ({ near, ildDb, dbL, dbR }) => {
+  if (!proximityBadge) return;
+  proximityBadge.classList.toggle('proximity-near', near);
+  proximityBadge.classList.toggle('proximity-far', !near);
+  proximityState.textContent = near ? 'NEAR' : 'FAR';
+  proximityDb.textContent = `${ildDb >= 0 ? '+' : ''}${ildDb.toFixed(1)}dB`;
+  if (proximityL && typeof dbL === 'number') proximityL.textContent = `${dbL.toFixed(1)}dB`;
+  if (proximityR && typeof dbR === 'number') proximityR.textContent = `${dbR.toFixed(1)}dB`;
+});
+
+// Live transcript for the proximity-gated conversation loop (BroBackgroundService.kt's own
+// dispatchCheckpoint/handleSttMessage — see that file) — renders through the exact same
+// live-transcript chip the manual mic button already uses (enterLiveTranscriptMode/
+// exitLiveTranscriptMode, both defined above), one rendering surface regardless of which input
+// path is actually driving it right now.
+BroBackground.addListener('transcript', ({ active, text }) => {
+  if (active) {
+    if (suggestionChip.classList.contains('hidden')) enterLiveTranscriptMode();
+    suggestionText.textContent = text;
+  } else {
+    exitLiveTranscriptMode();
+  }
 });
 
 // Picks up a wallet_*/unlock_phone request that arrived while the app was fully closed (cached to

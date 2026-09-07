@@ -45,6 +45,20 @@ dependencies {
     // /stt endpoints while the app is backgrounded — see that file for the full flow.
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    // WakeWordDetector: same openWakeWord ONNX models/version as the iOS app
+    // (OnnxRuntimeBindings) and ui/conversation's onnxruntime-web harness — kept in lockstep so
+    // all three run the identical pipeline.
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.19.2"
+    // TTS playback (see TtsDataSource.kt/fetchAndPlayFishTts): MediaPlayer can't safely play a
+    // POST response as bytes arrive (no real streaming-from-network mode, confirmed directly as a
+    // real deadlock risk when faked with a pipe) — ExoPlayer is Android's actual answer to what
+    // the web client gets for free from MediaSource/SourceBuffer: progressive playback of a
+    // network response with no need to know its length or read it all first.
+    implementation "androidx.media3:media3-exoplayer:1.4.1"
+    implementation "androidx.media3:media3-datasource:1.4.1"
+    // CardVaultPlugin: on-device card storage, biometric-gated decrypt via AndroidKeyStore — see
+    // that file's own header for why this replaced phone.js's server-side passphrase gate.
+    implementation "androidx.biometric:biometric:1.1.0"
 }
 
 apply from: 'capacitor.build.gradle'

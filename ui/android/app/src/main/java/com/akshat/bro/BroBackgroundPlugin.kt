@@ -24,6 +24,14 @@ class BroBackgroundPlugin : Plugin() {
   companion object {
     private var current: BroBackgroundPlugin? = null
 
+    // True while the app's Activity is actually VISIBLE (between onStart and onStop) — not just
+    // "the process is alive." `current != null` only means the Activity hasn't been destroyed, so
+    // it stays true when the app is merely backgrounded; this is the real "is the user looking at
+    // it" signal the service needs to decide speech vs. a text bubble (see BroBackgroundService's
+    // speak()).
+    @Volatile private var foregrounded = false
+    fun isForegrounded(): Boolean = foregrounded
+
     /** Raw passthrough (e.g. task_done/task_error) — no id/type/payload envelope needed. */
     fun forwardRaw(event: String, jsonText: String): Boolean {
       val plugin = current ?: return false
@@ -49,7 +57,18 @@ class BroBackgroundPlugin : Plugin() {
     current = this
   }
 
+  override fun handleOnStart() {
+    foregrounded = true
+    super.handleOnStart()
+  }
+
+  override fun handleOnStop() {
+    foregrounded = false
+    super.handleOnStop()
+  }
+
   override fun handleOnDestroy() {
+    foregrounded = false
     if (current === this) current = null
     super.handleOnDestroy()
   }
@@ -85,6 +104,58 @@ class BroBackgroundPlugin : Plugin() {
     val service = BroBackgroundService.instance
     if (service == null) { call.reject("background service is not running"); return }
     service.replyFromPlugin(id, payload.toString())
+    call.resolve()
+  }
+
+  /** Chat-bar send — forwards a typed message into the exact same pipeline a spoken utterance
+   *  goes through (BroBackgroundService.sendUserMessageFromJs -> dispatchCheckpoint), over the ONE
+   *  live bridge socket the service already owns (there's no second socket for JS to open; see
+   *  project.md). Fire-and-forget: the reply is not returned here — in voice mode the service
+   *  SPEAKS it, in text mode (setTextMode) it forwards it back as an 'agentText' event. Rejects
+   *  synchronously only if the background
+   *  service isn't running at all yet (e.g. WakeWord.start() hasn't resolved, or failed) — callers
+   *  should surface that rather than have the message silently vanish. */
+  @PluginMethod
+  fun sendUserMessage(call: PluginCall) {
+    val text = call.getString("text")
+    if (text == null) { call.reject("text is required"); return }
+    val service = BroBackgroundService.instance
+    if (service == null) { call.reject("background service is not running"); return }
+    service.sendUserMessageFromJs(text)
+    call.resolve()
+  }
+
+  /** Chat-bar "still typing" ping — debounced from app.js's askInput input listener, so the
+   *  server's stuck-item reminder (agent.js's checkStuckItems) never fires into someone actively
+   *  composing a reply in the text box, same protection real speech already gets from live STT
+   *  transcript activity. Pure fire-and-forget activity signal, not a real message — no
+   *  dispatchCheckpoint, no reply expected, nothing rejects except the plugin call itself never
+   *  completing; resolves immediately even if the background service isn't running yet (nothing
+   *  to signal in that case — not an error, there's just no server connection to ping over). */
+  @PluginMethod
+  fun typing(call: PluginCall) {
+    BroBackgroundService.instance?.sendTypingFromJs()
+    call.resolve()
+  }
+
+  /** Text-mode toggle — OUTPUT only. On: the service renders the agent's reply as an 'agentText'
+   *  chat message instead of speaking it via /tts. Off (default): spoken. Doesn't touch the mic.
+   *  Resolves even if the service isn't up yet — re-applied on next start from app.js. */
+  @PluginMethod
+  fun setTextMode(call: PluginCall) {
+    val on = call.getBoolean("on") ?: false
+    BroBackgroundService.instance?.setTextMode(on)
+    call.resolve()
+  }
+
+  /** Hands-off toggle — INPUT. On (default): the mic is live, voice is transcribed and dispatched,
+   *  replies are spoken even with the app backgrounded. Off: the mic path is fully inert and
+   *  nothing is spoken while the app isn't foregrounded — for when it's mis-hearing someone else
+   *  or the phone's out of range. Typing still works. Re-applied on next start from app.js. */
+  @PluginMethod
+  fun setHandsOff(call: PluginCall) {
+    val on = call.getBoolean("on") ?: true
+    BroBackgroundService.instance?.setHandsOff(on)
     call.resolve()
   }
 

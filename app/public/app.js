@@ -285,12 +285,13 @@ function showConfirm(summary) {
 }
 
 // --- Wallet sheet ----------------------------------------------------------------------------
-// One bottom-sheet surface reused for every load_login/load_saved_card step plus the phone
-// passphrase prompt. `cancelHandler`, when set, fires on a backdrop tap — only the "pick" steps
-// support cancelling this way; the two collect-a-form steps (collectIdentity/collectCard) don't,
-// since bridge.js's contract for those has no cancelled outcome to send back (see agent.js —
-// resolveLoadLogin/resolveLoadSavedCard call them only after a real "add new" pick already
-// happened, so backing out there would leave nothing sensible to resolve with).
+// One bottom-sheet surface reused for every load_saved_card step (pickCard/collectCard) plus
+// ask_user_login's collectIdentity and the phone passphrase prompt. `cancelHandler`, when set, fires
+// on a backdrop tap — only pickCard supports cancelling this way; the collect-a-form steps
+// (collectIdentity/collectCard) don't, since bridge.js's contract for those has no cancelled
+// outcome to send back (see agent.js — resolveAskUserLogin/pickOrAddCard call them only once
+// there's actually a form worth filling, so backing out there would leave nothing sensible to
+// resolve with).
 let cancelHandler = null;
 
 function openSheet(html, { onCancel = null } = {}) {
@@ -314,134 +315,30 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// Site favicon for the login sheet header — best-effort, falls back to a plain initial when a
-// site has no discoverable favicon (or the request fails/is blocked). No local logo table to
-// maintain; the tradeoff is the domain itself is sent to this favicon service each time.
-function siteIconHtml(site) {
-  const letter = escapeHtml((site || '?').charAt(0).toUpperCase());
-  const url = `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(site || '')}`;
-  return `<span>${letter}</span><img src="${url}" alt="" onerror="this.style.display='none'">`;
-}
 
-// Provider icons — real inline SVGs for the branded ones, simple line icons for the rest.
-// wallet.js's PROVIDERS.logo (emoji) is a server-side display fallback only; the UI always uses
-// this table when it has the providerType, which every wallet-sheet payload does.
-const PROVIDER_ICON = {
-  google_oauth: `<svg viewBox="0 0 48 48"><path fill="#4285F4" d="M45.1 24.5c0-1.6-.1-3.1-.4-4.6H24v9h11.8c-.5 2.8-2.1 5.1-4.4 6.7v5.6h7.1c4.2-3.9 6.6-9.6 6.6-16.7z"/><path fill="#34A853" d="M24 46c6 0 11-2 14.6-5.4l-7.1-5.6c-2 1.3-4.5 2.1-7.5 2.1-5.8 0-10.7-3.9-12.4-9.1H4.3v5.7C7.9 41 15.4 46 24 46z"/><path fill="#FBBC05" d="M11.6 27.9c-.4-1.3-.7-2.6-.7-3.9s.3-2.7.7-3.9v-5.7H4.3C2.8 17.5 2 20.6 2 24s.8 6.5 2.3 9.6l7.3-5.7z"/><path fill="#EA4335" d="M24 10.9c3.3 0 6.2 1.1 8.5 3.3l6.3-6.3C34.9 4.2 30 2 24 2 15.4 2 7.9 7 4.3 14.4l7.3 5.7c1.7-5.2 6.6-9.2 12.4-9.2z"/></svg>`,
-  github_oauth: `<svg viewBox="0 0 16 16" fill="#181717"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`,
-  apple_oauth: `<svg viewBox="0 0 24 24" fill="#111"><path d="M16.4 12.9c0-2 1.6-2.9 1.7-3-1-1.4-2.5-1.6-3-1.6-1.3-.1-2.5.8-3.1.8-.6 0-1.6-.7-2.7-.7-1.4 0-2.7.8-3.4 2-1.5 2.5-.4 6.2 1 8.2.7 1 1.5 2.1 2.6 2 1-.1 1.4-.7 2.7-.7s1.6.7 2.7.6c1.1 0 1.8-1 2.5-2 .8-1.2 1.1-2.3 1.1-2.4-.1 0-2.1-.8-2.1-3.2zM14.4 6.6c.6-.7 1-1.7.9-2.6-.9 0-1.9.6-2.5 1.3-.5.6-1 1.6-.9 2.5 1 .1 1.9-.5 2.5-1.2z"/></svg>`,
-  microsoft_oauth: `<svg viewBox="0 0 23 23"><path fill="#f25022" d="M1 1h10v10H1z"/><path fill="#7fba00" d="M12 1h10v10H12z"/><path fill="#00a4ef" d="M1 12h10v10H1z"/><path fill="#ffb900" d="M12 12h10v10H12z"/></svg>`,
-  sso: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M8 8h2M8 12h2M8 16h2M14 8h2M14 12h2M14 16h2"/></svg>`,
-  password: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>`,
-  email_otp: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>`,
-  phone_otp: `<svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="1.8"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>`,
-};
+// No provider icon at all for now — deliberately pulled back out (was a small closed bucket set,
+// oauth/sso/password/otp) rather than left half-built. Every sign-in row just shows its `title`/
+// `label` text; nothing here classifies what kind of login it is. Can come back later without
+// touching the identity shape (wallet.js) at all.
 
-function providerIconHtml(type) {
-  return PROVIDER_ICON[type] || PROVIDER_ICON.password;
-}
-
-const PROVIDER_LABEL = {
-  password: 'Password', google_oauth: 'Google', apple_oauth: 'Apple', github_oauth: 'GitHub',
-  microsoft_oauth: 'Microsoft', sso: 'SSO', email_otp: 'Email', phone_otp: 'Phone number',
-};
-
+// Field names are still whatever the model reads off the real page (username, email, netid,
+// security_answer, ...) — this is a friendly-casing fallback for the handful of common ones, with
+// the raw field name shown as-is for anything else.
 const FIELD_LABEL = { email: 'Email', phone: 'Phone number', username: 'Username', password: 'Password', name: 'Full name' };
 
-// describeIdentity (wallet.js) already prefixes the label with an emoji ("🔴 Google — you@x.com")
-// as a server-side display fallback — strip that leading token since the sheet renders its own
-// SVG icon instead.
-function stripEmojiPrefix(label) {
-  return label.replace(/^\S+\s/, '');
-}
-
-// --- wallet_confirm_default_login: "use this again?" ---------------------------------------
-function handleConfirmDefaultLogin({ site, identityLabel }) {
-  return new Promise((resolve) => {
-    function finish(value) {
-      closeSheet();
-      resolve({ value });
-    }
-    openSheet(
-      `
-      <div class="sheet-header">
-        <div class="site-icon">${siteIconHtml(site)}</div>
-        <div class="title">Login to ${escapeHtml(site)}</div>
-      </div>
-      <div class="sheet-row" id="rowUse">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="#6d28d9" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg></div>
-        <div class="label">Use ${escapeHtml(stripEmojiPrefix(identityLabel))}</div>
-      </div>
-      <div class="sheet-row" id="rowOther">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="#8f8aa8" stroke-width="2"><path d="M4 12h16M4 6h16M4 18h16"/></svg></div>
-        <div class="label">No, choose another</div>
-      </div>
-    `,
-      { onCancel: () => finish(false) },
-    );
-    document.getElementById('rowUse').onclick = () => finish(true);
-    document.getElementById('rowOther').onclick = () => finish(false);
-  });
-}
-
-// --- wallet_pick_login: pick an identity or add a new one ----------------------------------
-function handlePickLogin({ site, candidates, addRows }) {
-  return new Promise((resolve) => {
-    function finish(payload) {
-      closeSheet();
-      resolve(payload);
-    }
-
-    // usedAt truthy ("used at this site before") sorts above identities only known from
-    // elsewhere in the wallet — see bridge.js's comment on pickLogin.
-    const sorted = [...candidates].sort((a, b) => (b.usedAt ? 1 : 0) - (a.usedAt ? 1 : 0));
-
-    const rows = sorted
-      .map(
-        (c, i) => `
-      <div class="sheet-row" data-pick="${escapeHtml(c.key)}">
-        <div class="icon">${providerIconHtml(c.providerType)}</div>
-        <div class="label">${escapeHtml(stripEmojiPrefix(c.label))}</div>
-        ${c.usedAt ? '<div class="star"><svg width="16" height="16" viewBox="0 0 24 24" fill="#6d28d9"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.3 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8L12 2z"/></svg></div>' : ''}
-      </div>`,
-      )
-      .join('');
-
-    const addHtml = addRows
-      .map(
-        (a) => `
-      <div class="add-row" data-add="${escapeHtml(a.providerType)}">
-        <div class="icon"><svg viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>
-        <div class="label">${providerIconHtml(a.providerType)} ${escapeHtml(a.label)}</div>
-      </div>`,
-      )
-      .join('');
-
-    openSheet(
-      `
-      <div class="sheet-header">
-        <div class="site-icon">${siteIconHtml(site)}</div>
-        <div class="title">Login to ${escapeHtml(site)}</div>
-        <div class="cancel" id="sheetCancel">Cancel</div>
-      </div>
-      ${rows ? `<div class="section-label">Sign in with</div>${rows}<div class="sheet-divider"></div>` : ''}
-      ${addHtml}
-    `,
-      { onCancel: () => finish({ cancelled: true }) },
-    );
-
-    document.getElementById('sheetCancel').onclick = () => finish({ cancelled: true });
-    sheetBody.querySelectorAll('[data-pick]').forEach((el) => (el.onclick = () => finish({ pick: el.dataset.pick })));
-    sheetBody.querySelectorAll('[data-add]').forEach((el) => (el.onclick = () => finish({ addNew: el.dataset.add })));
-  });
-}
+// wallet_confirm_default_login/wallet_pick_login handlers used to live here — removed along
+// with the load_login tool (agent.js) and confirmDefaultLogin/pickLogin (bridge.js): both were
+// phone-sheet tap flows for a saved-identity reuse path that doesn't exist right now. Rebuild
+// voice-first, not as these same two functions, when that path comes back.
 
 // --- wallet_collect_identity: add-new form --------------------------------------------------
-// `previousValues`/`error` are only set on a retry, after report_credential_result(kind:
-// "login", success: false, reason) — agent.js reopens this exact same form instead of the
-// picker, pre-filled with what was just typed, so a wrong password is a one-field fix. The
-// error banner shows the real reason the model gave, not a generic "something went wrong".
-function handleCollectIdentity({ type, label, identityFields, secretFields, previousValues, error }) {
+// `previousValues` is set when the model passed `last: true` on a retry (agent.js's
+// ask_user_login) — same form reopens pre-filled with what was just typed, so a wrong password
+// is a one-field fix. No error banner here — there's no dedicated failure tool call at all any
+// more (see agent.js's resolveAddToWallet); the main agent just speaks whatever `context` the
+// retry's ask_user_login call supplied, before this form even opens — nothing left to show
+// visually; a red bar duplicating what was just heard was worse, not better.
+function handleCollectIdentity({ label, identityFields, secretFields, previousValues }) {
   return new Promise((resolve) => {
     const fields = [...identityFields, ...secretFields];
     const fieldsHtml = fields
@@ -457,10 +354,8 @@ function handleCollectIdentity({ type, label, identityFields, secretFields, prev
 
     openSheet(`
       <div class="sheet-header">
-        <div class="provider-icon">${providerIconHtml(type)}</div>
         <div class="title">Sign in to ${escapeHtml(label)}</div>
       </div>
-      ${error ? `<div class="form-error">${escapeHtml(error)}</div>` : ''}
       <div class="form-wrap">
         ${fieldsHtml}
         <button class="sheet-btn-primary" id="submitIdentity">Sign in</button>
@@ -569,13 +464,15 @@ function formatCardNumber(digits, brand) {
   return digits.replace(/(.{4})/g, '$1 ').trim();
 }
 
-// `previousCard`/`error` are only set on a retry, after report_credential_result(kind: "card",
-// success: false, reason) — agent.js reopens this exact form instead of the picker. CVV is
-// deliberately never pre-filled even on retry (same practice as a real card form — it's not
-// something worth re-displaying even within this local session).
-function handleCollectCard({ previousCard, error } = {}) {
+// No pre-fill on a retry — a card retry (agent.js's pickOrAddCard, reached via calling
+// load_saved_card fresh again) just starts blank now, by request; simpler than carrying the
+// same `last`-style pre-fill the login side has. No error banner either — the main agent speaks
+// what went wrong out loud before this form ever (re)opens, same reasoning as
+// handleCollectIdentity. `p` stays an empty object rather than being removed outright — every
+// field below reads from it the same way whether or not pre-fill ever comes back.
+function handleCollectCard() {
   return new Promise((resolve) => {
-    const p = previousCard || {};
+    const p = {};
     const expiryPrefill = p.expiryMonth && p.expiryYear ? `${String(p.expiryMonth).padStart(2, '0')}/${String(p.expiryYear).slice(-2)}` : '';
 
     openSheet(`
@@ -585,7 +482,6 @@ function handleCollectCard({ previousCard, error } = {}) {
         </div>
         <div class="title">Add Card</div>
       </div>
-      ${error ? `<div class="form-error">Your card failed. Check if you entered everything correctly.</div>` : ''}
 
       <div class="card-preview visa-purple" id="preview">
         <div class="chip"></div>
@@ -711,8 +607,7 @@ function handleCollectCard({ previousCard, error } = {}) {
     };
 
     updatePreview();
-    validate(); // reflects any prefilled values from a retry — CVV is always blank, so this
-                // stays disabled until it's re-entered even when everything else carried over
+    validate(); // everything starts blank now, so this always leaves the button disabled on open
   });
 }
 
@@ -792,8 +687,6 @@ async function handleBridgeMessage(msg) {
   }
 
   const HANDLERS = {
-    wallet_confirm_default_login: handleConfirmDefaultLogin,
-    wallet_pick_login: handlePickLogin,
     wallet_collect_identity: handleCollectIdentity,
     wallet_pick_card: handlePickCard,
     wallet_collect_card: handleCollectCard,

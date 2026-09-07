@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
+import path from "node:path";
 import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import Browserbase from "@browserbasehq/sdk";
+import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
+import { siteMemoryForUrl } from "./memory.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,7 +18,7 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
-const bb = process.env.LOCAL_CDP_URL ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
@@ -50,28 +53,21 @@ async function getOrCreateContextId(userId) {
   return context.id;
 }
 
-// Refs the wallet has typed a secret into this task, e.g. after type_saved({ ref: "e6",
-// field: "password" }). takeSnapshot strips these on every future read — see the redaction
-// pass below. Never cleared mid-task (a ref that held a secret once stays redacted even if
-// the page's own JS mutates that field later) and dropped entirely when the task's page closes.
-const sensitiveRefs = new Map();
-
-export function markRefSensitive(taskId, ref) {
-  if (!sensitiveRefs.has(taskId)) sensitiveRefs.set(taskId, new Set());
-  sensitiveRefs.get(taskId).add(ref);
-}
-
-// The actual plaintext values typed via typeSecret this task — NOT just which refs held them.
-// Hit directly: redactSnapshot below only ever blanked the single ariaSnapshot line carrying a
-// tracked ref's own `[ref=...]:` tag, but a masked/formatted input (Stripe, VGS, any "MM / YY"-
-// style field) commonly re-renders its value as a CHILD node in the same tree — e.g.
-//   - textbox "Card expiration date" [ref=f77e3]: [ref line, correctly blanked]
-//     - text: 07 / 20                              <- separate node, sailed straight through
-// A full card number leaked the identical way. Line/ref-based redaction can't see this coming —
-// there's no way to enumerate every shape a site might re-render a value in. Scrubbing every
-// tool result for the literal secret VALUES themselves (this Map), regardless of where or how
-// they show up in the output, is the only redaction that doesn't depend on guessing the DOM
-// shape right. Cleared in closePage like sensitiveRefs.
+// The actual plaintext values typed via typeSecret this task — this, not ref-tracking, is what
+// redaction actually runs on. An earlier version also tracked which REFS had secrets typed into
+// them and blanked those lines specifically — dropped, by request, once it was clear that pass
+// was doing nothing the plaintext scan below wasn't already doing more reliably: ref numbers get
+// reassigned on every snapshot even when nothing changed (see takeSnapshot's own note), so a
+// tracked ref can't even be trusted to still identify the same field on a later snapshot, while
+// this Map's values match on the literal text regardless of which ref (if any) currently carries
+// it. It also independently explains why line/ref-based redaction was never enough on its own: a
+// masked/formatted input (Stripe, VGS, any "MM / YY"-style field) commonly re-renders its value
+// as a CHILD node in the same tree —
+//   - textbox "Card expiration date" [ref=f77e3]: [a ref-based pass would only blank this line]
+//     - text: 07 / 20                              <- separate node, sails straight through
+// Scrubbing every tool result for the literal secret VALUES themselves, regardless of where or
+// how they show up in the output, is the only redaction that doesn't depend on guessing the DOM
+// shape right. Cleared in closePage.
 const sensitiveValues = new Map();
 
 export function markValueSensitive(taskId, value) {
@@ -85,11 +81,12 @@ export function markValueSensitive(taskId, value) {
   sensitiveValues.get(taskId).add(String(value));
 }
 
-// Scrubs literal occurrences of every secret value typed this task out of `text` — the backstop
-// beneath redactSnapshot's ref-based pass, and the ONLY redaction exec_js results get at all
-// (exec_js has no concept of "refs," it's arbitrary JS, so ref-based redaction can't apply to it
-// to begin with — hit directly: the model queried `input.value` straight off a card field via
-// exec_js and got the real number back, a completely separate leak path from the snapshot one).
+// Scrubs literal occurrences of every secret value typed this task out of `text` — this is what
+// redactSnapshot actually runs (see its own comment for why there's no ref-based pass any more),
+// and it's also the ONLY redaction exec_js results get, for the same reason: exec_js has no
+// concept of "refs" at all, it's arbitrary JS — hit directly: the model queried `input.value`
+// straight off a card field via exec_js and got the real number back, a completely separate leak
+// path from the snapshot one, that only a value-based (not ref-based) scrub can catch either way.
 // Digit-only secrets (card numbers, CVVs, zips) also match with whitespace/dashes between
 // digits, since that's exactly how a page commonly re-renders a typed number ("4242424242424242"
 // typed -> "4242 4242 4242 4242" shown).
@@ -198,9 +195,29 @@ function redactCardValues(taskId, text) {
 // control back to the original tab) would otherwise leave the task pointed at a dead Page,
 // throwing "Target closed" on the next action instead of just continuing on the tab that's
 // actually still alive and now signed in.
-function trackPage(taskId, page, parent) {
+function trackPage(taskId, userId, page, parent) {
   pages.set(taskId, page);
-  page.on("popup", (popup) => trackPage(taskId, popup, page));
+  page.on("popup", (popup) => trackPage(taskId, userId, popup, page));
+  // A "click Download" on a résumé / job-portal page fires a real browser download. Save it
+  // straight into this user's file workspace under its suggested name (so `list_files` sees it
+  // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
+  // per tracked page — including OAuth/portal popups — so a download triggered from a popup
+  // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
+  // error, since nothing asked for it synchronously. Over a CDP-connected browser (Browserbase)
+  // `saveAs` streams the bytes back over the wire rather than reading a local path — slower for
+  // a big file but works the same.
+  page.on("download", async (download) => {
+    try {
+      const name = sanitizeDownloadName(download.suggestedFilename());
+      const dest = path.join(workspaceDir(userId), name);
+      await download.saveAs(dest);
+      registerFile(userId, name, { sourceUrl: download.url(), mime: guessMime(name) });
+      recentDownloads.set(taskId, [...(recentDownloads.get(taskId) ?? []), name]);
+      console.log(`[tools] download saved to workspace: ${name}`);
+    } catch (e) {
+      console.log(`[tools] download failed: ${e.message ?? e}`);
+    }
+  });
   if (parent) {
     page.on("close", () => {
       if (!parent.isClosed()) pages.set(taskId, parent);
@@ -208,43 +225,138 @@ function trackPage(taskId, page, parent) {
   }
 }
 
-// Browserbase session ID per task, kept only so closePage can request a clean release (below)
-// — not needed for LOCAL_CDP_URL, which never creates a Browserbase session at all.
-const sessionIds = new Map();
+// One cleanup function per task, set once in resolvePage's branch below and run exactly once in
+// closePage — replaces a bare sessionIds map + a generic "page.context().browser()?.close()"
+// (which silently no-ops for a launchPersistentContext-based browser: those have no separate
+// Browser object at all, browser() returns null, so nothing was ever actually shutting down the
+// per-task Chrome process this way). Each branch knows exactly how it needs to be torn down —
+// this is that, kept per-task rather than guessed generically at close time. The Browserbase
+// branch's cleanup also does the REQUEST_RELEASE flush that used to live inline in closePage.
+const cleanups = new Map();
+
+// Downloads captured this task, in order — surfaced by agent.js's list_files result so a turn
+// that just clicked "Download" learns the filename without diffing the whole listing. Cleared
+// in closePage like the other per-task maps.
+const recentDownloads = new Map();
+
+export function drainRecentDownloads(taskId) {
+  const names = recentDownloads.get(taskId) ?? [];
+  recentDownloads.delete(taskId);
+  return names;
+}
+
+// A download's suggested filename is attacker-influenced (it can come from a Content-Disposition
+// header on a page the model was told to visit) — collapse it to a single safe path segment
+// before it's used to build a path. Keeps the extension so mime detection and the eventual
+// upload still work.
+function sanitizeDownloadName(suggested) {
+  const base = path.basename(String(suggested || "download")).replace(/[^A-Za-z0-9._-]/g, "_");
+  return base.replace(/^\.+/, "").slice(0, 120) || "download";
+}
 
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
 
-  // LOCAL_CDP_URL set -> connect to a locally-launched Chrome (e.g. a copy of a real
-  // profile, for real geolocation/cookies/logins) instead of a fresh Browserbase session —
-  // this path is inherently single-user (this Mac's own local Chrome), so userId isn't used
-  // here at all; it only matters for selecting which Browserbase Context to attach.
-  // Otherwise, every Browserbase session is created against THIS USER's own persistent Context
-  // (see getOrCreateContextId above) — persist: true is what makes it durable past this single
-  // session, not just shared within it, and getOrCreateContextId(userId) is what keeps it from
-  // ever being a different user's context.
-  let browser;
-  if (process.env.LOCAL_CDP_URL) {
-    browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+  // Three ways to get a browser, in priority order:
+  //
+  // 1. LOCAL_STORAGE_STATE_FILE set -> every task gets its own REAL, separate, disposable Chrome
+  //    process, seeded with real cookies/localStorage/IndexedDB via Playwright's own
+  //    `storageState` — NOT a copy of the whole profile directory. That was tried first and
+  //    confirmed directly to be a bad idea: the real profile here is 4.5GB (caches, extensions,
+  //    telemetry — none of it real session state), copying it took 90-190s+ per task, and it
+  //    filled this machine's disk outright (ENOSPC) well before any actual work started. A
+  //    storageState file is small (just cookies + per-origin localStorage/IndexedDB, see
+  //    export-storage-state.js) and costs nothing to load — no copy, no disk risk, no
+  //    Singleton-lock/symlink quirks to keep discovering. This is what makes local concurrent
+  //    testing actually concurrent, cheaply: N tasks, N real disposable browsers, no shared state.
+  //    The real, honest tradeoff versus a full profile copy: this doesn't carry Chrome's own
+  //    saved-password autofill or installed extensions — only cookies/storage. Not a loss here
+  //    specifically, since this app's own credentials already live in wallet.js, not Chrome's.
+  // 2. LOCAL_CDP_URL set -> attach to one already-running Chrome (e.g. started by hand against a
+  //    real profile dir) and open a new tab in it — also what export-storage-state.js itself
+  //    connects to, to capture the state option 1 then reuses. Every task sharing this one
+  //    browser process, so it's NOT a good choice for testing real concurrency, only for driving
+  //    one specific already-open, already-logged-in browser directly.
+  // 3. Otherwise -> a fresh Browserbase session against this user's own persistent Context (see
+  //    getOrCreateContextId) — persist: true makes it durable past this one session.
+  //
+  // Local paths are inherently single-user (this machine's own Chrome/profile), so userId isn't
+  // used by either of them — it only matters for picking which Browserbase Context to attach to.
+  let context;
+  if (process.env.LOCAL_STORAGE_STATE_FILE) {
+    // executablePath: the real, installed Google Chrome — not Playwright's own bundled test
+    // Chromium (chromium.launch()'s default, and a separate binary that has to be fetched via
+    // `npx playwright install` on top of the `playwright` package itself, confirmed directly to
+    // not already be present here). Overridable via CHROME_EXECUTABLE_PATH for a non-default
+    // install location.
+    const browser = await chromium.launch({
+      headless: false,
+      executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    });
+    try {
+      // acceptDownloads so trackPage's page.on("download") handler actually receives the event
+      // and can save the file into the user's workspace.
+      context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
+    } catch (e) {
+      // The browser above is already launched and visible by the time newContext can fail (a
+      // missing/corrupt storage-state file, most commonly) — without this it leaks silently, and
+      // since resolvePage only caches into `pages` on success, every retry after a failure here
+      // (navigateTo's own error path, called again by a model retrying `navigate`) launches
+      // ANOTHER real Chrome window and leaks that one too. Confirmed directly as a real, live
+      // bug: a bad storage-state path turned into a dozen-plus orphaned Chrome windows piling up
+      // on screen, one per retry, none of them ever closed — this is what actually fixes that,
+      // not just the missing-file case that happened to trigger it.
+      await browser.close().catch(() => {});
+      throw e;
+    }
+    cleanups.set(taskId, async () => {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+    });
+  } else if (process.env.LOCAL_CDP_URL) {
+    // connectOverCDP attaches to an already-running browser rather than launching a new one, so
+    // there's nothing to leak if this itself throws — unlike the two branches on either side of
+    // it, which both spin up a fresh browser/session first.
+    const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
+    context = browser.contexts()[0];
+    cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
       browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
       timeout: Number(process.env.BROWSERBASE_SESSION_TIMEOUT || 300), // seconds; defaults to 5 min
     });
-    sessionIds.set(taskId, session.id);
-    browser = await chromium.connectOverCDP(session.connectUrl);
+    let browser;
+    try {
+      browser = await chromium.connectOverCDP(session.connectUrl);
+      context = browser.contexts()[0];
+    } catch (e) {
+      // Same leak shape as the local path above, remote instead of local: the session already
+      // exists on Browserbase's side the moment sessions.create() returns, even though connecting
+      // to it just failed here — without this it's never released, just left running until
+      // Browserbase's own idle timeout closes it.
+      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      throw e;
+    }
+    cleanups.set(taskId, async () => {
+      // Request a clean release before disconnecting, not just a raw CDP disconnect — this is
+      // what actually flushes cookies/localStorage back into the persistent Context, rather than
+      // leaving that to whatever Browserbase's own idle-timeout cleanup happens to do.
+      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      await browser.close().catch(() => {});
+    });
   }
 
-  const context = browser.contexts()[0];
-  // LOCAL_CDP_URL specifically: always a fresh, dedicated tab, never context.pages()[0] —
-  // a real personal profile can have dozens of unrelated tabs already open (confirmed
-  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended
-  // checkout tab), and reusing whichever happened to be first would silently hijack
-  // whatever that tab was showing. Browserbase sessions start from a single blank page
-  // already, so pages()[0] there is unambiguous and left as-is.
-  const page = process.env.LOCAL_CDP_URL ? await context.newPage() : context.pages()[0] ?? (await context.newPage());
-  trackPage(taskId, page);
+  // Always a fresh, dedicated tab for either local path, never context.pages()[0] — a real
+  // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
+  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
+  // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
+  // blank page anyway, so opening a new one is harmless there too. Browserbase sessions start from
+  // a single blank page already, so pages()[0] there is unambiguous and left as-is.
+  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
+    ? await context.newPage()
+    : context.pages()[0] ?? (await context.newPage());
+  trackPage(taskId, userId, page);
   return page;
 }
 
@@ -254,24 +366,25 @@ export async function currentUrl(taskId, userId) {
 }
 
 export async function closePage(taskId) {
-  const page = pages.get(taskId);
-  const sessionId = sessionIds.get(taskId);
   lastSnapshotPath.delete(taskId);
-  sensitiveRefs.delete(taskId);
   sensitiveValues.delete(taskId);
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
-  sessionIds.delete(taskId);
-  if (!page) return;
-  // For Browserbase specifically: request a clean release before disconnecting, not just a
-  // raw CDP disconnect — this is what actually flushes cookies/localStorage back into the
-  // persistent Context (see getOrCreateContextId), rather than leaving that to whatever
-  // Browserbase's own idle-timeout cleanup happens to do.
-  if (sessionId) {
-    await bb.sessions.update(sessionId, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
-  }
-  await page.context().browser()?.close().catch(() => {});
+  recentDownloads.delete(taskId);
+  const page = pages.get(taskId);
   pages.delete(taskId);
+  // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY
+  // thing that removes the tab — the cleanup below just disconnects Playwright from the shared
+  // real browser, which used to leave every task's (and every spawn_tabs child's) tab sitting
+  // open forever. Harmless on the other paths: the launched-Chrome cleanup closes the whole
+  // context/process anyway, and Browserbase gets released right after.
+  await page?.close().catch(() => {});
+  // Each browser path registered its own teardown closure in resolvePage (the Browserbase one
+  // does the REQUEST_RELEASE flush before disconnecting; the launched-Chrome ones close the
+  // context + process). Run it exactly once.
+  const cleanup = cleanups.get(taskId);
+  cleanups.delete(taskId);
+  await cleanup?.();
 }
 
 // --- iframes: aria snapshots don't descend into them, so scoping into one needs a
@@ -290,9 +403,30 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
   const page = await resolvePage(taskId, userId);
   try {
     await page.goto(url, { waitUntil: "load", timeout });
-    return { result: page.url() };
+    const landed = page.url();
+    // Fold in whatever the assistant has saved about this site (past orders, which login to use,
+    // the résumé filename) so the thread has it the moment it arrives — it's the only way that
+    // memory reaches a thread (there's no read tool).
+    // Best-effort: a memory read must never turn a successful navigation into an error.
+    let siteMemory = "";
+    try {
+      siteMemory = siteMemoryForUrl(userId, landed);
+    } catch {
+      /* ignore — navigation still succeeded */
+    }
+    return { result: landed, ...(siteMemory ? { site_memory: siteMemory } : {}) };
   } catch (e) {
-    return { error: String(e.message ?? e) };
+    const msg = String(e.message ?? e);
+    // Navigating straight to a file URL (a Google Docs `/export?format=docx`, a direct PDF
+    // link, any Content-Disposition: attachment endpoint) makes Chrome start a download
+    // instead of a page load, and Playwright rejects goto with "Download is starting". That's
+    // not a failure — trackPage's `page.on("download")` handler has already saved the file
+    // into the workspace by the time this returns. Report it as such so the model calls
+    // list_files next instead of retrying the navigation.
+    if (/Download is starting/i.test(msg)) {
+      return { result: "download started", note: "The URL was a file download, not a page — it's being saved to the workspace. Call list_files to confirm the filename." };
+    }
+    return { error: msg };
   }
 }
 
@@ -460,56 +594,17 @@ export function filterInteractive(text) {
 // captured" without the model having to track and pass two file paths itself.
 const lastSnapshotPath = new Map();
 
-// Strips the value off any line showing `[ref=eN]: value` where eN is either (a) tracked as
-// sensitive for this task — the wallet typed a secret into it via type_saved, see
-// markRefSensitive — or (b) resolves right now to a real <input type="password">, checked
-// live off the DOM rather than trusted from the snapshot text itself (a page can't fake
-// type="password", only the browser grants it).
-//
-// (a) is the primary path and matches on ref alone, not on the line's accessible role —
-// every field type_saved has ever typed into (username, password, card-number, cvv,
-// expiry, name, zip) gets caught here regardless of what role the page happens to expose it
-// under. (b) is only a backstop for whatever the wallet never touched — browser autofill, a
-// password the model guessed itself against instructions — so it's fine for that check to
-// stay scoped to textbox/searchbox-shaped lines, since nothing else is a plausible password
-// input anyway. Confirmed directly against ariaSnapshot: it returns live input values
-// verbatim, dots/masking are a rendering-only browser affordance the accessibility tree
-// ignores, so without this a wallet-typed credential would round-trip straight back into
-// the model's context on the very next snapshot/diff call.
-async function redactSnapshot(root, taskId, snap) {
-  const tracked = sensitiveRefs.get(taskId) ?? new Set();
-  // [^\n]* everywhere, and [ \t]* (not \s*) after the colon — \s matches newlines too, which
-  // let a parent line with no value of its own (e.g. "- generic [ref=f1e1]:", just a
-  // container marker) swallow the *entire next line*, including its [ref=...], into what
-  // this regex thought was line 1's "value". That silently skipped the next ref from ever
-  // being checked at all — caught by testing a field rendered under a role other than
-  // textbox/searchbox next to another field, not by inspection.
-  const allRefLines = [...snap.matchAll(/^([^\n]*)\[ref=([a-z0-9]+)\](:[ \t]*[^\n]*)?$/gm)];
-  if (allRefLines.length === 0) return snap;
-
-  const checks = await Promise.all(
-    allRefLines.map(async ([fullLine, , ref, valuePart]) => {
-      if (!valuePart) return false; // nothing shown for this ref — nothing to redact
-      if (tracked.has(ref)) return true;
-      if (!/\btextbox\b|\bsearchbox\b/.test(fullLine)) return false; // (b) only makes sense for input-shaped lines
-      return root
-        .locator(`aria-ref=${ref}`)
-        .evaluate((el) => el.type === "password")
-        .catch(() => false);
-    }),
-  );
-
-  let out = snap;
-  allRefLines.forEach(([fullLine, prefix, ref], i) => {
-    if (!checks[i]) return;
-    out = out.replace(fullLine, `${prefix}[ref=${ref}]: [hidden — credential]`);
-  });
-  // Backstop beneath the ref-line pass above — see redactSecretValues/markValueSensitive. Catches
-  // a masked field re-rendering its value as a child node (a different line, no ref of its own)
-  // that the ref-line pass has no way to know is part of the same redacted subtree.
-  out = redactSecretValues(taskId, out);
-  // Card number / CVV: hash-equality redaction — see redactCardValues/markCardValueSensitive.
-  return redactCardValues(taskId, out);
+// Redaction is plaintext-only now — no ref-based line matching at all. There used to be a
+// ref-based pass here too (blank any line whose ref either had a secret typed into it, or
+// resolved live to a real type="password" input) — dropped, by request, once it was clear it
+// wasn't worth keeping: the tracked-ref half was fully redundant with the plaintext pass below
+// for anything we ourselves typed (see sensitiveValues' own comment for why plaintext is the
+// more reliable of the two anyway — ref numbers get reassigned on every snapshot), and the
+// live type="password" half only ever covered a narrower, separately-accepted case (a password
+// we never typed ourselves, e.g. autofill) not considered worth the extra live-DOM check per
+// snapshot. `redactSecretValues`/`redactCardValues` (below) are the whole redaction pass now.
+function redactSnapshot(taskId, snap) {
+  return redactCardValues(taskId, redactSecretValues(taskId, snap));
 }
 
 // Strips per-element `- /url: ...` lines out of an ariaSnapshot. Confirmed directly against a
@@ -542,7 +637,7 @@ export async function takeSnapshot(taskId, userId, { ref, selector, scope = "mai
     }
     return root.locator("body").ariaSnapshot({ mode: "ai" });
   });
-  let snap = stripHrefLines(await redactSnapshot(root, taskId, rawSnap));
+  let snap = stripHrefLines(redactSnapshot(taskId, rawSnap));
   // Redaction/href-stripping run on the full tree first — filtering only restructures/prunes
   // nodes afterward, it never needs to know about secrets, and a redacted textbox line is always
   // interactive (kept regardless) so nothing gets un-redacted by pruning around it.
@@ -743,12 +838,12 @@ export async function execJs(taskId, userId, { ref, js, frame, timeout = 5000 } 
   }
 }
 
-// exec_js has no concept of "refs" — it's arbitrary JS, so redactSnapshot's ref-based pass
-// can't apply here at all. This is the only redaction exec_js results get, and it's the one that
-// matters most: hit directly, the model read `input.value` straight off a card-number field via
-// exec_js (`el.value`, and separately a page-level query reading every input's `.value` in a
-// frame) and got the real digits back — a completely different, unfiltered path back into its
-// context than the snapshot leak above. `result` can be any JSON-shaped value, not just a
+// This is the only redaction exec_js results get — the same plaintext/hash-based scrub
+// redactSnapshot itself runs, applied here directly. Confirmed directly as the one that matters
+// most: the model read `input.value` straight off a card-number field via exec_js (`el.value`,
+// and separately a page-level query reading every input's `.value` in a frame) and got the real
+// digits back — a completely different, unfiltered path back into its context than the snapshot
+// leak above. `result` can be any JSON-shaped value, not just a
 // string, so this round-trips it through JSON to scrub nested structures; if scrubbing somehow
 // breaks the JSON (a redacted value happened to sit inside something unparseable), this fails
 // CLOSED — a generic error, never the unredacted original — rather than silently letting a
@@ -779,6 +874,14 @@ export async function typeText(taskId, userId, { ref, text, pressEnter = false, 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout }); // real click to focus, same trust concern as typing
+    // No baked-in select-all/clear here — tried keyboard-shortcut clearing twice (first
+    // Control+a, then Home/Shift+End when that turned out to be a Mac-vs-Linux keybinding
+    // mismatch — Control+a isn't select-all in a macOS-hosted Chrome text field, it's "move to
+    // start of line") and pulled both back out, by request: a fixed keystroke sequence baked into
+    // this primitive is exactly the kind of thing that silently behaves differently across
+    // machines/frameworks, and the failure mode (prepending or appending onto a wrong value
+    // instead of replacing it) is invisible from here. The model is expected to know whether a
+    // field actually needs clearing first from context (e.g. a retry) and do it itself.
     await locator.pressSequentially(text, { delay: 30, timeout });
     if (pressEnter) await locator.press("Enter", { timeout });
     return { result: "typed" };
@@ -790,13 +893,13 @@ export async function typeText(taskId, userId, { ref, text, pressEnter = false, 
 // --- typeSecret: same real-CDP-keystroke path as typeText, but for wallet-resolved values.
 // Called from agent.js's type_saved handler with a value pulled straight out of wallet.js —
 // this function's caller is the only place that value ever exists as a string; it's not
-// logged, not put in a tool result, and the ref gets marked sensitive so every later
-// snapshot/diff redacts it even after this call returns. ---
+// logged, not put in a tool result, and the value gets marked sensitive so every later
+// snapshot/diff/exec_js result redacts it even after this call returns, wherever it shows up,
+// not tied to this one ref. ---
 
 export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 5000, hashOnly = false } = {}) {
   const page = await resolvePage(taskId, userId);
   const root = resolveRoot(page, frame);
-  markRefSensitive(taskId, ref);
   // hashOnly (agent.js: card-number/CVV specifically) never puts the plaintext into
   // sensitiveValues at all — only its HMAC digest goes into cardSecretHashes. Everything else
   // (expiry, zip, name) keeps the plaintext-match path, which is fine for those.
@@ -805,6 +908,7 @@ export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout });
+    // No baked-in clear here either — same reasoning as typeText above.
     await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {
@@ -826,5 +930,134 @@ export async function clickRef(taskId, userId, { ref, frame, timeout = 5000 } = 
     return { result: "clicked" };
   } catch (e) {
     return { error: String(e.message ?? e) };
+  }
+}
+
+// --- upload: attach a file from this user's workspace to a file input on the page. ---
+// Two ways to point at the input:
+//   - `ref` — an <input type="file"> that showed up in a snapshot.
+//   - `selector` — a CSS selector (e.g. "#resume-upload-input", "input[name=resume]"). This is
+//     the one that actually matters for job applications: their file inputs are almost always
+//     `opacity:0; tabindex=-1` behind a styled "Attach résumé" button, and an invisible input
+//     never appears in the accessibility snapshot at all, so there's no ref to grab (confirmed
+//     directly against Lever). Find the input with a one-line `exec_js`
+//     (`[...document.querySelectorAll('input[type=file]')].map(i => ({id:i.id, name:i.name}))`)
+//     and pass its id/name here. Playwright's setInputFiles drives a hidden input fine — it does
+//     not require visibility — so nothing has to be un-hidden or clicked first.
+// `name` is a plain filename in the workspace (getFilePath throws a clear, listing-included
+// error if it's missing).
+export async function fileUpload(taskId, userId, { ref, name, selector, frame, timeout = 10000 } = {}) {
+  const page = await resolvePage(taskId, userId);
+  const root = resolveRoot(page, frame);
+  if (!ref && !selector) return { error: "Pass either `ref` (from a snapshot) or `selector` (a CSS selector for the file input)." };
+  let filePath;
+  try {
+    filePath = getFilePath(userId, name);
+  } catch (e) {
+    return { error: String(e.message ?? e) };
+  }
+  try {
+    const locator = selector ? root.locator(selector) : root.locator(`aria-ref=${ref}`);
+    await locator.setInputFiles(filePath, { timeout });
+    return { result: `attached ${path.basename(filePath)}` };
+  } catch (e) {
+    const msg = String(e.message ?? e);
+    // The classic case: the model passed the ref of the visible "Attach" button, not the input.
+    const hint = /not an HTMLInputElement/i.test(msg)
+      ? " — that ref isn't the file input itself. The input is a separate, usually hidden <input type=file>; find its id/name via exec_js and pass it as `selector`."
+      : "";
+    return { error: msg + hint };
+  }
+}
+
+// --- shell: arbitrary commands, but jailed to this user's file workspace. ---
+// This deliberately reintroduces general command execution, which the rest of this codebase
+// avoids on purpose (grep is the only way to explore scraped page content — no general bash, to
+// limit blast radius from prompt injection). The use case that justifies it: editing a real
+// résumé means `pip install pdfplumber`, run a python script, write the new PDF back — an
+// open-ended toolchain no fixed set of tools covers. The blast radius is contained instead of
+// avoided:
+//   - cwd is the user's workspace; nothing else is passed as a relative anchor.
+//   - the child env is rebuilt from scratch — only PATH/LANG/LC_ALL survive from the parent,
+//     plus HOME and TMPDIR pointed back inside the workspace. WALLET_MASTER_KEY, every *_API_KEY,
+//     SESSION_SECRET, the Browserbase creds — none of it is visible to the child.
+//   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies reading file
+//     *contents* and all writes under the user's home directory EXCEPT the workspace subtree
+//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browserbase/,
+//     the source tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable
+//     so python/node/java actually run. Network is allowed (pip needs it).
+//   - the deny is `file-read-data`, NOT `file-read*`: path metadata / `realpath()` stays allowed
+//     everywhere. Confirmed directly (a live CSE 331 homework run): denying `file-read*` broke
+//     `java` outright — the JVM classloader `realpath()`s each classpath entry, and the
+//     workspace's own ancestor dirs (`~/projects/...`, `data/files/`) sit under $HOME but outside
+//     the re-allowed workspace subpath, so the stat was denied and no app class would load
+//     (`javac` writes without canonicalizing, so it worked, which made it look like a classpath
+//     bug). `file-read-data` still blocks every `cat`/`open()` of a secret's contents; being able
+//     to `stat` a path you already know isn't a meaningful leak.
+//   - output is capped (1MB) and the call is killed after `timeout` ms, same as runGrep.
+// Not covered: Linux has no sandbox-exec, so on a Linux host (Railway) only the cwd + stripped
+// env apply and a determined injection could still read world-readable paths outside the
+// workspace. A real Linux jail is a container/nsjail boundary, not attempted here.
+const SHELL_TIMEOUT_MS = 120_000;
+const SHELL_MAX_BUFFER = 1024 * 1024;
+
+function buildSandboxProfile(workspace) {
+  const home = process.env.HOME || "/Users";
+  // allow-default, then deny reading file contents (+ all writes) under $HOME, then carve the
+  // workspace back in. `file-read-data` not `file-read*`, so `realpath()` and other metadata
+  // lookups still work everywhere (the JVM classloader needs them — see the note above).
+  return [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read-data file-write* (subpath ${JSON.stringify(home)}))`,
+    `(allow file-read-data file-write* (subpath ${JSON.stringify(workspace)}))`,
+  ].join("\n");
+}
+
+export async function runShell(taskId, userId, { cmd } = {}) {
+  if (!cmd || !String(cmd).trim()) return { error: "cmd is required." };
+  const workspace = workspaceDir(userId);
+  const tmp = workspaceTmpDir(userId);
+
+  // From-scratch env: the child sees nothing the parent didn't explicitly hand it.
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: workspace,
+    TMPDIR: tmp,
+    LANG: process.env.LANG || "en_US.UTF-8",
+    LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
+  };
+
+  const isMac = process.platform === "darwin";
+  const file = isMac ? "sandbox-exec" : "/bin/bash";
+  // `bash -c`, not `-lc` — a login shell would try to source ~/.bash_profile, which the sandbox
+  // denies, spraying "Operation not permitted" into every result's stderr. PATH is already
+  // inherited explicitly via `env` above, so nothing is lost.
+  const args = isMac
+    ? ["-p", buildSandboxProfile(workspace), "/bin/bash", "-c", String(cmd)]
+    : ["-c", String(cmd)];
+
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      cwd: workspace,
+      env,
+      timeout: SHELL_TIMEOUT_MS,
+      maxBuffer: SHELL_MAX_BUFFER,
+    });
+    return { stdout: redactSecretValues(taskId, stdout), stderr: redactSecretValues(taskId, stderr), code: 0 };
+  } catch (e) {
+    if (e.killed && e.signal === "SIGTERM") {
+      return { error: `Command timed out after ${SHELL_TIMEOUT_MS / 1000}s.`, code: 124 };
+    }
+    if (e.code === "ERR_CHILD_PROCESS_STDOUT_MAXBUFFER" || /maxBuffer/i.test(e.message ?? "")) {
+      return { error: `Output exceeded ${SHELL_MAX_BUFFER / 1024}KB. Redirect to a file in the workspace and read it in pieces.`, code: 1 };
+    }
+    // A non-zero exit is normal shell behavior, not an infra error — hand back the streams and
+    // the code so the model can react (e.g. a failed `pip install` it needs to retry differently).
+    return {
+      stdout: redactSecretValues(taskId, e.stdout ?? ""),
+      stderr: redactSecretValues(taskId, e.stderr ?? String(e.message ?? e)),
+      code: typeof e.code === "number" ? e.code : 1,
+    };
   }
 }

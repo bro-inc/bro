@@ -41,13 +41,42 @@
          sheet, confirm screen, ask bar, all driven by the same WebSocket protocol, just now
          opened with a session token (?token=...) instead of unauthenticated. -->
     <div class="phone hidden" id="main-screen">
-      <div class="topbar"></div>
+      <div class="topbar">
+        <!-- Two independent switches (see applyTextMode / applyHandsOff in src/app.js):
+             hands-off = mic live + speaks while backgrounded; text = replies show as chat, not speech.
+             Both are mirrored into the transcript regardless, so the chat log is the full history. -->
+        <div class="mode-toggles">
+          <button id="handsOffToggle" class="mode-toggle" type="button" aria-pressed="true">🎙️ Hands-off</button>
+          <button id="textModeToggle" class="mode-toggle" type="button" aria-pressed="false">💬 Text</button>
+        </div>
+      </div>
+
+      <!-- TEMP — live proximity-gate readout for tuning ProximityGate.kt's thresholds by hand
+           (see BroBackground's 'proximity' event in app.js). Not a real product surface, just a
+           visible dial while iterating; safe to rip out once thresholds are settled. -->
+      <div id="proximityBadge" class="proximity-badge-group proximity-far">
+        <div class="proximity-pill proximity-pill-state">
+          <span id="proximityState">FAR</span>
+          <span id="proximityDb">—</span>
+        </div>
+        <div class="proximity-pill proximity-pill-l">
+          <span class="proximity-pill-label">L</span>
+          <span id="proximityL">—</span>
+        </div>
+        <div class="proximity-pill proximity-pill-r">
+          <span class="proximity-pill-label">R</span>
+          <span id="proximityR">—</span>
+        </div>
+      </div>
 
       <div class="stage">
         <div id="speechBubble" class="speech-bubble hidden">
           <p id="speechBubbleText"></p>
         </div>
         <img id="robot" class="robot" src="assets/bro-logo.png" alt="Bro" />
+        <!-- Shown only in text mode (see #main-screen.text-mode in styles.css). WhatsApp-style
+             transcript: your messages one side, Bro's the other. -->
+        <div id="chatScroll" class="chat-scroll hidden"></div>
       </div>
 
       <div class="bottom">

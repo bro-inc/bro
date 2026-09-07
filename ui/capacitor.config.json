@@ -1,5 +1,9 @@
 {
   "appId": "com.akshat.bro",
   "appName": "bro",
-  "webDir": "www"
+  "webDir": "www",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
 }

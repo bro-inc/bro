@@ -391,7 +391,8 @@ async function resolveCreateAccount(taskId, userId, { title, idField, generateSe
   return {
     result:
       `New ${title} account staged for ${idField.value} (nothing saved yet). Use type_saved to fill any of: ` +
-      `${Object.keys(identity).join(", ")} — only fields on the current page. Fill the rest of the sign-up form in ` +
+      `${Object.keys(identity).join(", ")} — only fields on the current page. A confirm/verify/re-enter field takes ` +
+      `the SAME value: type_saved it with the same field name, there is no separate secret for it. Fill the rest of the sign-up form in ` +
       `the open, accept the terms, and submit. If it needs email verification, open that inbox in the browser, read ` +
       `the code or link, and finish. Once the account actually exists: call add_to_wallet({ kind: "login" }) to save ` +
       `it, then tell the person you made it. If the site rejects a generated secret, call create_account again with ` +
@@ -2395,10 +2396,14 @@ const tools = [
         "product name); `idField` {name, value} — the identifier field on the form and the exact email/username to " +
         "register (a \"+tag\" alias like name+acme@gmail.com is a good default so the account self-labels which site " +
         "it's for; ask the person via ask_user if you don't know their address); `generateSecrets` — one entry per " +
-        "secret-shaped field the form has (password, PIN, ...), each {name, minLength?, maxLength?, classes?, " +
-        "allowedSymbols?}: `name` is the field's exact label, `classes` is which character types the site REQUIRES " +
+        "DISTINCT secret the account needs (usually just one password; add a PIN etc. only if the form asks for a " +
+        "separate one), each {name, minLength?, maxLength?, classes?, allowedSymbols?}: `name` is a label you pick " +
+        "for that secret (the password field's label is fine), `classes` is which character types the site REQUIRES " +
         "(any of lower, upper, digit, symbol — default all four), `allowedSymbols` only if the page restricts which " +
-        "symbols are legal (default !@#$%^&*), min/maxLength from the page (default 12-16); `providedSecrets` — a " +
+        "symbols are legal (default !@#$%^&*), min/maxLength from the page (default 12-16). A confirm/verify/re-enter " +
+        "field is NOT a distinct secret — do not add an entry for it; it takes the SAME value, so when you type_saved " +
+        "it just pass the same `field` name as the original (type_saved's `field` is a lookup key into the generated " +
+        "secrets, you can point several form fields at one key). `providedSecrets` — a " +
         "{name: value} map for a field only the person can answer (a security-question answer), which you get via " +
         "ask_user first and pass here so it's typed trusted and saved with the rest. After this call, type_saved " +
         "fills those fields like any login; fill the rest of the form in the open, accept the terms, submit, and " +
@@ -2874,7 +2879,7 @@ const MEMORY_BLOCK =
   "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
 
 const CREDENTIALS_BLOCK =
-  "type_saved fills credential/card fields for you without you ever seeing the value, and does not clear a field first. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. " +
+  "type_saved fills credential/card fields for you without you ever seeing the value, selecting any existing contents first so a retry overwrites rather than appends. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. " +
   "When a site needs its own account and you're confident the person doesn't already have one, create_account makes one they own end to end: you pass the sign-up rules, it generates the secrets (you never see them, same as type_saved), and add_to_wallet on success is what turns it into a real reusable login instead of something they can never get back into. ";
 
 const VOICE_PERSONA_BLOCK =

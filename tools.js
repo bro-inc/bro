@@ -1034,7 +1034,12 @@ export async function typeSecret(taskId, userId, { ref, value, frame, timeout = 
   try {
     const locator = root.locator(`aria-ref=${ref}`);
     await locator.click({ timeout });
-    // No baked-in clear here either — same reasoning as typeText above.
+    // Select the field's whole contents first so a retry OVERWRITES rather than appending onto a
+    // wrong value (hit directly: a "verify password" field re-typed after a mismatch ended up
+    // holding both values concatenated, so it still didn't match). selectText() is a real DOM
+    // selection, not a keybinding, so it's portable where Control+a wasn't — see typeText's own
+    // note. Best-effort: on a widget where it doesn't apply this degrades to plain append.
+    await locator.selectText({ timeout: 2000 }).catch(() => {});
     await locator.pressSequentially(value, { delay: 30, timeout });
     return { result: "typed" };
   } catch (e) {

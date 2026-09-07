@@ -381,6 +381,21 @@ async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   return interpretReply(message, "(cancelled)");
 }
 
+// notify_user: a non-blocking heads-up from a thread (or a tab) straight to the person — "NVIDIA's
+// in," a watched item back in stock, one leg of a long job done. Unlike ask_user it parks NO
+// promise: this returns immediately, the thread keeps working, and its task never ends on it. The
+// pending item it drops carries needsResolution: false — there's nothing to answer, so the client
+// never holds an answer window for it, the main agent never calls tell_thread on it, and it's
+// spliced out the moment the main agent actually voices it once (see the fyi branch in
+// mainAgentTurn's post-turn bookkeeping). kind "fyi" is otherwise carried through the same
+// pendingItems machinery (describePendingItems / maybeSurfaceNow / offeredItem) as everything else.
+function resolveNotifyUser(taskId, userId, { update } = {}) {
+  const text = String(update ?? "").trim();
+  if (!text) return { error: "update text is required." };
+  enqueueVoiceItem(userId, { taskId, kind: "fyi", text, needsResolution: false, resolve: () => {} });
+  return { status: "queued", note: "Handed to the user as a heads-up — this doesn't block and doesn't end your task, keep working." };
+}
+
 // --- file workspace: list / upload / shell (see files.js + tools.js). ---
 // The three model-facing halves of the "apply to jobs" capability. list_files is also the
 // discovery entry point — nothing about the workspace is in the system prompt beyond one
@@ -1058,7 +1073,10 @@ function unlockWallet(userId, taskId) {
 const finishedByMainAgent = new Set();
 function killThread(userId, taskId) {
   const items = pendingItems.get(userId) ?? [];
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending");
+  // Drop any non-blocking `fyi` heads-ups this thread left behind — nothing to resolve, they'd
+  // just be orphaned pointing at a dead task. Separate from the blocking-item handling below.
+  for (let i = items.length - 1; i >= 0; i--) if (items[i].taskId === taskId && items[i].kind === "fyi") items.splice(i, 1);
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending" && i.kind !== "fyi");
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
     finishedByMainAgent.add(taskId);
@@ -1081,13 +1099,15 @@ const PENDING_MIN_GAP_MS = 30_000; // floor after ANY offer (incl. a reactive tu
 function pendingBackoffMs(offerCount) {
   return offerCount <= 0 ? PENDING_MIN_GAP_MS : PENDING_BACKOFF_MS[Math.min(offerCount - 1, PENDING_BACKOFF_MS.length - 1)];
 }
-// True if this item still needs resolving and it's outside its backoff window. Never offered →
-// due immediately (a genuinely new item goes through at once). Offered before → wait out
-// pendingBackoffMs from the last offer, with a 30s floor so a proactive push never lands right on
-// the heels of a turn that just raised it. `self_ask` is excluded — it's spliced out on the next
-// reactive turn and never needs a proactive nudge of its own.
+// True if this item is still live and outside its backoff window. Never offered → due immediately
+// (a genuinely new item — an unanswered question OR an `fyi` heads-up — goes through at once).
+// Offered before → wait out pendingBackoffMs from the last offer, with a 30s floor so a proactive
+// push never lands right on the heels of a turn that just raised it. `self_ask` is excluded — it's
+// spliced out on the next reactive turn and never needs a proactive nudge of its own. An `fyi` has
+// needsResolution: false but is still surfaced (it's just delivered once, not resolved).
 function pendingItemDue(item, now = Date.now()) {
-  if (!item.needsResolution || item.kind === "self_ask") return false;
+  if (item.kind === "self_ask") return false;
+  if (!item.needsResolution && item.kind !== "fyi") return false;
   if (!item.lastOfferedAt) return true;
   return now - item.lastOfferedAt >= pendingBackoffMs(item.offerCount ?? 0);
 }
@@ -1144,6 +1164,11 @@ function describePendingItems(items, now = Date.now()) {
       // on the next reactive turn; nothing to call here.
       return `- you asked: "${item.text}" — still waiting on their answer.`;
     }
+    if (item.kind === "fyi") {
+      // A non-blocking heads-up from a thread (see resolveNotifyUser). Nothing to answer or
+      // resolve — the model just voices it once, in its own words, and it's gone.
+      return `- task ${item.taskId} passed along an update: "${item.text}" — just a heads-up for them, no reply needed; mention it once whenever it fits and it's done.`;
+    }
     const hist = item.mentionCount
       ? ` [raised with them ${item.mentionCount}× so far, last ${agoText(item.mentionedAt, now)}]`
       : ` [not raised with them yet]`;
@@ -1164,6 +1189,10 @@ function describePendingItems(items, now = Date.now()) {
 // the model is expected to read it back later as injected context, not something the user said —
 // the same distinction it already makes for runTask's "(the user just said, mid-task): ..." lines.
 function offerNudge(item) {
+  if (item.kind === "fyi") {
+    return `a background task passed along a heads-up to relay: "${item.text}" — say it in your own words, ` +
+      `no reply needed from them; it's a one-time update, nothing to resolve.`;
+  }
   if (item.kind === "wallet_pending") {
     return `a background task needs its login/payment released to the phone — call ` +
       `unlock_wallet(${JSON.stringify(item.taskId)}) bare (no reply text in that same response, it's discarded), ` +
@@ -1191,7 +1220,7 @@ async function maybeSurfaceNow(userId) {
   // full sequence of attempts is visible in diag.log, not just the one that (maybe) worked.
   const items = pendingItems.get(userId) ?? [];
   const now = Date.now();
-  if (!items.some((i) => i.needsResolution)) { log("maybe_surface_now_skip", { userId, reason: "nothing_unresolved" }); return; }
+  if (!items.some((i) => i.needsResolution || i.kind === "fyi")) { log("maybe_surface_now_skip", { userId, reason: "nothing_to_surface" }); return; }
   if (dndUsers.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "dnd" }); return; }
   if (!clientIdle.has(userId)) { log("maybe_surface_now_skip", { userId, reason: "not_confirmed_idle" }); return; }
   // No more "one unresolved ask blocks everything" gate. Instead: fire only if at least one item is
@@ -1203,7 +1232,7 @@ async function maybeSurfaceNow(userId) {
   const due = items.filter((i) => pendingItemDue(i, now));
   if (!due.length) {
     const waits = items
-      .filter((i) => i.needsResolution && i.kind !== "self_ask")
+      .filter((i) => (i.needsResolution || i.kind === "fyi") && i.kind !== "self_ask")
       .map((i) => (i.lastOfferedAt ?? now) + pendingBackoffMs(i.offerCount ?? 0) - now);
     log("maybe_surface_now_skip", { userId, reason: "all_backing_off", nextDueInMs: waits.length ? Math.max(0, Math.min(...waits)) : null });
     return;
@@ -1235,8 +1264,9 @@ function deliverToThread(userId, taskId, message) {
   // Same exclusion as killThread above, same reason — resolving a wallet_pending item with a
   // plain string here (instead of unlock_wallet actually running its deferred flow) would hand
   // the sub-agent's load_saved_card call a bare string as its "result" and the real
-  // phone round trip would just never happen.
-  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending");
+  // phone round trip would just never happen. `fyi` is excluded too — it has no blocking promise
+  // to resolve; a message aimed at that thread just goes to its inbox below.
+  const idx = items.findIndex((i) => i.taskId === taskId && i.kind !== "wallet_pending" && i.kind !== "fyi");
   if (idx !== -1) {
     const [item] = items.splice(idx, 1);
     item.resolve(message);
@@ -1547,12 +1577,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // fires this when something's due, so offeredItem is non-null; the whole message is the check-in
   // nudge. Either way the nudge is appended, never replaces the real message, and always says
   // "answer them first."
+  const reactiveOfferNudge = offeredItem && (offeredItem.kind === "fyi"
+    ? `${message}\n\n(Also — answer what they just said first. Then decide whether to fold in this heads-up from a background task, in your own words: ${offerNudge(offeredItem)} It needs no answer; skip it this turn if it doesn't fit and it'll come round again.)`
+    : `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`);
   messages.push({
     role: "user",
     content: message
-      ? (offeredItem
-          ? `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`
-          : message)
+      ? (offeredItem ? reactiveOfferNudge : message)
       : (offeredItem
           ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Raise AT MOST ONE, and only if it's genuinely worth interrupting them for right now — e.g. "still want that Uber, or should I drop it?" — otherwise reply with nothing and no tool call. Best candidate: ${offerNudge(offeredItem)})`
           : `(Nothing pending is due right now — reply with nothing and no tool call.)`),
@@ -1639,24 +1670,38 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   }
   if (reply === null) reply = "Got it, I'll let you know."; // canned fallback — avoids ever coming back with nothing to speak
 
-  // Backoff bookkeeping for the item we offered this turn. `offerCount`/`lastOfferedAt` advance
-  // `lastOfferedAt` always advances — so a proactive check-in never fires again in the very next
-  // breath after any turn that just offered this item. `offerCount` (the backoff TIER: 0 → 1m → 5m
-  // → 15m → 30m, see pendingBackoffMs) advances only on PROACTIVE offers — the escalation is
-  // specifically about "stop proactively re-pushing the same unanswered thing," not about how much
-  // the user happens to be talking. `mentionCount`/`mentionedAt` (what the model sees as "raised
-  // with them N×") advance only when a proactive turn produced real spoken output that could have
-  // carried it — never on a reactive turn, whose reply is for the user's own message and can't be
-  // cleanly attributed. If the model resolved the item via tell_thread/kill_thread this turn it's
-  // already off the list and the `.includes` guard no-ops.
-  if (offeredItem && (pendingItems.get(userId) ?? []).includes(offeredItem)) {
-    offeredItem.lastOfferedAt = Date.now();
-    if (!message) {
-      offeredItem.offerCount = (offeredItem.offerCount ?? 0) + 1;
-      if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
-        offeredItem.mentionCount = (offeredItem.mentionCount ?? 0) + 1;
-        offeredItem.mentionedAt = Date.now();
-        offeredItem.mentioned = true;
+  // Post-turn bookkeeping for the item we offered this turn.
+  //  - `fyi` (a non-blocking heads-up): once the model has actually said something this turn, treat
+  //    it as delivered and splice it out — nothing to resolve, no backoff, no repeat. Any spoken
+  //    turn counts (the nudge tells the model to fold it in), reactive or proactive.
+  //  - everything else: `lastOfferedAt` always advances so a proactive check-in never fires again
+  //    in the very next breath. `offerCount` (the backoff TIER: 1m → 5m → 15m → 30m, see
+  //    pendingBackoffMs) advances only on PROACTIVE offers — the escalation is about "stop
+  //    proactively re-pushing the same unanswered thing," not about how much the user is talking.
+  //    `mentionCount`/`mentionedAt` (what the model sees as "raised with them N×") advance only
+  //    when a proactive turn produced real spoken output that could have carried it — never on a
+  //    reactive turn, whose reply is for the user's own message and can't be cleanly attributed.
+  // If the model resolved the item via tell_thread/kill_thread this turn it's already off the list
+  // and the `.includes` guard no-ops.
+  const spoke = reply && reply.trim() && reply.trim() !== NOT_FOR_ME;
+  const liveItems = pendingItems.get(userId) ?? [];
+  if (offeredItem && liveItems.includes(offeredItem)) {
+    if (offeredItem.kind === "fyi") {
+      if (spoke) {
+        const i = liveItems.indexOf(offeredItem);
+        if (i !== -1) liveItems.splice(i, 1);
+      } else {
+        offeredItem.lastOfferedAt = Date.now(); // hold off a re-push until the next real chance to voice it
+      }
+    } else {
+      offeredItem.lastOfferedAt = Date.now();
+      if (!message) {
+        offeredItem.offerCount = (offeredItem.offerCount ?? 0) + 1;
+        if (spoke) {
+          offeredItem.mentionCount = (offeredItem.mentionCount ?? 0) + 1;
+          offeredItem.mentionedAt = Date.now();
+          offeredItem.mentioned = true;
+        }
       }
     }
   }
@@ -2126,6 +2171,27 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "notify_user",
+      description:
+        "Pass the person a quick heads-up that needs no answer — a milestone worth telling them about as it " +
+        "happens, not something you're blocked on. E.g. one application in a batch just went through (\"NVIDIA's " +
+        "in\"), a watched item came back in stock, a long job finished one leg. Returns immediately: you do NOT " +
+        "wait on this and it never ends your task — keep working. The main agent decides when to actually say it " +
+        "and puts it in its own words; it's delivered once, then it's gone. For anything you genuinely need an " +
+        "answer or a go-ahead on, use ask_user instead. Don't narrate routine steps through here — only things " +
+        "the person would actually want pushed to them in the moment.",
+      parameters: {
+        type: "object",
+        properties: {
+          update: { type: "string", description: "The heads-up in a sentence — concrete and self-contained (name the item/site/application), since it's read on its own with no other context." },
+        },
+        required: ["update"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "spawn_tabs",
       description:
         "Kick off several independent tabs at once, each in its own browser tab — for work that genuinely splits " +
@@ -2361,6 +2427,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "list_saved_logins") return resolveListSavedLogins(taskId, userId);
   if (name === "load_login") return resolveLoadLogin(taskId, userId, args);
   if (name === "ask_user") return resolveAskUser(taskId, userId, args);
+  if (name === "notify_user") return resolveNotifyUser(taskId, userId, args);
   if (name === "report_to_thread") return resolveReportToThread(taskId, args?.summary);
   if (name === "spawn_tabs") return resolveSpawnTabs(taskId, userId, args, depth);
   if (name === "tell_tab") return resolveTellTab(taskId, args);
@@ -2442,7 +2509,8 @@ const BROWSER_TOOLS_BLOCK =
 
 const VOICE_ONLY_BLOCK =
   "Ask, don't guess: call ask_user for anything you're missing rather than inventing a realistic-looking value. " +
-  "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. ";
+  "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. " +
+  "ask_user is for what you're blocked on; notify_user is the other direction — a quick heads-up that needs no answer (one application in a batch went through, a watched item's back in stock, a long job finished a leg). It returns immediately and never ends your task; use it for real milestones, not routine narration. ";
 
 const FILE_WORKSPACE_BLOCK =
   "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. ";

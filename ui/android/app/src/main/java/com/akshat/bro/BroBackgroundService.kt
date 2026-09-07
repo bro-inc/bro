@@ -176,6 +176,11 @@ class BroBackgroundService : Service() {
     remoteLog("handsOff = $on")
   }
 
+  // Was the turn now being answered started by VOICE (vs. a typed message or an unprompted
+  // proactive push)? If you spoke to it, you get a spoken reply back even in text mode — text
+  // mode is "I'm typing, answer in text," not "never make sound." Set at each dispatch/push site.
+  @Volatile private var currentTurnFromVoice = false
+
   // Direct counterparts of ui/conversation/main.js's own assistantSpeaking/pendingProactive —
   // both have to be clear before an unprompted push is allowed through: a checkpoint still
   // in-flight (inFlightCheckpointId != null) or the assistant still speaking both mean "don't cut
@@ -622,6 +627,7 @@ class BroBackgroundService : Service() {
       // Mirror what it heard into the app's transcript (typed sends add their own "me" bubble in
       // app.js — voice ones come from here). Best-effort; dropped if the app isn't foregrounded.
       BroBackgroundPlugin.forwardRaw("userText", JSONObject().put("text", candidateText).toString())
+      currentTurnFromVoice = true
       dispatchCheckpoint(candidateText)
     }
   }
@@ -743,6 +749,7 @@ class BroBackgroundService : Service() {
    *  proactive push isn't a reply to anything this service asked), so it skips straight to
    *  speaking. */
   private fun handleProactivePush(msg: JSONObject) {
+    currentTurnFromVoice = false // an unprompted push isn't a reply to anything the user said
     if (msg.optString("type") == "main_reply_error") {
       val err = msg.optString("error", "something went wrong")
       checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
@@ -836,7 +843,7 @@ class BroBackgroundService : Service() {
    *  same instant (one typed, one spoken) is a narrow, accepted edge case, not something this fixes
    *  outright — this just avoids ADDING a second, uncoordinated caller thread on top of that. */
   fun sendUserMessageFromJs(text: String) {
-    handler.post { dispatchCheckpoint(text) }
+    handler.post { currentTurnFromVoice = false; dispatchCheckpoint(text) }
   }
 
   /** Chat-bar "still typing" ping — see BroBackgroundPlugin.typing's own comment for why this
@@ -921,9 +928,10 @@ class BroBackgroundService : Service() {
     // scrollback otherwise). `appOpen` = a JS listener actually received it ≈ WebView foregrounded.
     val appOpen = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
 
-    // Speak aloud unless the user asked for text output, or hands-off is disabled AND they're not
-    // even looking at the app (they turned it off to stop it talking while they're away).
-    val shouldSpeak = !textMode && (handsOff || appOpen)
+    // Speak aloud unless: the user asked for text output AND this turn wasn't one they spoke
+    // (if you talk to it, you hear it back even in text mode); or hands-off is disabled and
+    // they're not even looking at the app (turned off to stop it talking while they're away).
+    val shouldSpeak = (!textMode || currentTurnFromVoice) && (handsOff || appOpen)
     if (!shouldSpeak) {
       onDone?.invoke()
       return

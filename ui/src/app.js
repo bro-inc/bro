@@ -596,7 +596,7 @@ function applyTextMode(on, { persist = true } = {}) {
   chatScroll.classList.toggle('hidden', !on);
   textModeToggle.classList.toggle('on', on);
   textModeToggle.setAttribute('aria-pressed', String(on));
-  textModeToggle.textContent = on ? '🔊 Speak' : '💬 Text';
+  textModeToggle.textContent = on ? '💬 Text' : '🔊 Speak'; // shows the CURRENT mode, not the action
   BroBackground.setTextMode({ on }).catch(() => {});
   if (on) {
     hideBubble();

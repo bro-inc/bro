@@ -273,7 +273,7 @@ the model skips driving a search-engine page. Pluggable behind `SEARCH_PROVIDER`
 to tasks and tabs, not the main agent.
 
 ## Local vs. production browser (`resolvePage` in `tools.js`)
-Three paths, tried in this order:
+Four paths, tried in this order:
 
 - **`LOCAL_STORAGE_STATE_FILE`** — every task gets its own real, disposable Chrome process,
   seeded with cookies/localStorage from a small storageState snapshot (not a full profile
@@ -288,6 +288,15 @@ Three paths, tried in this order:
   shares that one browser process (not real concurrency), and its cookies persist across
   runs — useful for driving one already-logged-in browser directly, or for capturing a
   storageState snapshot from it.
+- **`REMOTE_CDP_URL`** (+ `REMOTE_CDP_TOKEN`) — our own self-hosted cloud browser (see
+  `cloud-browser/`): one long-lived headful Chromium in a Railway container, DevTools port
+  fronted by a token-checked proxy (`cloud-browser/proxy.mjs`), profile dir on a persistent
+  volume so cookies/localStorage/IndexedDB survive restarts. Attach-only, same shape as
+  `LOCAL_CDP_URL` but remote and authenticated; the token rides in the `Authorization`
+  header, never the URL. One container = one browser = one shared context: concurrent tasks
+  are separate tabs in it, not isolated sessions. The self-hosted equivalent of the
+  Browserbase Context, on a box you can shell into; flat ~$5–10/mo instead of per-session
+  metering, at the cost of no CAPTCHA/proxy/stealth infra and no real fan-out.
 - **Browserbase** (production/cloud) — every session runs against one persistent Browserbase
   Context (`getOrCreateContextId`, cached to `data/browserbase/context.json`), so
   cookies/localStorage carry over between runs instead of starting cold. `closePage`
@@ -383,7 +392,8 @@ on a slower ARM target).
 `.env` (gitignored) needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY`
 (`MODEL_PROVIDER=grok`), `WALLET_MASTER_KEY` (any long random string), and either
 `BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or a local browser path (see above). Optional:
-`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev), `PORT`/
+`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev),
+`REMOTE_CDP_URL`+`REMOTE_CDP_TOKEN` (self-hosted cloud browser, `cloud-browser/`), `PORT`/
 `UI_BRIDGE_PORT` (server listen port — `PORT` wins, it's the PaaS convention), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 

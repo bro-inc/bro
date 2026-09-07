@@ -328,8 +328,10 @@ service on launch):
 - **text** (`setTextMode`, default off) — OUTPUT. On: `speak()` renders the reply as an
   `agentText` chat message instead of hitting `/tts`. Doesn't touch the mic.
 
-`speak()` speaks aloud unless `textMode`, or `handsOff` is off *and* the app isn't
-foregrounded. It **always** mirrors the line to the WebView as `agentText`, and every
+`speak()` speaks aloud unless text mode is on *and* the app is foregrounded (a bubble you can
+read) — a proactive push landing while backgrounded, or a turn you spoke, is voiced regardless
+of text mode. Gate on top: `handsOff` off *and* app not foregrounded ⇒ silent (left alone).
+It **always** mirrors the line to the WebView as `agentText`, and every
 dispatched voice segment is mirrored as `userText` — so `#chatScroll` is the full scrollable
 history (voice + typed), persisted to `localStorage` (`bro-chat-log`), shown whenever text
 mode is on. Also a standalone page at `GET /text` off the API server (`ui/text/`) — same

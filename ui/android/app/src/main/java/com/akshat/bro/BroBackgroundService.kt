@@ -928,10 +928,12 @@ class BroBackgroundService : Service() {
     // scrollback otherwise). `appOpen` = a JS listener actually received it ≈ WebView foregrounded.
     val appOpen = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
 
-    // Speak aloud unless: the user asked for text output AND this turn wasn't one they spoke
-    // (if you talk to it, you hear it back even in text mode); or hands-off is disabled and
-    // they're not even looking at the app (turned off to stop it talking while they're away).
-    val shouldSpeak = (!textMode || currentTurnFromVoice) && (handsOff || appOpen)
+    // Speak aloud UNLESS text mode is on — but text mode only suppresses speech while the user is
+    // actually looking at the app (a bubble they can read). If the app isn't foregrounded (a
+    // proactive push landing while it's backgrounded), or they spoke this turn, speak it anyway.
+    // The second clause is the hands-off gate: hands-off off + app not open = leave them alone,
+    // no sound at all (turned off because it's mis-hearing, or they're out of range).
+    val shouldSpeak = (!textMode || currentTurnFromVoice || !appOpen) && (handsOff || appOpen)
     if (!shouldSpeak) {
       onDone?.invoke()
       return

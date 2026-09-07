@@ -42,10 +42,13 @@
          opened with a session token (?token=...) instead of unauthenticated. -->
     <div class="phone hidden" id="main-screen">
       <div class="topbar">
-        <!-- Text mode: replies come back as chat messages instead of speech (see setTextMode in
-             src/app.js -> BroBackground.setTextMode -> BroBackgroundService.kt). For iterating on
-             the agent without the voice pipeline in the way. -->
-        <button id="textModeToggle" class="textmode-toggle" type="button" aria-pressed="false">💬 Text</button>
+        <!-- Two independent switches (see applyTextMode / applyHandsOff in src/app.js):
+             hands-off = mic live + speaks while backgrounded; text = replies show as chat, not speech.
+             Both are mirrored into the transcript regardless, so the chat log is the full history. -->
+        <div class="mode-toggles">
+          <button id="handsOffToggle" class="mode-toggle" type="button" aria-pressed="true">🎙️ Hands-off</button>
+          <button id="textModeToggle" class="mode-toggle" type="button" aria-pressed="false">💬 Text</button>
+        </div>
       </div>
 
       <!-- TEMP — live proximity-gate readout for tuning ProximityGate.kt's thresholds by hand

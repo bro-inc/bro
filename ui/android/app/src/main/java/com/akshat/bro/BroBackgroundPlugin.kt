@@ -119,15 +119,24 @@ class BroBackgroundPlugin : Plugin() {
     call.resolve()
   }
 
-  /** Text-mode toggle. On: the service forwards the agent's reply to app.js's 'agentText'
-   *  listener as a chat message instead of speaking it via /tts, and the mic path goes inert.
-   *  Off (default): normal voice. Typed sends (sendUserMessage) work identically either way.
-   *  Resolves even if the service isn't up yet — the toggle is re-applied on next start via the
-   *  same call from app.js. */
+  /** Text-mode toggle — OUTPUT only. On: the service renders the agent's reply as an 'agentText'
+   *  chat message instead of speaking it via /tts. Off (default): spoken. Doesn't touch the mic.
+   *  Resolves even if the service isn't up yet — re-applied on next start from app.js. */
   @PluginMethod
   fun setTextMode(call: PluginCall) {
     val on = call.getBoolean("on") ?: false
     BroBackgroundService.instance?.setTextMode(on)
+    call.resolve()
+  }
+
+  /** Hands-off toggle — INPUT. On (default): the mic is live, voice is transcribed and dispatched,
+   *  replies are spoken even with the app backgrounded. Off: the mic path is fully inert and
+   *  nothing is spoken while the app isn't foregrounded — for when it's mis-hearing someone else
+   *  or the phone's out of range. Typing still works. Re-applied on next start from app.js. */
+  @PluginMethod
+  fun setHandsOff(call: PluginCall) {
+    val on = call.getBoolean("on") ?: true
+    BroBackgroundService.instance?.setHandsOff(on)
     call.resolve()
   }
 

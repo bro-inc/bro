@@ -151,16 +151,29 @@ class BroBackgroundService : Service() {
   // instant it opens, before any conversation has happened.
   @Volatile private var isIdle = true
 
-  // Text mode: the user is typing in the app and wants replies as text, not speech. When on,
-  // speak() forwards the reply to JS (BroBackgroundPlugin -> app.js's 'agentText' listener)
-  // instead of hitting /tts, and the mic path is inert (handleSttMessage returns early, and no
-  // real audio is sent to Deepgram — see startContinuousListening). Typed messages still flow
-  // through sendUserMessageFromJs -> dispatchCheckpoint exactly as before. Set from JS via
-  // BroBackground.setTextMode({on}); defaults off (voice).
+  // Two independent switches, both set from JS (BroBackground.setTextMode / setHandsOff), both
+  // remembered in localStorage and re-asserted on launch:
+  //
+  //  textMode  — OUTPUT. When on, speak() renders the reply as a chat message in the app instead
+  //              of speaking it. Doesn't touch the mic. Default off.
+  //  handsOff  — INPUT. When on (the default), the mic is live: voice is transcribed and dispatched,
+  //              and replies are spoken even with the app backgrounded (earbuds). When off, the
+  //              mic path is fully inert (handleSttMessage returns early, no real audio to
+  //              Deepgram) and nothing is spoken while the app isn't foregrounded — for when it's
+  //              mis-hearing someone else, or the phone's out of range. Typing still works either way.
+  //
+  // Either way, speak() ALWAYS mirrors the line to the app's transcript, and every dispatched
+  // voice segment is mirrored as a 'userText' event — so the in-app chat log is the full history
+  // (voice + typed), scrollable whenever text mode is on.
   @Volatile private var textMode = false
+  @Volatile private var handsOff = true
   fun setTextMode(on: Boolean) {
     textMode = on
     remoteLog("textMode = $on")
+  }
+  fun setHandsOff(on: Boolean) {
+    handsOff = on
+    remoteLog("handsOff = $on")
   }
 
   // Direct counterparts of ui/conversation/main.js's own assistantSpeaking/pendingProactive —
@@ -490,7 +503,7 @@ class BroBackgroundService : Service() {
         // someone else's nearby chatter (far) back into the pipeline, so silence (an all-zero
         // buffer, same sample count) substitutes for it rather than real mic input.
         SharedMicInput.startCapture { samples ->
-          val sendReal = !ttsMuted && !textMode && ProximityGate.isNearOrRecent
+          val sendReal = !ttsMuted && handsOff && ProximityGate.isNearOrRecent
           if (sendReal) {
             if (!wasSendingRealAudio) {
               // Gate just opened — flush the real audio buffered during the ramp-up before NEAR
@@ -547,7 +560,7 @@ class BroBackgroundService : Service() {
   }
 
   private fun handleSttMessage(text: String) {
-    if (textMode) return // typing, not talking — the mic path is inert (see textMode)
+    if (!handsOff) return // hands-off is disabled — the mic path is inert (see handsOff)
     val msg = try { JSONObject(text) } catch (e: Exception) { return }
     val alt = msg.optJSONObject("channel")?.optJSONArray("alternatives")?.optJSONObject(0) ?: return
     val piece = alt.optString("transcript")
@@ -606,6 +619,9 @@ class BroBackgroundService : Service() {
     if (isFinal) {
       val candidateText = transcript.substring(consideredStart).trim()
       if (candidateText.isEmpty() || candidateText == lastCheckpointedText) return
+      // Mirror what it heard into the app's transcript (typed sends add their own "me" bubble in
+      // app.js — voice ones come from here). Best-effort; dropped if the app isn't foregrounded.
+      BroBackgroundPlugin.forwardRaw("userText", JSONObject().put("text", candidateText).toString())
       dispatchCheckpoint(candidateText)
     }
   }
@@ -901,13 +917,14 @@ class BroBackgroundService : Service() {
    *  would transcribe the assistant's own voice right back at itself (TTS plays through the
    *  speaker, about as physically "near" the mic as a real person's voice ever gets). */
   private fun speak(text: String, onDone: (() -> Unit)?) {
-    // Text mode: hand the line to JS as a chat message instead of speaking it, then let the turn
-    // state machine carry on (onDone runs finishTurn/history bookkeeping exactly as after TTS).
-    // If the app isn't foregrounded to receive it, forwardRaw returns false and the line is
-    // dropped — text mode is an in-app, screen-on interaction by definition.
-    if (textMode) {
-      val delivered = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
-      if (!delivered) remoteLog("textMode: 'agentText' not delivered (app not foregrounded) — line dropped: \"$text\"")
+    // Always mirror the line to the app's transcript (shown as chat in text mode, kept for
+    // scrollback otherwise). `appOpen` = a JS listener actually received it ≈ WebView foregrounded.
+    val appOpen = BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
+
+    // Speak aloud unless the user asked for text output, or hands-off is disabled AND they're not
+    // even looking at the app (they turned it off to stop it talking while they're away).
+    val shouldSpeak = !textMode && (handsOff || appOpen)
+    if (!shouldSpeak) {
       onDone?.invoke()
       return
     }

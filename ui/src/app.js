@@ -148,10 +148,14 @@ function enterApp(sessionToken) {
       connectBridge(sessionToken);
     });
 
-  // Re-assert the remembered text-mode setting. setTextMode no-ops if BroBackgroundService
-  // hasn't finished starting yet, so also push it once more after a beat.
+  // Re-assert the remembered mode settings. setTextMode/setHandsOff no-op if BroBackgroundService
+  // hasn't finished starting yet, so also push them once more after a beat.
   applyTextMode(textMode, { persist: false });
-  setTimeout(() => { BroBackground.setTextMode({ on: textMode }).catch(() => {}); }, 1500);
+  applyHandsOff(handsOff, { persist: false });
+  setTimeout(() => {
+    BroBackground.setTextMode({ on: textMode }).catch(() => {});
+    BroBackground.setHandsOff({ on: handsOff }).catch(() => {});
+  }, 1500);
 }
 
 // Cold start: a session token surviving from a previous launch skips the login screen
@@ -211,6 +215,7 @@ const confirmYes = document.getElementById('confirmYes');
 const overlay = document.getElementById('overlay');
 const sheetBody = document.getElementById('sheetBody');
 const textModeToggle = document.getElementById('textModeToggle');
+const handsOffToggle = document.getElementById('handsOffToggle');
 const chatScroll = document.getElementById('chatScroll');
 
 // Robot is a static logo now — no mouth/idle animation. Kept as a named placeholder (rather
@@ -562,20 +567,27 @@ function updateInputAvailability() {
 }
 
 function sendChatMessage(text) {
-  if (textMode) addChatMsg('me', text);
+  addChatMsg('me', text); // always logged to the transcript (voice turns come from 'userText')
   BroBackground.sendUserMessage({ text }).catch((e) => {
-    if (textMode) addChatMsg('bro', `⚠️ couldn't send that: ${e.message ?? e}`, true);
-    else showTransient(`Couldn't send that: ${e.message ?? e}`);
+    addChatMsg('bro', `⚠️ couldn't send that: ${e.message ?? e}`, true);
+    if (!textMode) showTransient(`Couldn't send that: ${e.message ?? e}`);
   });
 }
 
-// --- Text mode ---------------------------------------------------------------------------------
-// A toggle: instead of speaking replies via Fish Audio, the background service forwards them here
-// as 'agentText' events (see BroBackgroundService.kt's speak()), and we render a plain WhatsApp-
-// style transcript. Typed sends work identically either way — only the OUTPUT changes. State is
-// remembered across launches and re-pushed to the native side on every load.
+// --- Modes: text (output) + hands-off (input) -------------------------------------------------
+// Two independent switches, each remembered in localStorage and re-asserted to the native
+// service on launch:
+//   textMode  — replies render as chat bubbles instead of being spoken (BroBackgroundService's
+//               speak()). Doesn't touch the mic.
+//   handsOff  — the mic is live and it speaks while backgrounded. Turn off when it's mis-hearing
+//               someone else, or the phone's out of range. Typing still works.
+// The chat transcript (#chatScroll) is ALWAYS populated — every dispatched voice segment
+// ('userText') and every reply ('agentText') — and persisted, so it's the full scrollable
+// history whenever text mode is on, regardless of how a turn happened.
 let textMode = false;
+let handsOff = true;
 try { textMode = localStorage.getItem('bro-text-mode') === '1'; } catch {}
+try { const h = localStorage.getItem('bro-hands-off'); if (h !== null) handsOff = h === '1'; } catch {}
 
 function applyTextMode(on, { persist = true } = {}) {
   textMode = on;
@@ -584,7 +596,7 @@ function applyTextMode(on, { persist = true } = {}) {
   chatScroll.classList.toggle('hidden', !on);
   textModeToggle.classList.toggle('on', on);
   textModeToggle.setAttribute('aria-pressed', String(on));
-  textModeToggle.textContent = on ? '🎙️ Voice' : '💬 Text';
+  textModeToggle.textContent = on ? '🔊 Speak' : '💬 Text';
   BroBackground.setTextMode({ on }).catch(() => {});
   if (on) {
     hideBubble();
@@ -592,9 +604,32 @@ function applyTextMode(on, { persist = true } = {}) {
   }
 }
 
-textModeToggle.addEventListener('click', () => applyTextMode(!textMode));
+function applyHandsOff(on, { persist = true } = {}) {
+  handsOff = on;
+  if (persist) { try { localStorage.setItem('bro-hands-off', on ? '1' : '0'); } catch {} }
+  handsOffToggle.classList.toggle('on', on);
+  handsOffToggle.classList.toggle('off', !on);
+  handsOffToggle.setAttribute('aria-pressed', String(on));
+  handsOffToggle.textContent = on ? '🎙️ Hands-off' : '🎙️ Off';
+  BroBackground.setHandsOff({ on }).catch(() => {});
+}
 
-function addChatMsg(side, text, isError) {
+textModeToggle.addEventListener('click', () => applyTextMode(!textMode));
+handsOffToggle.addEventListener('click', () => applyHandsOff(!handsOff));
+
+// Transcript persistence — a bounded local log so scrollback survives an app restart. Display
+// continuity only; the server keeps its own memory of the conversation.
+const CHAT_LOG_KEY = 'bro-chat-log';
+let chatLog = [];
+try { const raw = localStorage.getItem(CHAT_LOG_KEY); chatLog = raw ? JSON.parse(raw) : []; } catch {}
+if (!Array.isArray(chatLog)) chatLog = [];
+
+function renderChatLog() {
+  chatScroll.innerHTML = '';
+  for (const m of chatLog.slice(-250)) addChatMsg(m.side, m.text, m.err, { replay: true, at: m.at });
+}
+
+function addChatMsg(side, text, isError, { replay = false, at } = {}) {
   const row = document.createElement('div');
   row.className = `chat-row ${side === 'me' ? 'me' : 'bro'}`;
   const bubble = document.createElement('div');
@@ -602,16 +637,27 @@ function addChatMsg(side, text, isError) {
   bubble.textContent = text;
   const meta = document.createElement('span');
   meta.className = 'chat-meta';
-  meta.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const when = at ? new Date(at) : new Date();
+  meta.textContent = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   bubble.appendChild(meta);
   row.appendChild(bubble);
   chatScroll.appendChild(row);
   requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+  if (!replay) {
+    chatLog.push({ side, text, err: !!isError, at: Date.now() });
+    if (chatLog.length > 300) chatLog = chatLog.slice(-300);
+    try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+  }
 }
 
 BroBackground.addListener('agentText', ({ text }) => {
   if (text && text.trim()) addChatMsg('bro', text);
 });
+BroBackground.addListener('userText', ({ text }) => {
+  if (text && text.trim()) addChatMsg('me', text);
+});
+
+renderChatLog();
 
 // --- request_confirmation: Yes/No -----------------------------------------------------------
 // Replaces the entire input row (not just disables it) — this isn't an open question, it's a

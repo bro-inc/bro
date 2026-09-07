@@ -317,14 +317,24 @@ wins). A debounced "still typing" ping (`BroBackground.typing()` →
 `markUserActivity`, currently a no-op there (the watchdog it used to feed is gone — see
 Missed-tool-call check above) but kept as a call site in case that changes again.
 
-**Text mode** (`#textModeToggle` in the topbar, remembered in `localStorage`): flips the
-service via `BroBackground.setTextMode({on})`. When on, `BroBackgroundService.speak()` forwards
-the reply to the WebView as an `agentText` event (rendered as a WhatsApp-style transcript in
-`#chatScroll`) instead of hitting `/tts`, and the mic path goes inert (`handleSttMessage`
-returns early, no real audio to Deepgram). Typed sends are unchanged. For iterating on agent
-behavior without the voice pipeline in the loop. Also available as a standalone page at
-`GET /text` off the API server (`ui/text/`) — same `/bridge` + `mainAgentTurn` path, no app
-build needed. Android only so far; the iOS `speak()` needs the matching branch.
+**Two mode toggles** in the topbar (both remembered in `localStorage`, re-asserted to the
+service on launch):
+
+- **hands-off** (`setHandsOff`, default on) — INPUT. On: the mic is live (voice transcribed
+  and dispatched) and replies are spoken even with the app backgrounded (earbuds). Off:
+  `handleSttMessage` returns early, no real audio goes to Deepgram, and nothing is spoken
+  while the app isn't foregrounded — for when it's mis-hearing someone else or the phone's
+  out of range. Typing still works.
+- **text** (`setTextMode`, default off) — OUTPUT. On: `speak()` renders the reply as an
+  `agentText` chat message instead of hitting `/tts`. Doesn't touch the mic.
+
+`speak()` speaks aloud unless `textMode`, or `handsOff` is off *and* the app isn't
+foregrounded. It **always** mirrors the line to the WebView as `agentText`, and every
+dispatched voice segment is mirrored as `userText` — so `#chatScroll` is the full scrollable
+history (voice + typed), persisted to `localStorage` (`bro-chat-log`), shown whenever text
+mode is on. Also a standalone page at `GET /text` off the API server (`ui/text/`) — same
+`/bridge` + `mainAgentTurn` path, no app build. Android only so far; iOS `speak()` needs the
+matching branch.
 
 Sign-in: Google Sign-In (`@capawesome/capacitor-google-sign-in`) or a dev-only no-login path
 (`/auth/dev`, gated by `ALLOW_DEV_LOGIN=1` — never set in production) that issues a session

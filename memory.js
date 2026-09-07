@@ -1,10 +1,11 @@
 // Per-user long-term memory — the assistant's own notebook about the person, plain markdown.
-// There are NO memory tools: the agent reads it because it's always injected into context (global
-// memory every main-agent turn, per-site memory on navigate), and writes it with the ordinary
-// jailed `shell` — append a line, rewrite one, merge duplicates, reorganize.
+// No foreground agent ever touches it: it's READ purely by auto-injection (global memory into
+// every main-agent turn, per-site memory into a thread on navigate) and WRITTEN only by the
+// background pass in agent.js (queueMemoryUpdate), which folds a finished exchange in with a
+// cheap LLM call and plain fs writes — never on any path the user is waiting on.
 //
-// It lives as a hidden subtree of the file workspace so the shell (cwd = workspace) reaches it by
-// plain relative path and `list_files` (skips dotfiles) never shows it as an uploadable document:
+// It lives as a hidden subtree of the file workspace (`list_files` skips dotfiles, so it never
+// shows as an uploadable document):
 //   <workspace>/.memory/MEMORY.md          — global: preferences, people, recurring facts
 //   <workspace>/.memory/sites/<domain>.md  — per-site: what was ordered here last time, which
 //                                            login is used, the résumé filename
@@ -16,20 +17,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { workspaceDir } from "./files.js";
 
-// Soft guidance only (surfaced in the prompt, not enforced here) — the global file is injected
-// every main-agent turn and a site file on every navigate to that site, so it has to stay small.
+// The background writer is told to keep well under these; nothing enforces them. The global file
+// is injected every main-agent turn and a site file on every navigate to that site, so both have
+// to stay small.
 export const GLOBAL_MEMORY_SOFT_CAP = 12_000; // chars
 export const SITE_MEMORY_SOFT_CAP = 6_000;
 
-// Relative paths the agent uses from inside a `shell` call (cwd is the workspace).
-export const GLOBAL_MEMORY_PATH = ".memory/MEMORY.md";
-export const siteMemoryPath = (domain) => `.memory/sites/${normalizeDomain(domain)}.md`;
-
-// Created on first touch (any read below hits this) so the shell always finds the dir there.
+// Created on first touch (any read below hits this).
 function memoryDir(userId) {
   const dir = path.join(workspaceDir(userId), ".memory");
   fs.mkdirSync(path.join(dir, "sites"), { recursive: true });
   return dir;
+}
+
+// Public: make sure .memory/ and .memory/sites/ exist before the memory subagent's first `shell`
+// call runs against them (a fresh user may never have hit a read path yet).
+export function ensureMemoryDir(userId) {
+  memoryDir(userId);
 }
 
 // Bare host, lowercased, no port, no leading www., filesystem-safe. Accepts a full URL or a bare
@@ -75,3 +79,6 @@ export function siteMemoryForUrl(userId, url) {
   if (parts.length > 2) return readSiteMemory(userId, parts.slice(-2).join("."));
   return "";
 }
+
+// There is no write helper here on purpose — the ONLY writer is the memory subagent in agent.js,
+// editing these files with `shell` (sed -i / here-doc / >>). memory.js stays read-only.

@@ -15,8 +15,8 @@ Three layers, one shared execution primitive underneath:
 
 - **Main agent** (`agent.js`'s `mainAgentTurn`) — the only thing the user talks to. Small
   and fast, no browser/wallet tools: `run_thread`/`tell_thread`/`kill_thread`,
-  `unlock_wallet`, `flag_question`, plus a jailed `shell` (its one job here: editing the
-  long-term memory files — memory is otherwise always auto-injected, no read tool). Starts,
+  `unlock_wallet`, `flag_question` (long-term memory is auto-injected read-only; a background
+  pass writes it off the critical path — see Long-term memory). Starts,
   redirects, and ends threads; relays questions between a thread and the person. No scripted
   rules for *when* to do any of this — the system prompt states the goal (be proactive, do
   the work, only involve the user when you genuinely need them) and leaves the judgment calls
@@ -236,25 +236,35 @@ path metadata — a blanket path-level deny broke Java's classloader) and all wr
 `$HOME` except the workspace subtree. Network is allowed (pip needs it). No jail on Linux yet
 (Railway) beyond cwd + stripped env — a real container/nsjail boundary isn't built.
 
-## Long-term memory (`memory.js`)
-The assistant's own notebook about the person, plain markdown. A hidden subtree of the file
-workspace so the jailed `shell` reaches it by relative path and `list_files` (skips dotfiles)
-never surfaces it: `<workspace>/.memory/MEMORY.md` (global — preferences, people, recurring
-facts) and `<workspace>/.memory/sites/<domain>.md` (per-site — what was ordered here last
-time, which login is used, the résumé filename). Single-machine known gap, same as the
-workspace itself. Never executed, only read back as prose.
+## Long-term memory (`memory.js` + the background writer in `agent.js`)
+The assistant's own notebook about the person, plain markdown, in a hidden subtree of the
+file workspace (`list_files` skips dotfiles): `<workspace>/.memory/MEMORY.md` (global —
+preferences, people, recurring facts) and `<workspace>/.memory/sites/<domain>.md` (per-site —
+what was ordered here last time, which login is used, the résumé filename). Single-machine
+known gap, same as the workspace itself. Never executed, only read back as prose.
 
-**No memory tools.** Reading is pure auto-injection: global memory into every main-agent turn
-(a `systemLines` block), per-site memory into a thread the moment it lands — `navigateTo`
-folds `siteMemoryForUrl(userId, landedUrl)` into its result as `site_memory` (exact host,
-then registrable parent, so `order.dominos.com` picks up a `dominos.com` note). Writing is
-the ordinary `shell`: `cat`/`grep`/`sed`/`>>` against `.memory/…` to append a fact, fix a
-line, merge duplicates, reorganize. `memory.js` is just path resolution + the read helpers.
+**No memory tools, and nothing on the critical path.** Reading is pure auto-injection: global
+memory into every main-agent turn (a `systemLines` block), per-site memory into a thread the
+moment it lands — `navigateTo` folds `siteMemoryForUrl(userId, landedUrl)` into its result as
+`site_memory` (exact host, then registrable parent, so `order.dominos.com` picks up a
+`dominos.com` note).
 
-`shell` is therefore now on the **main agent** too (its only use there) — same `runShell`
-jail as threads (cwd = workspace, secrets stripped from the child env, macOS `sandbox-exec`).
-Soft size guidance only (`GLOBAL_MEMORY_SOFT_CAP` = 12k, surfaced in the prompt); nothing
-enforces it. Card numbers / passwords never go here — that's the wallet.
+Writing is a fire-and-forget **memory subagent**. The end of every real reactive main-agent
+turn, and every finished thread run, calls `queueMemoryUpdate(userId, {transcript, url?})` —
+never awaited, so the spoken reply and the thread's teardown don't wait on it. That spawns a
+tiny shell-only agent loop (`runMemoryAgent`, `provider.model`, ≤6 turns) whose one tool is
+the jailed `shell` (cwd = the file area). It's told to work like editing code: `cat`/`grep
+-n`/`sed -n` to see each file and where a change belongs, then a targeted `sed -i` / `>>` /
+here-doc — consolidate, merge dupes, fix stale lines, not blind-append. Global always; the
+run's landing domain's site file too when there is one.
+
+**Race-free by construction.** `memoryUpdateInFlight` (a `Set<userId>`) is the lock — a memory
+file is only ever touched by one subagent at a time. A second `queueMemoryUpdate` while one
+runs doesn't start a parallel subagent: it appends its transcript to the pending context
+(capped, nothing dropped) and the in-flight loop picks it up next. Different users touch
+different files, so cross-user needs no coordination. Soft caps (`GLOBAL_MEMORY_SOFT_CAP` 12k
+/ `SITE_MEMORY_SOFT_CAP` 6k) are in the subagent's instructions, not enforced (oversize is
+logged). Card numbers / passwords never go here — that's the wallet.
 
 ## Search (`search.js`)
 `search({query, numResults})` — web results (title, url, snippet) straight into context, so

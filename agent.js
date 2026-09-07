@@ -4,7 +4,14 @@ import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
 import { listFiles } from "./files.js";
 import { webSearch } from "./search.js";
-import { readGlobalMemory, GLOBAL_MEMORY_PATH, GLOBAL_MEMORY_SOFT_CAP } from "./memory.js";
+import {
+  readGlobalMemory,
+  readSiteMemory,
+  ensureMemoryDir,
+  normalizeDomain,
+  GLOBAL_MEMORY_SOFT_CAP,
+  SITE_MEMORY_SOFT_CAP,
+} from "./memory.js";
 import {
   siteKeyFromUrl,
   linkIdentityToSite,
@@ -1391,39 +1398,16 @@ const MAIN_AGENT_TOOLS = [
       },
     },
   },
-  {
-    type: "function",
-    function: {
-      name: "shell",
-      description:
-        "Run a shell command (bash -c) in your private file area — this is how you keep your long-term memory. " +
-        `Your memory is ${JSON.stringify(GLOBAL_MEMORY_PATH)} (global — the current contents are in the block ` +
-        "shown to you every turn) and .memory/sites/<domain>.md (per-site). Use ordinary tools (cat, grep, sed, " +
-        "or a here-doc appended with >>) to add a fact, fix a line that changed, merge duplicates, reorganize — " +
-        "whatever keeps it accurate and genuinely useful next time, inferring and tidying as you go rather than " +
-        "just piling on. cwd is the file area and the command can only read/write there — it can't see the " +
-        `browser, the rest of the machine, or any credentials. Keep MEMORY.md tight (well under ${GLOBAL_MEMORY_SOFT_CAP} ` +
-        "chars — trim as you add). Never write card numbers or passwords here — the wallet handles those.",
-      parameters: {
-        type: "object",
-        properties: {
-          cmd: { type: "string", description: "The command line, e.g. mkdir -p .memory && printf '%s\\n' \"- (2026-09-07) prefers aisle seats, morning flights\" >> .memory/MEMORY.md" },
-        },
-        required: ["cmd"],
-      },
-    },
-  },
 ];
 
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
 // tiny next to runTask's own loop: run_thread, tell_thread, kill_task, unlock_wallet, flag_question,
-// shell, plus reply itself (plain response content, not a tool call — see MAIN_AGENT_TOOLS' own
-// history for why). No browser or wallet access — it can't read a card, pick a login, or drive a
+// plus reply itself (plain response content, not a tool call — see MAIN_AGENT_TOOLS' own history
+// for why). No browser, wallet, or file access — it can't read a card, pick a login, or drive a
 // page — unlock_wallet is a narrow exception: a pure gate that lets an already-blocked task's
 // wallet request actually reach the phone, nothing more (see waitForWalletGate's own comment for
-// why that gate exists at all). `shell` is the same jailed command line threads get (cwd = this
-// user's file workspace, secrets stripped, macOS sandbox-exec) and its only real use here is
-// keeping the long-term memory files under .memory/ current. It does otherwise know, in prose only (see systemLines below), that
+// why that gate exists at all). Long-term memory is maintained entirely off this path — see
+// queueMemoryUpdate, fired-and-forgotten at the end of each turn. It does otherwise know, in prose only (see systemLines below), that
 // tasks handle logins/payments themselves via the wallet, so it never hallucinates a credential
 // blocker that doesn't exist. `history`: [{role, content},
 // ...] — the client's own record of the conversation, sent fresh every call (nothing is persisted
@@ -1475,9 +1459,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "and call it once per separate thing the user asked for; tell_thread sends a message to an already-running " +
       "thread, resolving what it's waiting on or just redirecting it; kill_thread ends a thread outright, in " +
       "whatever state it's in; unlock_wallet releases a thread's login/payment request to the phone; " +
-      "flag_question is for a genuine question of YOUR OWN, not one relayed from a thread; shell is a jailed " +
-      "command line, your one use for it is keeping your long-term memory files current (see the memory block " +
-      "below). A tool call is silent " +
+      "flag_question is for a genuine question of YOUR OWN, not one relayed from a thread. A tool call is silent " +
       "— content written in the SAME response as a tool call is never spoken, it's discarded. Call a tool bare, " +
       "no reply text; your actual spoken line goes in the NEXT response, the one with no tool call. Keep every " +
       "reply short and conversational, no markdown, no asterisks/bullets — everything you write gets spoken " +
@@ -1510,22 +1492,20 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "then don't mention it again until it resolves.",
     "The person is fully voice-only, hands-free, never looking at a screen — never tell them to look at, check, " +
       "or glance at anything except their phone for a login/payment. Describe a thread's page in words instead.",
-    `You keep long-term memory about them as their assistant, in ${GLOBAL_MEMORY_PATH} — whatever's in there ` +
-      "is shown to you below every turn, so you already know it. Edit it with the shell: when they state a " +
-      "preference, mention a person, or a thread finishes something worth carrying forward (an order and what " +
-      "was in it, a booking), add or update a line — and infer, merge, and trim as you go so it stays a tight, " +
-      "accurate picture, not an append-only log. Never put card numbers or passwords in it — the wallet handles " +
-      "those.",
+    "You have long-term memory about them as their assistant — whatever's saved is in the block below, every " +
+      "turn, so you already know it (their name, preferences, people, what they've ordered or booked before). " +
+      "It maintains itself in the background from your conversations and your threads' work — you never write to " +
+      "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
   ];
 
   // Global memory, injected verbatim every turn — this is the assistant actually KNOWING the
-  // person (their name, preferences, recurring orders) with no read tool in the loop; the write
-  // side is the jailed `shell` editing .memory/ in the file workspace. Kept small by prompt
-  // guidance (GLOBAL_MEMORY_SOFT_CAP) so it stays cache-friendly and cheap. Per-site memory is not
-  // here — it loads on navigate, inside a thread (see tools.js).
+  // person (their name, preferences, recurring orders) with no read tool in the loop. The write
+  // side is the background pass (queueMemoryUpdate, fired at the end of this function). Kept small
+  // by that pass's own instructions (GLOBAL_MEMORY_SOFT_CAP) so it stays cache-friendly and cheap.
+  // Per-site memory is not here — it loads on navigate, inside a thread (see tools.js).
   const savedMemory = readGlobalMemory(userId);
   if (savedMemory) {
-    systemLines.push(`Your saved memory about them (${GLOBAL_MEMORY_PATH} — keep it current with shell):\n${savedMemory}`);
+    systemLines.push(`Your memory about them (maintained in the background — just use it):\n${savedMemory}`);
   }
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1677,11 +1657,6 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         result = unlockWallet(userId, args.thread_id);
       } else if (call.function.name === "flag_question") {
         result = flagQuestion(userId, args.question ?? "");
-      } else if (call.function.name === "shell") {
-        // Same jailed shell threads use (runShell) — cwd is this user's file workspace, secrets
-        // stripped from the child env, macOS sandbox-exec. The main agent only ever needs it for
-        // memory upkeep (.memory/ lives in that workspace); no taskId, so nothing task-scoped.
-        result = await runShell(null, userId, args);
       } else {
         // run_thread
         const taskId = randomUUID();
@@ -1791,6 +1766,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     checkMissedToolCall(userId).catch((e) => log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) }));
   }
 
+  // Fire-and-forget: fold this exchange into long-term memory on a background pass. Never awaited —
+  // the reply above is already final and goes out regardless. Only real reactive turns (an actual
+  // user message, not the self-check, not a proactive check-in, not a NOT_FOR_ME non-reply).
+  if (!_selfCheck && message && reply !== NOT_FOR_ME) {
+    queueMemoryUpdate(userId, { transcript: renderRecentMessages(messages, { maxMsgs: 14 }) });
+  }
+
   return { reply, taskIds, openItemPending };
 }
 
@@ -1835,6 +1817,155 @@ async function checkMissedToolCall(userId) {
   } catch (e) {
     log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) });
   }
+}
+
+// --- Background memory writer ------------------------------------------------------------------
+// Long-term memory is maintained entirely OFF the critical path: no foreground agent has a memory
+// tool, so nothing the user is waiting on — the main agent's spoken reply, a thread's next browser
+// action — ever blocks on a memory write. The end of every real reactive main-agent turn and every
+// finished thread run fires queueMemoryUpdate (not awaited); that spawns a small memory subagent
+// that inspects the markdown file(s) with `shell` and makes targeted edits, the way you'd edit a
+// code file — cat/grep to see where a line belongs, sed -i / a here-doc to change it — rather than
+// rewriting the whole thing blind.
+//
+// RACE-FREE by construction. `memoryUpdateInFlight` is the per-user lock: a memory file is only
+// ever touched by ONE subagent at a time. A second queueMemoryUpdate while one runs doesn't start
+// a parallel subagent — it folds its transcript into the pending context (nothing is dropped), and
+// the in-flight loop picks it up when the current run finishes. Different users touch different
+// files (data/files/<safeUserId>/.memory/…), so cross-user is safe without coordination.
+const memoryUpdateInFlight = new Set();      // userId — the lock
+const memoryUpdatePending = new Map();       // userId -> ctx {transcript, url?} accumulated while locked
+const MEMORY_PENDING_CAP = 8000;            // chars of accumulated transcript to carry into one run
+const MEMORY_AGENT_MAX_TURNS = 6;
+
+function queueMemoryUpdate(userId, ctx) {
+  if (!userId || !ctx?.transcript || ctx.transcript.trim().length < 40) return;
+  const prev = memoryUpdatePending.get(userId);
+  const merged = prev
+    ? { url: ctx.url || prev.url, transcript: `${prev.transcript}\n---\n${ctx.transcript}`.slice(-MEMORY_PENDING_CAP) }
+    : { url: ctx.url || null, transcript: ctx.transcript };
+  memoryUpdatePending.set(userId, merged);
+  if (!memoryUpdateInFlight.has(userId)) {
+    runMemoryUpdateLoop(userId).catch((e) => log("memory_update_loop_error", { userId, error: String(e?.stack ?? e) }));
+  }
+}
+
+async function runMemoryUpdateLoop(userId) {
+  memoryUpdateInFlight.add(userId);
+  try {
+    while (memoryUpdatePending.has(userId)) {
+      const ctx = memoryUpdatePending.get(userId);
+      memoryUpdatePending.delete(userId);
+      try {
+        await runMemoryAgent(userId, ctx);
+      } catch (e) {
+        log("memory_update_error", { userId, error: String(e?.stack ?? e) });
+      }
+    }
+  } finally {
+    memoryUpdateInFlight.delete(userId);
+  }
+}
+
+const MEMORY_AGENT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "shell",
+      description:
+        "Run a shell command (bash -c) in the file area to inspect and edit the memory files. cwd holds " +
+        ".memory/MEMORY.md (global) and .memory/sites/<domain>.md (per-site). Look before you leap: " +
+        "cat / grep -n / sed -n to see the current contents and find the right spot, then make a small " +
+        "targeted edit in place (sed -i, or rewrite a file with a here-doc for a bigger reshuffle) — like " +
+        "editing code, not a blind append. Read/write is limited to this area; no network is needed.",
+      parameters: {
+        type: "object",
+        properties: { cmd: { type: "string", description: "The command line, e.g. sed -n '1,40p' .memory/MEMORY.md" } },
+        required: ["cmd"],
+      },
+    },
+  },
+];
+
+// The memory subagent: a tiny shell-only loop that edits the markdown files based on the exchange.
+// Runs inside runMemoryUpdateLoop, so it holds the per-user lock the whole time — no other memory
+// write for this user can interleave with its shell calls.
+async function runMemoryAgent(userId, { transcript, url }) {
+  ensureMemoryDir(userId); // so a first-ever run's `sed -i` / `>>` finds .memory/ and .memory/sites/
+  const domain = url ? normalizeDomain(url) : "";
+  const sys =
+    "You keep a compact long-term memory that a voice personal assistant reads before every conversation. " +
+    "It lives in the file area you're now in:\n" +
+    "  .memory/MEMORY.md            global — the person's preferences, who people in their life are, recurring habits\n" +
+    (domain ? `  .memory/sites/${domain}.md    notes for the site this run was on (${domain})\n` : "") +
+    "\nFrom the recent exchange below, update the file(s) to reflect anything DURABLE worth having next time: " +
+    "stated preferences, who a person is, an order / booking / application and its concrete details, which login " +
+    "or file is used on a site, a recurring habit.\n\n" +
+    "Work like you'd edit a code file: FIRST cat / grep -n / sed -n to see what each file already says and where " +
+    "a change belongs, THEN make a small targeted edit — sed -i to fix or replace a line, `>>` to add one in the " +
+    "right place, a here-doc rewrite only for a real reshuffle. Consolidate and infer; merge duplicates; correct " +
+    "or delete lines that are now wrong. It's a living summary, not a log — keep MEMORY.md well under " +
+    `${GLOBAL_MEMORY_SOFT_CAP} characters and a site file under ${SITE_MEMORY_SOFT_CAP}. Plain markdown bullets.\n\n` +
+    "Never write card numbers, CVVs, passwords, or one-time codes. If nothing in the exchange is worth saving, " +
+    "make no changes. When the file(s) are right, stop — reply with no tool call and no text.";
+
+  const messages = [
+    { role: "system", content: sys },
+    { role: "user", content: `RECENT EXCHANGE:\n"""\n${transcript}\n"""` },
+  ];
+
+  let shellCalls = 0;
+  for (let turn = 0; turn < MEMORY_AGENT_MAX_TURNS; turn++) {
+    const res = await callLlm({
+      model: provider.model,
+      messages,
+      tools: MEMORY_AGENT_TOOLS,
+      logger: log,
+      label: "memory_agent_llm_call",
+    });
+    const msg = res.choices[0].message;
+    messages.push(msg);
+    if (!msg.tool_calls?.length) break;
+    for (const call of msg.tool_calls) {
+      let out;
+      if (call.function.name === "shell") {
+        let args;
+        try { args = JSON.parse(call.function.arguments); } catch { args = {}; }
+        out = await runShell(null, userId, args);
+        shellCalls++;
+      } else {
+        out = { error: `unknown tool: ${call.function.name}` };
+      }
+      messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(out).slice(0, 4000) });
+    }
+  }
+
+  const globalChars = readGlobalMemory(userId).length;
+  const siteChars = domain ? readSiteMemory(userId, domain).length : 0;
+  if (globalChars > GLOBAL_MEMORY_SOFT_CAP * 1.6 || siteChars > SITE_MEMORY_SOFT_CAP * 1.6) {
+    log("memory_agent_oversize", { userId, globalChars, siteChars });
+  }
+  log("memory_agent_done", { userId, domain: domain || null, shellCalls, globalChars, siteChars });
+}
+
+// Compact "role: text" render of the tail of a message array, for the memory pass. Tool-call
+// internals collapse to "[calls navigate]" and tool results are truncated — the pass only needs
+// the gist of what happened, not the full payloads.
+function renderRecentMessages(messages, { maxChars = 4000, maxMsgs = 16 } = {}) {
+  const lines = [];
+  for (const m of messages.slice(-maxMsgs)) {
+    if (m.role === "system") continue;
+    let text = typeof m.content === "string" ? m.content.trim() : "";
+    if (m.role === "tool") text = `[result] ${text}`.slice(0, 300);
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const calls = m.tool_calls.map((c) => `[calls ${c.function?.name}]`).join(" ");
+      text = text ? `${text} ${calls}` : calls;
+    }
+    if (text) lines.push(`${m.role}: ${text}`);
+  }
+  let out = lines.join("\n");
+  if (out.length > maxChars) out = "…" + out.slice(-maxChars);
+  return out;
 }
 
 // grep is a guardrail, not a default tool: measured directly, with it always available the model
@@ -2360,9 +2491,7 @@ const tools = [
         "see the rest of the machine, the browser, or any credentials, so don't try to use it for anything " +
         "outside file work. Network is available (for package installs). Output and runtime are capped; redirect " +
         "big output to a file and read it back in pieces. Non-zero exit codes come back to you with stdout/stderr " +
-        "so you can adjust and retry. This is also how you write long-term memory: edit .memory/sites/<domain>.md " +
-        "(per-site) or .memory/MEMORY.md (global) — append a line, fix one, tidy — after you learn something worth " +
-        "keeping (which login worked here, what got ordered, the file you uploaded).",
+        "so you can adjust and retry.",
       parameters: {
         type: "object",
         properties: {
@@ -2567,9 +2696,8 @@ const FILE_WORKSPACE_BLOCK =
   "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. ";
 
 const MEMORY_BLOCK =
-  "You share a long-term memory with the assistant, kept as markdown files under .memory/ in your workspace. There's no read tool — a site's notes load on their own when you navigate: watch for `site_memory` on the navigate result (\"you ordered a large pepperoni + garlic knots here last time\", \"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and use it. " +
-  "Write it with the shell: after you finish something worth carrying forward — an order placed and what was in it, which login worked on a site, the file you uploaded — append or fix a line in .memory/sites/<domain>.md (per-site) or .memory/MEMORY.md (a global preference). Infer and tidy rather than just piling on. " +
-  "Never write card numbers or passwords to memory — the wallet handles those. ";
+  "There's a long-term memory about this person. A site's saved notes load on their own when you navigate: watch for `site_memory` on the navigate result (\"you ordered a large pepperoni + garlic knots here last time\", \"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and use it. " +
+  "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
 
 const CREDENTIALS_BLOCK =
   "type_saved fills credential/card fields for you without you ever seeing the value, and does not clear a field first. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. ";
@@ -2648,6 +2776,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // task counts too, not just navigate/snapshot/etc.) — so the check is just "did this turn call a
   // tool," nothing per-tool-name to maintain.
   let notifiedWorking = false;
+  let lastUrl = null; // last URL navigate landed on — handed to the post-run memory pass
 
   // try/finally (not try/catch) — cleanup (closePage etc.) has to run whether this loop finishes
   // normally or something throws (a real network/API error from the model call itself is the one
@@ -2792,12 +2921,22 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         if (result?.__done) doneSummary = result.summary;
+        // Track where the browser last landed, so the post-run memory pass knows which site file
+        // to fold this run into (navigateTo returns { result: <final url> }).
+        if (call.function.name === "navigate" && typeof result?.result === "string" && /^https?:/.test(result.result)) {
+          lastUrl = result.result;
+        }
       }
       logTurn();
 
       if (doneSummary !== null) { stopped = doneSummary; break; }
     }
     if (turn >= MAX_TURNS) taskLog(taskId, "warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
+
+    // Fire-and-forget: fold whatever durable came out of this run (an order and its details, which
+    // login worked, a file uploaded) into long-term memory. Off the critical path entirely — the
+    // task has already produced its result by here, and this never blocks its teardown or return.
+    queueMemoryUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);

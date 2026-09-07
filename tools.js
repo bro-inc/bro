@@ -18,7 +18,7 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
-const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
+const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
 
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
@@ -320,6 +320,23 @@ async function resolvePage(taskId, userId) {
     const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
     context = browser.contexts()[0];
     cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
+  } else if (process.env.REMOTE_CDP_URL) {
+    // Our own cloud-browser box (see cloud-browser/): one long-lived headful Chrome in a
+    // container, its DevTools port fronted by a token-checked proxy, profile dir on a persistent
+    // volume so cookies/localStorage/IndexedDB survive restarts — the self-hosted equivalent of
+    // the Browserbase persistent Context below. Same attach-only shape as LOCAL_CDP_URL: connect,
+    // reuse the one persistent context, open a fresh tab. REMOTE_CDP_TOKEN rides in the
+    // Authorization header (Playwright sends it on both the /json/version probe and the websocket
+    // upgrade) rather than the URL, so it can't land in a log line the way a query param would.
+    // Single container = single browser = single context: concurrent tasks share it as separate
+    // tabs, not isolated sessions — fine for one user iterating, not a multi-tenant story.
+    const browser = await chromium.connectOverCDP(process.env.REMOTE_CDP_URL, {
+      headers: process.env.REMOTE_CDP_TOKEN
+        ? { Authorization: `Bearer ${process.env.REMOTE_CDP_TOKEN}` }
+        : undefined,
+    });
+    context = browser.contexts()[0];
+    cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
   } else {
     const session = await bb.sessions.create({
       projectId: process.env.BROWSERBASE_PROJECT_ID,
@@ -353,7 +370,7 @@ async function resolvePage(taskId, userId) {
   // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
   // blank page anyway, so opening a new one is harmless there too. Browserbase sessions start from
   // a single blank page already, so pages()[0] there is unambiguous and left as-is.
-  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE)
+  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);

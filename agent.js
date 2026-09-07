@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
 import { listFiles } from "./files.js";
 import { webSearch } from "./search.js";
 import {
@@ -2156,7 +2156,7 @@ const tools = [
     type: "function",
     function: {
       name: "exec_js",
-      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'. Your `js` runs as the body of an async function, so `await` works directly — e.g. `await new Promise(r => setTimeout(r, 1000))` to wait for async content to settle, or a poll loop (`while (!document.querySelector('.seat')) await new Promise(r => setTimeout(r, 200))`) to wait for something to appear — no need to burn a separate turn re-reading the page to let time pass. NEVER use this to read a credential/card field's actual content, directly or indirectly (its value, a transform of it, its length, a comparison against a guess) — see type_saved's own description for why; there is never a legitimate reason to.",
+      description: "Run JavaScript against the live page. Pass a ref (from a grep match) to scope to that element (available as `el`), or omit ref for page-level JS. Pass frame (matching a prior snapshot's frame index) to run inside an iframe instead of the main page. To type into a PLAIN field: native value setter (Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set) + dispatch 'input'/'change'. This does NOT work on a field the snapshot marks [managed] (a JS framework owns the value) — it sets the DOM but never reaches the framework, so submit still sees it empty; use type_text / click_ref for those. Your `js` runs as the body of an async function, so `await` works directly — e.g. `await new Promise(r => setTimeout(r, 1000))` to wait for async content to settle, or a poll loop (`while (!document.querySelector('.seat')) await new Promise(r => setTimeout(r, 200))`) to wait for something to appear — no need to burn a separate turn re-reading the page to let time pass. NEVER use this to read a credential/card field's actual content, directly or indirectly (its value, a transform of it, its length, a comparison against a guess) — see type_saved's own description for why; there is never a legitimate reason to.",
       parameters: {
         type: "object",
         properties: {
@@ -2171,10 +2171,39 @@ const tools = [
   {
     type: "function",
     function: {
+      name: "type_text",
+      description:
+        "Type into a field with real CDP keystrokes (clicks it to focus, then types character by " +
+        "character) — indistinguishable from a human at the browser level. Use this instead of exec_js " +
+        "for any field the snapshot marks [managed]: those are owned by a JS framework (React/Vue/etc.) " +
+        "or are custom widgets, and a synthetic value-set updates the DOM but never reaches the framework, " +
+        "so the form still treats the field as empty on submit. Also the right call for masked inputs, " +
+        "type-ahead/autocomplete, and anything that reacts per keystroke. NOT for credential/card fields — " +
+        "use type_saved for those. REPLACES the field's entire contents (it selects-all + deletes first), " +
+        "so always pass the complete final value, never a fragment to append. No length or time limit; a " +
+        "full essay answer in one call is fine.",
+      parameters: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref of the field, from a snapshot or grep match" },
+          text: { type: "string", description: "The complete text to type" },
+          pressEnter: { type: "boolean", description: "Press Enter after typing (e.g. to pick a typed-in autocomplete option)" },
+          frame: { type: "number", description: "Index into the page's iframes (0-based), matching a snapshot's frame index" },
+        },
+        required: ["ref", "text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "click_ref",
       description:
         "Click an element by its ref (from a snapshot or grep match) using a real, trusted browser click — " +
-        "not a synthetic exec_js event. Prefer this whenever you have a ref for the thing you want to click. " +
+        "not a synthetic exec_js event. Prefer this whenever you have a ref for the thing you want to click, " +
+        "and always for a [managed] choice control (radio/checkbox/switch, or an option inside a custom " +
+        "dropdown/listbox — open it with click_ref, snapshot, then click_ref the option): setting el.checked " +
+        "or el.value on those never registers with the framework. " +
         "Reach for exec_js's own click (el.click() / dispatchEvent) only as a fallback when this fails — " +
         "some widgets (custom dropdowns, drag-sensitive controls, elements needing a specific coordinate) don't " +
         "respond to a plain trusted click either, and exec_js gives you more ways to force it (scroll into view " +
@@ -2725,6 +2754,7 @@ async function dispatch(taskId, userId, name, args, depth = 0) {
   if (name === "grep") return runGrep(args);
   if (name === "search") return webSearch(args);
   if (name === "exec_js") return execJs(taskId, userId, args);
+  if (name === "type_text") return typeText(taskId, userId, args);
   if (name === "click_ref") return clickRef(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   // Gated behind the main agent's unlock_wallet now, not fired immediately — see
@@ -2828,7 +2858,8 @@ function benchReport(totalMs) {
 // being duplicated by hand in two places that would drift apart over edits.
 const BROWSER_TOOLS_BLOCK =
   "Real execution layer for when a request actually needs something done: navigate (go to a URL, waits for load), search (web results — title, url, snippet — straight back), snapshot (the page's a11y tree, almost always inline as `content`), diff (what's changed since your last snapshot — remembers automatically, no paths to pass), and exec_js (run JS against a ref or the page). `grep` appears only once a snapshot/diff genuinely comes back too large to read inline. " +
-  "Prefer navigate when you already know the URL, search when you don't. Prefer diff over a blind re-snapshot after anything that changes the page. Re-snapshot if a ref stops resolving; scope a snapshot to a selector (e.g. a dialog that just opened) instead of the whole page when you can. Batch similar exec_js reads (map/filter/join) into one call instead of one per item. ";
+  "Prefer navigate when you already know the URL, search when you don't. Prefer diff over a blind re-snapshot after anything that changes the page. Re-snapshot if a ref stops resolving; scope a snapshot to a selector (e.g. a dialog that just opened) instead of the whole page when you can. Batch similar exec_js reads (map/filter/join) into one call instead of one per item. " +
+  "Filling forms: a snapshot marks a field [managed] when a JS framework (React/Vue/etc.) or a custom widget owns its value — an exec_js value-set there updates the DOM but never reaches the framework, so it looks filled then submit rejects it as empty. Use type_text for [managed] text fields and click_ref for [managed] choice controls (radio/checkbox/switch, and options inside a custom dropdown). Plain unmarked fields are fine to set with exec_js. A `[react: …]` tag means the framework's value disagrees with the screen — your fill didn't register; redo it with type_text / click_ref and re-snapshot until the tag is gone. No [react: …] tags means everything registered. ";
 
 const VOICE_ONLY_BLOCK =
   "Ask, don't guess: call ask_user for anything you're missing rather than inventing a realistic-looking value. " +

@@ -12,7 +12,7 @@
 //                        is what
 //                        makes this multi-user: it's verified before the upgrade completes, and
 //                        everything from here on is scoped to that one userId — a different user's
-//                        socket, wallet, phone keystore, and Browserbase context are never
+//                        socket, wallet, phone keystore, and Browser Use profile are never
 //                        reachable from this connection.
 //   /stt?token=...     — a thin audio proxy to Deepgram nova-3. Exists only so DEEPGRAM_API_KEY
 //                        never has to ship inside the app bundle. Also token-gated, even though

@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
-import Browserbase from "@browserbasehq/sdk";
 import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
 import { siteMemoryForUrl } from "./memory.js";
 
@@ -18,39 +17,59 @@ const SNAPSHOT_DIR = new URL("./snapshots/", import.meta.url).pathname;
 fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const MAX_BUFFER = 1024 * 1024; // 1MB
 
-const bb = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL) ? null : new Browserbase({ apiKey: process.env.BROWSERBASE_API_KEY });
-
 // One live page per task. Keyed by taskId so concurrent tasks don't fight over the same tab.
 const pages = new Map();
 
-// --- Browserbase Context: the cloud equivalent of LOCAL_CDP_URL's chrome-profile-copy/ —
-// cookies/localStorage/IndexedDB persist across sessions tied to this one ID, so a session
-// that logged into Google once doesn't have to do it again next time. One context per userId
-// now, not one global context shared by everyone — that single shared file used to mean every
-// task, regardless of who was running it, reused the exact same browser profile: one person's
-// cookies/logins would have been directly visible to another person's session. Each user gets
-// their own context file the first time they ever need one, and there is no code path that
-// looks up or reuses another user's context id.
+// --- Browser Use Cloud profile: the cloud equivalent of LOCAL_CDP_URL's chrome-profile-copy/ —
+// cookies/localStorage/IndexedDB persist across sessions tied to one profile id, so a session
+// that logged into Google once doesn't have to do it again next time. One profile per userId,
+// not one global profile shared by everyone — otherwise every task, whoever ran it, would reuse
+// the same browser profile and one person's cookies/logins would be directly visible to
+// another's session. Each user gets their own profile file the first time they need one, and no
+// code path looks up or reuses another user's profile id.
 //
-// Created lazily, once per user, the first time a Browserbase session is actually needed for
-// them — not at import time — so LOCAL_CDP_URL-only runs (local dev) never touch the
-// Browserbase API at all, and so BROWSERBASE_API_KEY being unset doesn't break local runs.
-const BROWSERBASE_DIR = new URL("./data/browserbase/", import.meta.url).pathname;
+// Created lazily, once per user, the first time a cloud session is actually needed for them —
+// not at import time — so local-only runs (LOCAL_CDP_URL etc.) never touch the Browser Use API,
+// and an unset BROWSER_USE_API_KEY doesn't break them.
+const BROWSER_USE_API = "https://api.browser-use.com/api/v4";
+const BROWSER_USE_DIR = new URL("./data/browser-use/", import.meta.url).pathname;
 
 function safeUserId(userId) {
-  if (!userId) throw new Error("userId is required to resolve a Browserbase context.");
+  if (!userId) throw new Error("userId is required to resolve a Browser Use profile.");
   return String(userId).replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-async function getOrCreateContextId(userId) {
-  const contextPath = `${BROWSERBASE_DIR}${safeUserId(userId)}.json`;
-  if (fs.existsSync(contextPath)) {
-    return JSON.parse(fs.readFileSync(contextPath, "utf8")).id;
+async function buFetch(pathname, init = {}) {
+  const key = process.env.BROWSER_USE_API_KEY;
+  if (!key) throw new Error("BROWSER_USE_API_KEY is not set — needed for a cloud browser session.");
+  const res = await fetch(`${BROWSER_USE_API}${pathname}`, {
+    ...init,
+    headers: { "X-Browser-Use-API-Key": key, "Content-Type": "application/json", ...(init.headers || {}) },
+  });
+  if (!res.ok) throw new Error(`Browser Use API ${init.method || "GET"} ${pathname} -> ${res.status}: ${await res.text()}`);
+  return res.status === 204 ? null : res.json();
+}
+
+async function getOrCreateProfileId(userId) {
+  const profilePath = `${BROWSER_USE_DIR}${safeUserId(userId)}.json`;
+  if (fs.existsSync(profilePath)) {
+    return JSON.parse(fs.readFileSync(profilePath, "utf8")).id;
   }
-  const context = await bb.contexts.create({ projectId: process.env.BROWSERBASE_PROJECT_ID });
-  fs.mkdirSync(BROWSERBASE_DIR, { recursive: true });
-  fs.writeFileSync(contextPath, JSON.stringify({ id: context.id, createdAt: new Date().toISOString() }, null, 2));
-  return context.id;
+  const profile = await buFetch("/profiles", {
+    method: "POST",
+    body: JSON.stringify({ name: `browser-agent:${safeUserId(userId)}` }),
+  });
+  fs.mkdirSync(BROWSER_USE_DIR, { recursive: true });
+  fs.writeFileSync(profilePath, JSON.stringify({ id: profile.id, createdAt: new Date().toISOString() }, null, 2));
+  return profile.id;
+}
+
+// Closing CDP does NOT stop the browser on Browser Use's side (their docs are explicit), and
+// the stop call is also what flushes state back into the profile — same role Browserbase's
+// REQUEST_RELEASE played. Best-effort; a failed stop just means the session lapses at its
+// timeout instead.
+async function stopBrowserUseSession(id) {
+  await buFetch(`/browsers/${id}`, { method: "PATCH", body: JSON.stringify({ action: "stop" }) }).catch(() => {});
 }
 
 // The actual plaintext values typed via typeSecret this task — this, not ref-tracking, is what
@@ -203,9 +222,9 @@ function trackPage(taskId, userId, page, parent) {
   // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
   // per tracked page — including OAuth/portal popups — so a download triggered from a popup
   // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
-  // error, since nothing asked for it synchronously. Over a CDP-connected browser (Browserbase)
-  // `saveAs` streams the bytes back over the wire rather than reading a local path — slower for
-  // a big file but works the same.
+  // error, since nothing asked for it synchronously. Over a CDP-connected browser (a cloud
+  // session) `saveAs` streams the bytes back over the wire rather than reading a local path —
+  // slower for a big file but works the same.
   page.on("download", async (download) => {
     try {
       const name = sanitizeDownloadName(download.suggestedFilename());
@@ -230,8 +249,8 @@ function trackPage(taskId, userId, page, parent) {
 // (which silently no-ops for a launchPersistentContext-based browser: those have no separate
 // Browser object at all, browser() returns null, so nothing was ever actually shutting down the
 // per-task Chrome process this way). Each branch knows exactly how it needs to be torn down —
-// this is that, kept per-task rather than guessed generically at close time. The Browserbase
-// branch's cleanup also does the REQUEST_RELEASE flush that used to live inline in closePage.
+// this is that, kept per-task rather than guessed generically at close time. The Browser Use
+// Cloud branch's cleanup also stops the cloud session (the profile-flush step).
 const cleanups = new Map();
 
 // Downloads captured this task, in order — surfaced by agent.js's list_files result so a turn
@@ -277,11 +296,11 @@ async function resolvePage(taskId, userId) {
   //    connects to, to capture the state option 1 then reuses. Every task sharing this one
   //    browser process, so it's NOT a good choice for testing real concurrency, only for driving
   //    one specific already-open, already-logged-in browser directly.
-  // 3. Otherwise -> a fresh Browserbase session against this user's own persistent Context (see
-  //    getOrCreateContextId) — persist: true makes it durable past this one session.
+  // 3. Otherwise -> a fresh Browser Use Cloud session against this user's own persistent profile
+  //    (see getOrCreateProfileId) — cookies/localStorage carry across sessions on that profile.
   //
   // Local paths are inherently single-user (this machine's own Chrome/profile), so userId isn't
-  // used by either of them — it only matters for picking which Browserbase Context to attach to.
+  // used by either of them — it only matters for picking which cloud profile to attach to.
   let context;
   if (process.env.LOCAL_STORAGE_STATE_FILE) {
     // executablePath: the real, installed Google Chrome — not Playwright's own bundled test
@@ -324,7 +343,7 @@ async function resolvePage(taskId, userId) {
     // Our own cloud-browser box (see cloud-browser/): one long-lived headful Chrome in a
     // container, its DevTools port fronted by a token-checked proxy, profile dir on a persistent
     // volume so cookies/localStorage/IndexedDB survive restarts — the self-hosted equivalent of
-    // the Browserbase persistent Context below. Same attach-only shape as LOCAL_CDP_URL: connect,
+    // the Browser Use Cloud profile below. Same attach-only shape as LOCAL_CDP_URL: connect,
     // reuse the one persistent context, open a fresh tab. REMOTE_CDP_TOKEN rides in the
     // Authorization header (Playwright sends it on both the /json/version probe and the websocket
     // upgrade) rather than the URL, so it can't land in a log line the way a query param would.
@@ -338,28 +357,39 @@ async function resolvePage(taskId, userId) {
     context = browser.contexts()[0];
     cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
   } else {
-    const session = await bb.sessions.create({
-      projectId: process.env.BROWSERBASE_PROJECT_ID,
-      browserSettings: { context: { id: await getOrCreateContextId(userId), persist: true } },
-      timeout: Number(process.env.BROWSERBASE_SESSION_TIMEOUT || 300), // seconds; defaults to 5 min
+    // Browser Use Cloud: a fresh session against this user's persistent profile. `timeout` is in
+    // minutes and the API caps it at 240 (4h) — we ask for the max rather than a short leash, so
+    // that the agent's own tab lifecycle (trackPage/closePage below), not a server idle timer,
+    // is what ends a session. A task still going at the 4h ceiling loses the session; a later
+    // run reconnects with the same profileId and its cookies/logins are still there.
+    const profileId = await getOrCreateProfileId(userId);
+    const session = await buFetch("/browsers", {
+      method: "POST",
+      body: JSON.stringify({
+        profileId,
+        proxyCountryCode: process.env.BROWSER_USE_PROXY_COUNTRY || "us",
+        timeout: 240,
+      }),
     });
+    // session.cdpUrl is a bearer credential — the per-session <uuid>.cdp.browser-use.com
+    // subdomain is the only thing guarding it — so it's used once, inline, here, and never
+    // logged, persisted, or returned to the model.
     let browser;
     try {
-      browser = await chromium.connectOverCDP(session.connectUrl);
+      browser = await chromium.connectOverCDP(session.cdpUrl);
       context = browser.contexts()[0];
     } catch (e) {
-      // Same leak shape as the local path above, remote instead of local: the session already
-      // exists on Browserbase's side the moment sessions.create() returns, even though connecting
-      // to it just failed here — without this it's never released, just left running until
-      // Browserbase's own idle timeout closes it.
-      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      // The session already exists on Browser Use's side the moment /browsers returns, even
+      // though connecting to it just failed here — stop it explicitly or it runs (and bills)
+      // until its timeout.
+      await stopBrowserUseSession(session.id);
       throw e;
     }
     cleanups.set(taskId, async () => {
-      // Request a clean release before disconnecting, not just a raw CDP disconnect — this is
-      // what actually flushes cookies/localStorage back into the persistent Context, rather than
-      // leaving that to whatever Browserbase's own idle-timeout cleanup happens to do.
-      await bb.sessions.update(session.id, { status: "REQUEST_RELEASE", projectId: process.env.BROWSERBASE_PROJECT_ID }).catch(() => {});
+      // Stop before disconnecting, not just a raw CDP close — that's what flushes
+      // cookies/localStorage back into the persistent profile, and closing CDP alone leaves the
+      // cloud browser running.
+      await stopBrowserUseSession(session.id);
       await browser.close().catch(() => {});
     });
   }
@@ -368,8 +398,8 @@ async function resolvePage(taskId, userId) {
   // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
   // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
   // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
-  // blank page anyway, so opening a new one is harmless there too. Browserbase sessions start from
-  // a single blank page already, so pages()[0] there is unambiguous and left as-is.
+  // blank page anyway, so opening a new one is harmless there too. Browser Use Cloud sessions
+  // start from a single blank page already, so pages()[0] there is unambiguous and left as-is.
   const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
@@ -394,10 +424,10 @@ export async function closePage(taskId) {
   // thing that removes the tab — the cleanup below just disconnects Playwright from the shared
   // real browser, which used to leave every task's (and every spawn_tabs child's) tab sitting
   // open forever. Harmless on the other paths: the launched-Chrome cleanup closes the whole
-  // context/process anyway, and Browserbase gets released right after.
+  // context/process anyway, and the cloud session gets stopped right after.
   await page?.close().catch(() => {});
-  // Each browser path registered its own teardown closure in resolvePage (the Browserbase one
-  // does the REQUEST_RELEASE flush before disconnecting; the launched-Chrome ones close the
+  // Each browser path registered its own teardown closure in resolvePage (the Browser Use Cloud
+  // one stops the session before disconnecting; the launched-Chrome ones close the
   // context + process). Run it exactly once.
   const cleanup = cleanups.get(taskId);
   cleanups.delete(taskId);
@@ -1111,10 +1141,10 @@ export async function fileUpload(taskId, userId, { ref, name, selector, frame, t
 //   - cwd is the user's workspace; nothing else is passed as a relative anchor.
 //   - the child env is rebuilt from scratch — only PATH/LANG/LC_ALL survive from the parent,
 //     plus HOME and TMPDIR pointed back inside the workspace. WALLET_MASTER_KEY, every *_API_KEY,
-//     SESSION_SECRET, the Browserbase creds — none of it is visible to the child.
+//     SESSION_SECRET, the Browser Use API key — none of it is visible to the child.
 //   - on macOS the whole thing runs under `sandbox-exec` with a profile that denies reading file
 //     *contents* and all writes under the user's home directory EXCEPT the workspace subtree
-//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browserbase/,
+//     (last-match-wins in SBPL). That blocks the bytes of .env, data/wallet/, data/browser-use/,
 //     the source tree, ~/.ssh, ~/.aws — while leaving /usr, /System, /opt/homebrew etc. readable
 //     so python/node/java actually run. Network is allowed (pip needs it).
 //   - the deny is `file-read-data`, NOT `file-read*`: path metadata / `realpath()` stays allowed

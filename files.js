@@ -11,7 +11,7 @@
 // `userId` first and there is no code path that resolves one user's workspace from another
 // user's request. At rest this is just local disk — Railway's filesystem is ephemeral per
 // deploy, so this is the single-machine version of the feature, exactly the same known gap
-// wallet.js and the Browserbase per-user context carry. The three functions that actually
+// wallet.js and the Browser Use Cloud per-user profile carry. The three functions that actually
 // touch bytes (`workspaceDir`, `getFilePath`, `registerFile` + the fs calls in listFiles) are
 // the whole surface a later S3/R2 backend has to reimplement — nothing above them knows or
 // cares where the bytes live.
@@ -22,7 +22,7 @@ import path from "node:path";
 const FILES_ROOT = path.join(process.cwd(), "data", "files");
 
 // userId (e.g. "google:1234567890") isn't filesystem-safe as-is — same sanitizer as wallet.js
-// and tools.js's Browserbase context. Only affects the directory name; nothing security-
+// and tools.js's Browser Use Cloud profile. Only affects the directory name; nothing security-
 // relevant is keyed off it.
 function safeUserId(userId) {
   if (!userId) throw new Error("userId is required for every file-workspace operation.");

@@ -50,7 +50,7 @@ const CARD_FIELDS = {
 // in a task stayed in memory for however long the REST of the task took, possibly many more
 // turns/minutes, not just the few seconds actually needed to fill six fields. This doesn't
 // eliminate the exposure (something has to hold the value locally to issue the CDP keystroke
-// commands at all — that's unavoidable given this process is the one driving Browserbase), it
+// commands at all — that's unavoidable given this process is the one driving the cloud browser), it
 // bounds it to a fixed, short worst case regardless of what else the task does afterward. A
 // card form that legitimately needs fields filled in more than one type_saved call across
 // screens still works fine within the window; past it, type_saved just errors same as "no card
@@ -743,7 +743,7 @@ function spawnTask(userId, taskId, prompt) {
 // A child is just another runTask with its own fresh taskId at depth+1. tools.js already keys the
 // live Page (and every per-task map: snapshots, sensitive refs, cleanups, ...) by taskId, so a
 // distinct taskId is a distinct tab with zero extra plumbing — N children = N real concurrent
-// browsers (own Chrome each under LOCAL_STORAGE_STATE_FILE; own Browserbase session otherwise).
+// browsers (own Chrome each under LOCAL_STORAGE_STATE_FILE; own Browser Use Cloud session otherwise).
 // activeCard/activeIdentity/taskInboxes/pendingItems are all taskId-keyed too, so children don't
 // step on each other or on the parent.
 //
@@ -2832,7 +2832,7 @@ function benchReport(totalMs) {
   console.log(`other/loop overhead: ${(other / 1000).toFixed(1)}s (${pct(other)})`);
 }
 
-// `userId` scopes every wallet/phone/Browserbase-context lookup this task ever makes — see
+// `userId` scopes every wallet/phone/Browser-Use-profile lookup this task ever makes — see
 // wallet.js/phone.js/tools.js. taskId (below) is still what scopes in-memory task state
 // (activeCard/activeIdentity, tools.js's pages/sensitiveValues/etc.) — the two ids answer
 // different questions ("which person" vs. "which single run of the agent loop") and both are
@@ -3227,7 +3227,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   runTask(devUserId, prompt).then((final) => {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
-    console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${process.env.LOCAL_CDP_URL ? "local" : "browserbase"})`);
+    const browserMode = process.env.LOCAL_STORAGE_STATE_FILE ? "local-disposable"
+    : process.env.LOCAL_CDP_URL ? "local-cdp"
+    : process.env.REMOTE_CDP_URL ? "self-hosted-cloud"
+    : "browser-use-cloud";
+  console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${browserMode})`);
     done(0);
   }).catch((e) => {
     console.error("\n--- error ---\n", e);

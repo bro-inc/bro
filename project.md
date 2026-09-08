@@ -243,7 +243,7 @@ by a 60s TTL (`setActiveCard`/`clearActiveCard`) regardless of what the rest of 
 afterward — the residual exposure window that remains (something has to hold plaintext
 locally to drive keystrokes at all) is structural, not a bug; a phone-controlled proxy
 driving the CDP session directly for just the typing step would eliminate it entirely, not
-built. The `connectUrl`/CDP channel to the browser (Browserbase in production) is `wss://`
+built. The `cdpUrl`/CDP channel to the browser (Browser Use Cloud in production) is `wss://`
 end to end and never logged/persisted; trusting the hosting infrastructure not to observe
 DOM/keystroke data inside its own sessions is an inherent vendor-trust decision either way.
 
@@ -328,13 +328,19 @@ Four paths, tried in this order:
   `LOCAL_CDP_URL` but remote and authenticated; the token rides in the `Authorization`
   header, never the URL. One container = one browser = one shared context: concurrent tasks
   are separate tabs in it, not isolated sessions. The self-hosted equivalent of the
-  Browserbase Context, on a box you can shell into; flat ~$5–10/mo instead of per-session
+  Browser Use profile, on a box you can shell into; flat ~$5–10/mo instead of per-session
   metering, at the cost of no CAPTCHA/proxy/stealth infra and no real fan-out.
-- **Browserbase** (production/cloud) — every session runs against one persistent Browserbase
-  Context (`getOrCreateContextId`, cached to `data/browserbase/context.json`), so
-  cookies/localStorage carry over between runs instead of starting cold. `closePage`
-  requests a clean release (`REQUEST_RELEASE`) before disconnecting so state actually
-  flushes into the Context.
+- **Browser Use Cloud** (production/cloud, the default when no other path is set) — every
+  session is a fresh cloud browser (`POST /api/v4/browsers`) bound to this user's persistent
+  profile (`getOrCreateProfileId`, cached to `data/browser-use/<userId>.json`), so
+  cookies/localStorage carry over between runs. `cdpUrl` (a per-session `<uuid>.cdp.browser-use.com`
+  subdomain — itself the only credential, so used once inline and never logged) feeds
+  `chromium.connectOverCDP`. Sessions are created with `timeout: 240` (minutes — the API's
+  4h max) rather than a short leash, so the agent's own tab lifecycle, not a server idle
+  timer, ends a session; a task still running at 4h loses it and a later run reconnects to
+  the same profile. `closePage` `PATCH`es `{action:"stop"}` before disconnecting — closing
+  CDP alone does not stop the cloud browser, and the stop is what flushes state into the
+  profile. `BROWSER_USE_PROXY_COUNTRY` (default `us`) picks the egress country.
 
 For any local path, every task always opens a fresh, dedicated tab (`context.newPage()`),
 never `context.pages()[0]` — a real, already-busy profile can have unrelated tabs open, and
@@ -424,7 +430,7 @@ on a slower ARM target).
 ## Config
 `.env` (gitignored) needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY`
 (`MODEL_PROVIDER=grok`), `WALLET_MASTER_KEY` (any long random string), and either
-`BROWSERBASE_API_KEY`+`BROWSERBASE_PROJECT_ID` or a local browser path (see above). Optional:
+`BROWSER_USE_API_KEY` (cloud browser, the default) or a local browser path (see above). Optional:
 `EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev),
 `REMOTE_CDP_URL`+`REMOTE_CDP_TOKEN` (self-hosted cloud browser, `cloud-browser/`), `PORT`/
 `UI_BRIDGE_PORT` (server listen port — `PORT` wins, it's the PaaS convention), `ALLOW_DEV_LOGIN=1`

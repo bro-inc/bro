@@ -4,7 +4,7 @@ snapshots/*.txt
 chrome-profile-copy/
 *.log
 data/wallet/
-data/browserbase/
+data/browser-use/
 data/phone-keystore/
 data/files/
 data/local-storage-state.json

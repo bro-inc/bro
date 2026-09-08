@@ -584,9 +584,11 @@ function sendChatMessage(text) {
 // The chat transcript (#chatScroll) is ALWAYS populated — every dispatched voice segment
 // ('userText') and every reply ('agentText') — and persisted, so it's the full scrollable
 // history whenever text mode is on, regardless of how a turn happened.
-let textMode = false;
-let handsOff = true;
-try { textMode = localStorage.getItem('bro-text-mode') === '1'; } catch {}
+// Defaults: text mode on (replies as chat bubbles), hands-off off (mic not always-live).
+// An explicit choice saved in localStorage still wins for both.
+let textMode = true;
+let handsOff = false;
+try { const t = localStorage.getItem('bro-text-mode'); if (t !== null) textMode = t === '1'; } catch {}
 try { const h = localStorage.getItem('bro-hands-off'); if (h !== null) handsOff = h === '1'; } catch {}
 
 function applyTextMode(on, { persist = true } = {}) {

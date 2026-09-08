@@ -154,19 +154,20 @@ class BroBackgroundService : Service() {
   // Two independent switches, both set from JS (BroBackground.setTextMode / setHandsOff), both
   // remembered in localStorage and re-asserted on launch:
   //
-  //  textMode  — OUTPUT. When on, speak() renders the reply as a chat message in the app instead
-  //              of speaking it. Doesn't touch the mic. Default off.
-  //  handsOff  — INPUT. When on (the default), the mic is live: voice is transcribed and dispatched,
-  //              and replies are spoken even with the app backgrounded (earbuds). When off, the
+  //  textMode  — OUTPUT. When on (the default), speak() renders the reply as a chat message in the
+  //              app instead of speaking it. Doesn't touch the mic.
+  //  handsOff  — INPUT. When on, the mic is live: voice is transcribed and dispatched, and replies
+  //              are spoken even with the app backgrounded (earbuds). When off (the default), the
   //              mic path is fully inert (handleSttMessage returns early, no real audio to
   //              Deepgram) and nothing is spoken while the app isn't foregrounded — for when it's
   //              mis-hearing someone else, or the phone's out of range. Typing still works either way.
   //
   // Either way, speak() ALWAYS mirrors the line to the app's transcript, and every dispatched
   // voice segment is mirrored as a 'userText' event — so the in-app chat log is the full history
-  // (voice + typed), scrollable whenever text mode is on.
-  @Volatile private var textMode = false
-  @Volatile private var handsOff = true
+  // (voice + typed), scrollable whenever text mode is on. JS re-asserts both on launch, so these
+  // native defaults only govern the sliver of time before the web layer connects.
+  @Volatile private var textMode = true
+  @Volatile private var handsOff = false
   fun setTextMode(on: Boolean) {
     textMode = on
     remoteLog("textMode = $on")

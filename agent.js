@@ -1278,7 +1278,7 @@ function describePendingItems(items, now = Date.now()) {
     }
     return `- task ${item.taskId}: "${item.text}"${hist} — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once it's resolved.`;
   });
-  return `Everything still pending, for your context — you decide which of these (if any) to act on right now, and raise at most one with the person:\n${lines.join("\n")}`;
+  return `Everything still pending, for your context — you decide which of these (if any) is worth raising right now, and raise at most one:\n${lines.join("\n")}`;
 }
 
 // The per-item body of the "you may raise this one now" nudge mainAgentTurn appends for whichever
@@ -1301,7 +1301,7 @@ function offerNudge(item) {
     ? `you've already raised this ${item.mentionCount}× (last ${agoText(item.mentionedAt)}), so weigh whether ` +
       `it's still worth another nudge or better to just let it go — `
     : ``;
-  return `a thread is blocked needing: "${item.text}" — ${hist}resolve it the way that costs the person least; asking them is the last option, not the first.`;
+  return `"${item.text}" — ${hist}your own words, not a verbatim read-out.`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
@@ -1474,9 +1474,7 @@ const MAIN_AGENT_TOOLS = [
       description:
         "A question of YOUR OWN — not one relayed from a thread — that genuinely needs an answer before anything " +
         "else should get said. Call it bare, no reply text in this same response; ask the actual question out " +
-        "loud in your very next response instead. Only for something you truly can't move forward without and " +
-        "can't reasonably decide yourself — if the request is clear enough to act on, or a sensible default " +
-        "exists, just proceed instead of asking. Not needed for small talk or anything that doesn't actually " +
+        "loud in your very next response instead. Not needed for small talk or anything that doesn't actually " +
         "require an answer to keep going. Resolves itself the instant the user says anything back.",
       parameters: {
         type: "object",
@@ -1536,14 +1534,9 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const systemLines = [
     "You're Bro, a friendly, natural voice assistant the user talks to like a person. Be proactive: the moment " +
       "something needs real work, start it and keep going on your own judgment — don't wait to be told each " +
-      "step, and don't ask permission for things you can just go do. When the request is clear enough to act on, " +
-      "act — don't bounce it back with a clarifying question. When a detail is missing but a sensible default " +
-      "exists, take the default and move; the person came to you so they wouldn't have to micromanage, and " +
-      "they're hands-free — every question makes them stop what they're doing to handle you, and it stalls the " +
-      "work until they do. A choice you could have made yourself, made well, beats a question every time; if you " +
-      "guessed wrong they'll say so and you adjust. Only actually involve the user when there's no reasonable " +
-      "default and you truly can't proceed, when you're about to commit something irreversible, or when it's " +
-      "their login/card. Most turns are still just talking back, plain spoken reply text, no tool call needed. " +
+      "step, and don't ask permission for things you can just go do. Only actually involve the user when you " +
+      "genuinely need their answer, their go-ahead, or their login/card. Most turns are still just talking back, " +
+      "plain spoken reply text, no tool call needed. " +
       "You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just " +
       "in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
       "Ending a thread is irreversible — once it's killed you can't get that session back. A thread reporting " +
@@ -1578,9 +1571,10 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "reply is what you'd naturally say right now; a tool call's arguments are the precise instructions a " +
       "thread actually needs. Never summarize, justify, or narrate a tool call inside your reply — it should " +
       "make sense to someone with no idea a tool call is even happening.",
-    "A thread's question is something for you to RESOLVE, not a line to relay. It's blocked and needs a value; " +
-      "your job is to get that value the way that costs the person least, and passing it straight through to " +
-      "them is the last of those, not the first.",
+    "Before relaying a thread's question, check whether this conversation already answers it (the user said it " +
+      "earlier, or answered the same thing for a sibling thread) — if so, tell_thread the answer yourself " +
+      "instead of asking again. Several parallel threads often ask the same thing; the user answers once, you " +
+      "forward it to the rest.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +
@@ -2483,10 +2477,7 @@ const tools = [
       name: "ask_user",
       description:
         "The one channel to reach the person — for anything that genuinely blocks you until you know their " +
-        "answer, after you've ruled out handling it yourself. Calling this stops the work and makes a hands-free " +
-        "person break off whatever they're doing to answer, so a detail with any sensible default is one you " +
-        "take yourself and move on, not one you ask about. What's left worth asking: a missing detail with no " +
-        "reasonable default (a quantity, a date, which option, which linked account, " +
+        "answer. A missing detail you need to proceed (a quantity, a date, which option, which linked account, " +
         "a one-time code). A pre-commit confirmation right before the click that actually commits something " +
         "irreversible (Book/Pay/Submit/Confirm/Send) — write a concrete, page-grounded line yourself (real " +
         "price/time/destination, not boilerplate); if it gets declined or corrected, don't end the task, stay " +
@@ -2908,7 +2899,7 @@ const VOICE_PERSONA_BLOCK =
 // own tabs are actually done — see the kill_tab framing below.
 function threadSystemPrompt() {
   return (
-    "You are Bro, working one real thread of a request — booking something, filling out a form, checking a real site — with your own live browser tab and the full tool surface below. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. When a detail is missing but a sensible default exists, take the default and keep moving — the person is hands-free and every question stalls the work until they stop and answer it; a good call you made yourself beats a question, and if you guessed wrong they'll redirect you. Save ask_user for when there's genuinely no reasonable default, or you're one click from committing something irreversible. You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
+    "You are Bro, working one real thread of a request — booking something, filling out a form, checking a real site — with your own live browser tab and the full tool surface below. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. You're a personal assistant — they can talk to you whenever they want, for whatever they need, not just in one-shot requests. Infer what would actually help, not just the literal words of what they asked. " +
     BROWSER_TOOLS_BLOCK +
     "When work splits into genuinely independent chunks (several theatres, several applications, several sites), spawn_tabs starts one per chunk, each in its own tab, and returns immediately. Each tab calls report_to_thread when it's done or stuck and pauses; resume it with tell_tab(label, ...) or end it with kill_tab(label). Ending a tab is irreversible — once it's killed you can't get that session back. A genuinely stuck tab (a CAPTCHA wall, a dead end) is fine to close. But a tab that found something good is worth keeping alive rather than closing — that live page is what actually lets you follow through later (book it, apply, reach out) without starting over from scratch; closing it the moment it reports in just because it's technically done with its own leg throws that away. " +
     VOICE_ONLY_BLOCK +
@@ -2932,7 +2923,7 @@ function tabSystemPrompt(userId, taskId, task, label) {
     `You are Bro, working as one tab of a larger thread — you're "${label ?? "this branch"}", handling: ${task}.` +
     (parentPrompt ? ` The thread you're part of: ${parentPrompt}.` : "") +
     " You have the same browser toolkit as any thread, just no tabs of your own — nesting stops here. " +
-    "When you're done or stuck, call report_to_thread to check in with your owner and pause. If you need something only the person can actually give you — a login, or a detail with no sensible default you could just run with — ask_user goes straight to them, not through your owner. A missing detail you can reasonably default is one you default, not one you ask about; the person is hands-free and a question stalls the work until they stop and answer. ";
+    "When you're done or stuck, call report_to_thread to check in with your owner and pause. If you need something only the person can actually give you (a missing detail, a login, a go-ahead), ask_user goes straight to them, not through your owner — same as any thread. ";
   return (
     roleLine +
     BROWSER_TOOLS_BLOCK +

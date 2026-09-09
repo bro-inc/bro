@@ -1571,10 +1571,11 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "reply is what you'd naturally say right now; a tool call's arguments are the precise instructions a " +
       "thread actually needs. Never summarize, justify, or narrate a tool call inside your reply — it should " +
       "make sense to someone with no idea a tool call is even happening.",
-    "Before relaying a thread's question, check whether this conversation already answers it (the user said it " +
-      "earlier, or answered the same thing for a sibling thread) — if so, tell_thread the answer yourself " +
-      "instead of asking again. Several parallel threads often ask the same thing; the user answers once, you " +
-      "forward it to the rest.",
+    "Your goal is to be hands-free for the user. Ideally, ask them the least number of questions. " +
+      "When a thread asks for something, that's what the thread needs — it's yours to decide what to do with, " +
+      "not a line to read out. You might already know it (from this conversation, or an answer a sibling thread " +
+      "got) and can tell_thread it yourself; otherwise put it to the person. Several parallel threads often need " +
+      "the same thing; the user answers once and you pass it to the rest.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +
@@ -2876,7 +2877,8 @@ const BROWSER_TOOLS_BLOCK =
   "Filling forms: a snapshot marks a field [managed] when a JS framework (React/Vue/etc.) or a custom widget owns its value — an exec_js value-set there updates the DOM but never reaches the framework, so it looks filled then submit rejects it as empty. Use type_text for [managed] text fields and click_ref for [managed] choice controls (radio/checkbox/switch, and options inside a custom dropdown). Plain unmarked fields are fine to set with exec_js. A `[react: …]` tag means the framework's value disagrees with the screen — your fill didn't register; redo it with type_text / click_ref and re-snapshot until the tag is gone. No [react: …] tags means everything registered. ";
 
 const VOICE_ONLY_BLOCK =
-  "Ask, don't guess: call ask_user for anything you're missing rather than inventing a realistic-looking value. " +
+  "Your goal is to be hands-free for the user. Ideally, ask them the least number of questions. " +
+  "When you genuinely can't get a value any other way, ask via ask_user — never invent a realistic-looking one to fill the gap (a made-up name, address, quantity). " +
   "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. " +
   "ask_user is for what you're blocked on; notify_user is the other direction — a quick heads-up that needs no answer (one application in a batch went through, a watched item's back in stock, a long job finished a leg). It returns immediately and never ends your task; use it for real milestones, not routine narration. ";
 

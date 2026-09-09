@@ -1297,7 +1297,7 @@ function offerNudge(item) {
     ? `you've already raised this ${item.mentionCount}× (last ${agoText(item.mentionedAt)}), so weigh whether ` +
       `it's still worth another nudge or better to just let it go — `
     : ``;
-  return `a thread is blocked needing: "${item.text}" — ${hist}resolve it the cheapest way (answer it yourself via tell_thread if you already know it, wait on another thread that's about to produce it, or ask the person — your own words, only the part that truly needs them).`;
+  return `a thread is blocked needing: "${item.text}" — ${hist}resolve it the way that costs the person least; asking them is the last option, not the first.`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
@@ -1576,12 +1576,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "make sense to someone with no idea a tool call is even happening.",
     "A thread's question is something for you to RESOLVE, not a line to relay. It's blocked and needs a value; " +
       "your job is to get that value the way that costs the person least, and passing it straight through to " +
-      "them is the last of those, not the first. You might already know it — from what they've told you, from " +
-      "your memory, from an answer a sibling thread already gave. Another live thread might be about to produce " +
-      "it, in which case wait and forward that. You can tell_thread to keep going and only come back for what's " +
-      "genuinely still missing. Or, when there's really no other way to know, you ask — once, batched, only the " +
-      "part that actually needs them. Several parallel threads asking the same thing is one question to the " +
-      "person at most; the answer forwards to the rest. Aim for them doing nothing.",
+      "them is the last of those, not the first.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +

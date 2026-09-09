@@ -24,12 +24,18 @@ set -e
 cd "$(dirname "$0")"
 
 MODE=""
-case "$1" in
-  --cdp)   MODE=cdp;   shift ;;
-  --cloud) MODE=cloud; shift ;;
-  --state) MODE=state; shift ;;
-esac
+QUIET=1   # keep the per-turn log firehose in diag.log/tasks.log, not the terminal
+while :; do
+  case "$1" in
+    --cdp)     MODE=cdp;   shift ;;
+    --cloud)   MODE=cloud; shift ;;
+    --state)   MODE=state; shift ;;
+    --verbose) QUIET=0;    shift ;;
+    *) break ;;
+  esac
+done
 [ -n "$MODE" ] || MODE="${BROWSER:-auto}"
+[ "$QUIET" = 1 ] && export SCRATCH_QUIET=1
 
 TEST_USER="${DEV_USER_ID:-scratch-test}"
 WS="data/files/$TEST_USER"
@@ -73,4 +79,4 @@ esac
 [ -n "$1" ] || { echo; echo "✗ give the agent something to do:  ./test-scratch.sh --cdp \"go apply to ...\""; exit 1; }
 echo
 
-DEV_USER_ID="$TEST_USER" exec node --env-file=.env agent.js "$@"
+DEV_USER_ID="$TEST_USER" exec node --no-deprecation --env-file=.env agent.js "$@"

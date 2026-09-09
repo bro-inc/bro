@@ -2734,11 +2734,16 @@ const TAB_ONLY = new Set(["report_to_thread"]);
 const toolsTop = tools.filter((t) => !TAB_ONLY.has(t.function.name));
 const toolsTopWithoutGrep = toolsWithoutGrep.filter((t) => !TAB_ONLY.has(t.function.name));
 
+// SCRATCH_QUIET=1 (set by test-scratch.sh) keeps the per-turn log firehose out of the terminal
+// so the CLI resolver's "❓ QUESTION" prompt isn't buried — the lines still go to the file sinks
+// (diag.log / tasks.log), which the CLI entrypoint wires up when this is set.
+const QUIET_CONSOLE = process.env.SCRATCH_QUIET === "1";
+
 function log(event, data, { maxLen = 500 } = {}) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
   const full = `[${ts}] ${event}: ${line.slice(0, maxLen)}`;
-  console.log(full);
+  if (!QUIET_CONSOLE) console.log(full);
   logSink?.(`[agent] ${full}`);
 }
 
@@ -2750,7 +2755,7 @@ function taskLog(taskId, event, data, { maxLen = 500 } = {}) {
   const ts = new Date().toISOString().split("T")[1].slice(0, 8);
   const line = typeof data === "string" ? data : JSON.stringify(data);
   const full = `[${ts}] [${taskId}] ${event}: ${line.slice(0, maxLen)}`;
-  console.log(`[task] ${full}`);
+  if (!QUIET_CONSOLE) console.log(`[task] ${full}`);
   taskLogSink?.(`[task] ${full}`);
 }
 
@@ -3234,6 +3239,15 @@ function startCliResolver(userId) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const prompt = process.argv.slice(2).join(" ") || "Go to example.com and tell me the page title.";
   const devUserId = process.env.DEV_USER_ID || "local-dev";
+  // SCRATCH_QUIET keeps the log firehose off the terminal (so the "❓ QUESTION" prompt is
+  // readable) but still writes it to diag.log / tasks.log for after-the-fact inspection —
+  // the same sinks server.js installs.
+  if (QUIET_CONSOLE) {
+    const { appendFile } = await import("node:fs/promises");
+    setLogSink((l) => void appendFile("diag.log", l + "\n").catch(() => {}));
+    setTaskLogSink((l) => void appendFile("tasks.log", l + "\n").catch(() => {}));
+    console.log("(logs → diag.log / tasks.log; answer questions at the > prompt)");
+  }
   const startedAt = Date.now();
   const stopResolver = startCliResolver(devUserId);
   const done = (code) => { stopResolver?.(); process.exit(code); };

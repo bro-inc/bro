@@ -1577,6 +1577,9 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     "A thread's question is something for you to RESOLVE, not a line to relay. It's blocked and needs a value; " +
       "your job is to get that value the way that costs the person least, and passing it straight through to " +
       "them is the last of those, not the first.",
+    "When several things are missing at once, check whether one of them — a document, a page, a login, one key " +
+      "detail — would answer most of the others; if so, chase only that first and see what's genuinely still " +
+      "open before asking anything. Your goal is the fewest questions to the person, ideally none.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +
@@ -2877,6 +2880,9 @@ const BROWSER_TOOLS_BLOCK =
 
 const VOICE_ONLY_BLOCK =
   "Ask, don't guess: call ask_user for anything you're missing rather than inventing a realistic-looking value. " +
+  "When several things are missing and one of them — a résumé, a file, a page, a login — would answer most of the " +
+  "rest, get that one first and re-check what's actually still open before asking anything else. The goal is the " +
+  "fewest questions to the person, ideally none. " +
   "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. " +
   "ask_user is for what you're blocked on; notify_user is the other direction — a quick heads-up that needs no answer (one application in a batch went through, a watched item's back in stock, a long job finished a leg). It returns immediately and never ends your task; use it for real milestones, not routine narration. ";
 

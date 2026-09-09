@@ -1573,9 +1573,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "make sense to someone with no idea a tool call is even happening.",
     "Your goal is to be hands-free for the user. Ideally, ask them the least number of questions. " +
       "When a thread asks for something, that's what the thread needs — it's yours to decide what to do with, " +
-      "not a line to read out. You might already know it (from this conversation, or an answer a sibling thread " +
-      "got) and can tell_thread it yourself; otherwise put it to the person. Several parallel threads often need " +
-      "the same thing; the user answers once and you pass it to the rest.",
+      "not a line to read out.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +

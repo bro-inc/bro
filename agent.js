@@ -1274,7 +1274,7 @@ function describePendingItems(items, now = Date.now()) {
     }
     return `- task ${item.taskId}: "${item.text}"${hist} — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once it's resolved.`;
   });
-  return `Everything still pending, for your context — you decide which of these (if any) is worth raising right now, and raise at most one:\n${lines.join("\n")}`;
+  return `Everything still pending, for your context — you decide which of these (if any) to act on right now, and raise at most one with the person:\n${lines.join("\n")}`;
 }
 
 // The per-item body of the "you may raise this one now" nudge mainAgentTurn appends for whichever
@@ -1297,7 +1297,7 @@ function offerNudge(item) {
     ? `you've already raised this ${item.mentionCount}× (last ${agoText(item.mentionedAt)}), so weigh whether ` +
       `it's still worth another nudge or better to just let it go — `
     : ``;
-  return `"${item.text}" — ${hist}your own words, not a verbatim read-out.`;
+  return `a thread is blocked needing: "${item.text}" — ${hist}resolve it the cheapest way (answer it yourself via tell_thread if you already know it, wait on another thread that's about to produce it, or ask the person — your own words, only the part that truly needs them).`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
@@ -1574,10 +1574,14 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "reply is what you'd naturally say right now; a tool call's arguments are the precise instructions a " +
       "thread actually needs. Never summarize, justify, or narrate a tool call inside your reply — it should " +
       "make sense to someone with no idea a tool call is even happening.",
-    "Before relaying a thread's question, check whether this conversation already answers it (the user said it " +
-      "earlier, or answered the same thing for a sibling thread) — if so, tell_thread the answer yourself " +
-      "instead of asking again. Several parallel threads often ask the same thing; the user answers once, you " +
-      "forward it to the rest.",
+    "A thread's question is something for you to RESOLVE, not a line to relay. It's blocked and needs a value; " +
+      "your job is to get that value the way that costs the person least, and passing it straight through to " +
+      "them is the last of those, not the first. You might already know it — from what they've told you, from " +
+      "your memory, from an answer a sibling thread already gave. Another live thread might be about to produce " +
+      "it, in which case wait and forward that. You can tell_thread to keep going and only come back for what's " +
+      "genuinely still missing. Or, when there's really no other way to know, you ask — once, batched, only the " +
+      "part that actually needs them. Several parallel threads asking the same thing is one question to the " +
+      "person at most; the answer forwards to the rest. Aim for them doing nothing.",
     "Threads handle logins and payments entirely through the wallet, not you — never say you'd need their " +
       "password or card, that's already handled. A saved login reuses with no interruption; a new one is " +
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +

@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, clickRef } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef } from "./tools.js";
 import { listFiles } from "./files.js";
 import { webSearch } from "./search.js";
 import {
@@ -495,7 +495,11 @@ function resolveNotifyUser(taskId, userId, { update } = {}) {
 // The three model-facing halves of the "apply to jobs" capability. list_files is also the
 // discovery entry point — nothing about the workspace is in the system prompt beyond one
 // sentence, so a file task starts by calling this to see what's already saved.
-function resolveListFiles(taskId, userId) {
+async function resolveListFiles(taskId, userId) {
+  // On the Browser Use Cloud path a click-triggered download sits on their pod until we pull it
+  // — do that now so a turn that clicked "Download" then called list_files actually sees it.
+  // No-op off that path (the local browser's saveAs already ran). Best-effort.
+  try { await syncCloudDownloads(taskId, userId); } catch { /* downloads are incidental */ }
   const files = listFiles(userId);
   // Fold in whatever downloaded during this task so a turn that just clicked "Download" sees
   // the filename immediately, without diffing the listing itself.

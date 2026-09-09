@@ -222,9 +222,11 @@ function trackPage(taskId, userId, page, parent) {
   // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
   // per tracked page — including OAuth/portal popups — so a download triggered from a popup
   // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
-  // error, since nothing asked for it synchronously. Over a CDP-connected browser (a cloud
-  // session) `saveAs` streams the bytes back over the wire rather than reading a local path —
-  // slower for a big file but works the same.
+  // error, since nothing asked for it synchronously. On a locally-launched browser
+  // (LOCAL_STORAGE_STATE_FILE) `saveAs` writes the bytes straight to the workspace. On the CDP-
+  // attached paths (Browser Use Cloud especially) `saveAs` can't stream across a context we
+  // didn't create, so it throws — the file is on the remote pod; syncCloudDownloads pulls it
+  // back via the cloud API instead (kicked off here, and again from navigate / list_files).
   page.on("download", async (download) => {
     try {
       const name = sanitizeDownloadName(download.suggestedFilename());
@@ -234,7 +236,18 @@ function trackPage(taskId, userId, page, parent) {
       recentDownloads.set(taskId, [...(recentDownloads.get(taskId) ?? []), name]);
       console.log(`[tools] download saved to workspace: ${name}`);
     } catch (e) {
-      console.log(`[tools] download failed: ${e.message ?? e}`);
+      console.log(`[tools] download saveAs failed (${e.message ?? e})${buSessions.has(taskId) ? " — pulling via cloud downloads API" : ""}`);
+      if (buSessions.has(taskId)) {
+        // The file registers on Browser Use's side a beat after the event — retry a few times in
+        // the background so it's already in the workspace by the time the model calls list_files.
+        (async () => {
+          for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setTimeout(r, i === 0 ? 1200 : 1500));
+            const n = await syncCloudDownloads(taskId, userId).catch(() => []);
+            if (n.length) break;
+          }
+        })();
+      }
     }
   });
   if (parent) {
@@ -262,6 +275,59 @@ export function drainRecentDownloads(taskId) {
   const names = recentDownloads.get(taskId) ?? [];
   recentDownloads.delete(taskId);
   return names;
+}
+
+// --- Browser Use Cloud downloads ------------------------------------------------------------
+// On the Browser Use Cloud path the browser runs on their pod, not here, and we only attach
+// over CDP. Playwright's `page.on("download")` + `download.saveAs()` can't stream bytes back
+// across a context we didn't create (no acceptDownloads), so a "click Download" / navigate-to-a-
+// file just vanishes — the file is on their pod. Their API keeps it though: GET
+// /browsers/{id}/downloads lists what the session downloaded, each with a short-lived presigned
+// URL. `buSessions` maps a taskId to its cloud session id (set in resolvePage's cloud branch);
+// `cloudDownloadsPulled` remembers which remote paths we've already fetched so a re-poll doesn't
+// re-download. Both cleared in closePage.
+const buSessions = new Map();
+const cloudDownloadsPulled = new Map();
+
+// Pull any not-yet-fetched files the cloud session downloaded into this user's workspace, the
+// same shape trackPage's download handler would have produced (registerFile + recentDownloads).
+// No-op (returns []) off the cloud path — the local branch's saveAs already works there.
+// Best-effort: a failure is logged, never thrown, since callers treat downloads as incidental.
+export async function syncCloudDownloads(taskId, userId) {
+  const sessionId = buSessions.get(taskId);
+  if (!sessionId) return [];
+  let listing;
+  try {
+    // includeUrls=true is what populates each file's presigned URL (15-min expiry); without it
+    // `url` comes back null and there's nothing to fetch.
+    listing = await buFetch(`/browsers/${sessionId}/downloads?includeUrls=true`);
+  } catch (e) {
+    console.log(`[tools] cloud downloads list failed: ${e.message ?? e}`);
+    return [];
+  }
+  if (process.env.DL_DEBUG) console.log(`[tools] cloud downloads listing (${sessionId}):`, JSON.stringify(listing));
+  const pulled = cloudDownloadsPulled.get(taskId) ?? new Set();
+  cloudDownloadsPulled.set(taskId, pulled);
+  const newNames = [];
+  for (const f of listing?.files ?? []) {
+    if (!f?.path || !f.url || pulled.has(f.path)) continue;
+    pulled.add(f.path); // reserve synchronously (before the await) so an overlapping call skips it
+    try {
+      const res = await fetch(f.url);
+      if (!res.ok) throw new Error(`fetch -> ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const name = sanitizeDownloadName(f.path);
+      fs.writeFileSync(path.join(workspaceDir(userId), name), buf);
+      registerFile(userId, name, { sourceUrl: `browser-use:${sessionId}/${f.path}`, mime: guessMime(name) });
+      recentDownloads.set(taskId, [...(recentDownloads.get(taskId) ?? []), name]);
+      newNames.push(name);
+      console.log(`[tools] cloud download pulled to workspace: ${name} (${buf.length}b)`);
+    } catch (e) {
+      pulled.delete(f.path); // let a later poll retry
+      console.log(`[tools] cloud download pull ${f.path} failed: ${e.message ?? e}`);
+    }
+  }
+  return newNames;
 }
 
 // A download's suggested filename is attacker-influenced (it can come from a Content-Disposition
@@ -385,6 +451,9 @@ async function resolvePage(taskId, userId) {
       await stopBrowserUseSession(session.id);
       throw e;
     }
+    // Downloads on this path land on Browser Use's pod, not here — remember the session id so
+    // syncCloudDownloads can pull them back via GET /browsers/{id}/downloads.
+    buSessions.set(taskId, session.id);
     cleanups.set(taskId, async () => {
       // Stop before disconnecting, not just a raw CDP close — that's what flushes
       // cookies/localStorage back into the persistent profile, and closing CDP alone leaves the
@@ -418,6 +487,8 @@ export async function closePage(taskId) {
   cardHashKeys.delete(taskId);
   cardSecretHashes.delete(taskId);
   recentDownloads.delete(taskId);
+  buSessions.delete(taskId);
+  cloudDownloadsPulled.delete(taskId);
   const page = pages.get(taskId);
   pages.delete(taskId);
   // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY
@@ -467,10 +538,20 @@ export async function navigateTo(taskId, userId, { url, timeout = 15000 } = {}) 
     // Navigating straight to a file URL (a Google Docs `/export?format=docx`, a direct PDF
     // link, any Content-Disposition: attachment endpoint) makes Chrome start a download
     // instead of a page load, and Playwright rejects goto with "Download is starting". That's
-    // not a failure — trackPage's `page.on("download")` handler has already saved the file
-    // into the workspace by the time this returns. Report it as such so the model calls
-    // list_files next instead of retrying the navigation.
+    // not a failure — the file is downloading. On a local browser trackPage's `page.on("download")`
+    // handler has already saved it; on the Browser Use Cloud path it's on the remote pod, so
+    // poll the cloud downloads API for a few seconds to pull it here and name it in the result.
     if (/Download is starting/i.test(msg)) {
+      if (buSessions.has(taskId)) {
+        let names = [];
+        for (let i = 0; i < 8 && !names.length; i++) {
+          await new Promise((r) => setTimeout(r, i === 0 ? 500 : 1000));
+          names = await syncCloudDownloads(taskId, userId);
+        }
+        return names.length
+          ? { result: "download started", note: `Saved to the workspace as ${names.join(", ")} — hand it to a form with upload_file.` }
+          : { result: "download started", note: "A download began but hasn't landed in the workspace yet — call list_files again in a moment." };
+      }
       return { result: "download started", note: "The URL was a file download, not a page — it's being saved to the workspace. Call list_files to confirm the filename." };
     }
     return { error: msg };

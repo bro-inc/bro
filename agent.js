@@ -1,8 +1,9 @@
 import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot } from "./tools.js";
 import { listFiles } from "./files.js";
+import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import {
   readGlobalMemory,
@@ -467,7 +468,8 @@ function interpretReply(reply, fallbackSummary) {
 async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
   const raw = questions.map((q) => (typeof q === "string" ? q : q.text));
   const spoken = raw.join(" Also, ");
-  const message = await waitForVoiceResolution(userId, taskId, "ask_user", spoken);
+  const shots = resolveShots(taskId, shotHandlesIn(spoken)); // [HANDLE] tokens -> {handle: "/shot/id"}
+  const message = await waitForVoiceResolution(userId, taskId, "ask_user", spoken, shots);
   return interpretReply(message, "(cancelled)");
 }
 
@@ -484,8 +486,18 @@ async function resolveAskUser(taskId, userId, { questions = [] } = {}) {
 function resolveTellUser(taskId, userId, { update } = {}) {
   const text = String(update ?? "").trim();
   if (!text) return { error: "update text is required." };
-  enqueueVoiceItem(userId, { taskId, kind: "fyi", text, needsResolution: false, resolve: () => {} });
-  return { status: "queued", note: "Handed to the main agent to relay — this doesn't block and doesn't end your task, keep working." };
+  // Bracketed tokens are plain [name] now, so `wanted` also picks up ordinary bracketed text —
+  // resolveShots keeps only real saved handles. Only nudge when NOTHING resolved but the text does
+  // have brackets: likely "you wrote [blush-dress] but never screenshotted it."
+  const wanted = shotHandlesIn(text);
+  const shots = resolveShots(taskId, wanted);
+  const noneResolved = wanted.length > 0 && Object.keys(shots).length === 0;
+  enqueueVoiceItem(userId, { taskId, kind: "fyi", text, shots, needsResolution: false, resolve: () => {} });
+  return {
+    status: "queued",
+    note: "Handed to the main agent to relay (keeping your [name] tokens) — doesn't block, doesn't end your task, keep working.",
+    ...(noneResolved ? { warning: `none of your [${wanted.join("], [")}] tokens match a saved screenshot — if any were meant to be pics, call screenshot with that exact name first.` } : {}),
+  };
 }
 
 
@@ -887,9 +899,9 @@ export function setDnd(userId, on) {
 // Called by resolveAskUser instead of going straight to bridge.js — the
 // returned promise only resolves once the main agent's own tell_thread call delivers a value for
 // this exact item (see deliverToThread below).
-function waitForVoiceResolution(userId, taskId, kind, text) {
+function waitForVoiceResolution(userId, taskId, kind, text, shots) {
   return new Promise((resolve) => {
-    enqueueVoiceItem(userId, { taskId, kind, text, askedAt: null, resolve, needsResolution: true });
+    enqueueVoiceItem(userId, { taskId, kind, text, shots, askedAt: null, resolve, needsResolution: true });
   });
 }
 
@@ -1066,6 +1078,13 @@ function describePendingItems(items, now = Date.now()) {
   // nudged to raise THIS turn is decided separately in mainAgentTurn (`offeredItem`); this
   // function just lays out the full picture.
   const lines = items.map((item) => {
+    // If a thread attached screenshots to this item, the [name] tokens in its text ARE those
+    // pictures — flag it on every line (not just the nudge) so a rephrase never strips them
+    // thinking they're stray brackets. See shotNote / ui/src/app.js.
+    const shotHandles = Object.keys(item?.shots ?? {});
+    const shotHint = shotHandles.length
+      ? ` The [${shotHandles.join("], [")}] token${shotHandles.length > 1 ? "s" : ""} in that text ${shotHandles.length > 1 ? "are" : "is a"} attached screenshot${shotHandles.length > 1 ? "s" : ""} that render inline as pictures — keep every one in whatever you say, next to the part about that image.`
+      : "";
     if (item.kind === "self_ask") {
       // No taskId, no tell_thread/kill_task — not task-originated (see flagQuestion). Clears itself
       // on the next reactive turn; nothing to call here.
@@ -1074,7 +1093,7 @@ function describePendingItems(items, now = Date.now()) {
     if (item.kind === "fyi") {
       // A non-blocking heads-up from a thread (see resolveTellUser). Nothing to answer or
       // resolve — the model just voices it once, in its own words, and it's gone.
-      return `- task ${item.taskId} passed along an update: "${item.text}" — just a heads-up for them, no reply needed; mention it once whenever it fits and it's done.`;
+      return `- task ${item.taskId} passed along an update: "${item.text}" — just a heads-up for them, no reply needed; mention it once whenever it fits and it's done.${shotHint}`;
     }
     const hist = item.mentionCount
       ? ` [raised with them ${item.mentionCount}× so far, last ${agoText(item.mentionedAt, now)}]`
@@ -1084,7 +1103,7 @@ function describePendingItems(items, now = Date.now()) {
         `unlock_wallet(${JSON.stringify(item.taskId)}) bare when it's actually the right moment (that's what ` +
         `sends it), then say something about it in your NEXT response.`;
     }
-    return `- task ${item.taskId}: "${item.text}"${hist} — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once it's resolved.`;
+    return `- task ${item.taskId}: "${item.text}"${hist} — call tell_thread/kill_thread(${JSON.stringify(item.taskId)}, ...) once it's resolved.${shotHint}`;
   });
   return `Everything still pending, for your context — you decide which of these (if any) is worth raising right now, and raise at most one:\n${lines.join("\n")}`;
 }
@@ -1095,10 +1114,21 @@ function describePendingItems(items, now = Date.now()) {
 // need X?" rather than a cold first ask. Persisted into mainAgentHistory like any other message;
 // the model is expected to read it back later as injected context, not something the user said —
 // the same distinction it already makes for runTask's "(the user just said, mid-task): ..." lines.
+// If a thread attached screenshots to this item (see resolveTellUser/resolveAskUser), tell the
+// model to keep the [NAME] tokens in its reply — they render inline as images on the phone,
+// so a rephrase that drops them loses the pictures.
+function shotNote(item) {
+  const handles = Object.keys(item?.shots ?? {});
+  if (!handles.length) return "";
+  return ` Screenshots are attached: [${handles.join("], [")}]. Keep every one of those tokens in your reply — ` +
+    `you can rephrase freely, just put each [name] next to whatever you say about that image so the picture ` +
+    `lands with the right sentence (they render inline as pictures). Don't drop them or invent new ones.`;
+}
+
 function offerNudge(item) {
   if (item.kind === "fyi") {
     return `a background task passed along a heads-up to relay: "${item.text}" — say it in your own words, ` +
-      `no reply needed from them; it's a one-time update, nothing to resolve.`;
+      `no reply needed from them; it's a one-time update, nothing to resolve.${shotNote(item)}`;
   }
   if (item.kind === "wallet_pending") {
     return `a background task needs its login/payment released to the phone — call ` +
@@ -1109,7 +1139,7 @@ function offerNudge(item) {
     ? `you've already raised this ${item.mentionCount}× (last ${agoText(item.mentionedAt)}), so weigh whether ` +
       `it's still worth another nudge or better to just let it go — `
     : ``;
-  return `"${item.text}" — ${hist}your own words, not a verbatim read-out.`;
+  return `"${item.text}" — ${hist}your own words, not a verbatim read-out.${shotNote(item)}`;
 }
 
 // Proactively checks in, unprompted — called the instant something new is queued, and again every
@@ -1152,14 +1182,14 @@ async function maybeSurfaceNow(userId) {
   // happened (a real answer, or a real error) is now always logged either way — no more silent
   // third option.
   try {
-    const { reply, taskIds } = await mainAgentTurn(userId, [], null);
+    const { reply, taskIds, shots } = await mainAgentTurn(userId, [], null);
     log("maybe_surface_now_result", { userId, reply, taskIds });
     // Only actually push something if the model chose to say something. A proactive turn that
     // came back empty — the model called no_reply, or just produced nothing — is genuine silence;
     // pushing an empty main_reply for it is exactly the "still here, still bored" filler leak this
     // whole path had. The item stays queued and comes back on its backoff.
     if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
-      notify(userId, "main_reply", { reply, taskIds, proactive: true });
+      notify(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
     }
   } catch (e) {
     log("maybe_surface_now_error", { userId, error: String(e?.stack ?? e) });
@@ -1407,8 +1437,14 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "collected on their phone. A pending item on their phone is a thread waiting on YOU to release it — call " +
       "unlock_wallet(thread_id) and mention it in that SAME reply (\"hey, add your login for X on your phone\"), " +
       "then don't mention it again until it resolves.",
-    "The person is fully voice-only, hands-free, never looking at a screen — never tell them to look at, check, " +
-      "or glance at anything except their phone for a login/payment. Describe what's there in words instead.",
+    "The person is voice-first and hands-free — assume they're not watching a screen, so never tell them to " +
+      "look at, check, or glance at anything except their phone for a login/payment, and describe what's there " +
+      "in words. The one exception: a thread can attach screenshots to what it sends you — its text will have " +
+      "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
+      "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
+      "the sentence it belongs to) — you don't have to keep the original position, just the pairing. They " +
+      "render as inline pictures in the person's chat. You never see or handle the images yourself, you just " +
+      "carry the tokens through — and yes, this means you can and do show them pictures a thread found.",
     "You have long-term memory about them as their assistant — whatever's saved is in the block below, every " +
       "turn, so you already know it (their name, preferences, people, what they've ordered or booked before). " +
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
@@ -1638,6 +1674,10 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // If the model resolved the item via tell_thread/kill_thread this turn it's already off the list
   // and the `.includes` guard no-ops.
   const spoke = reply && reply.trim() && reply.trim() !== NOT_FOR_ME;
+  // Screenshots a thread attached to the item we voiced this turn ride out with the reply — the
+  // client resolves [HANDLE] tokens in `reply` against this map (see ui/src/app.js). Only
+  // when we actually spoke; the model is told (shotNote) to keep the tokens.
+  const replyShots = spoke && offeredItem?.shots && Object.keys(offeredItem.shots).length ? offeredItem.shots : undefined;
   const liveItems = pendingItems.get(userId) ?? [];
   if (offeredItem && liveItems.includes(offeredItem)) {
     if (offeredItem.kind === "fyi") {
@@ -1703,7 +1743,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     queueMemoryUpdate(userId, { transcript: renderRecentMessages(messages, { maxMsgs: 14 }) });
   }
 
-  return { reply, taskIds, openItemPending };
+  return { reply, taskIds, openItemPending, shots: replyShots };
 }
 
 // Real text, not null — pushed through the same `message` path a genuine user turn uses, so it
@@ -2329,7 +2369,9 @@ const tools = [
         "bare \"what do you want\": this line is the only thing they get. Don't call it for something that " +
         "doesn't need a reply. Never invent a detail instead of asking. Batch everything into one call as " +
         "separate atomic entries rather than calling this repeatedly. Always free text — there is no " +
-        "tappable-options UI, so phrase each one so a short spoken/typed answer resolves it. This IS how you " +
+        "tappable-options UI, so phrase each one so a short spoken/typed answer resolves it. Any question's text " +
+        "can contain a saved screenshot's [name] token — they render " +
+        "inline (\"want me to grab this one? [blush]\"). This IS how you " +
         "ask which sign-in option to use on a page offering more than one (see ask_user_login). You'll get a " +
         "reply as your next tool result: either an answer/next instruction to keep going with (your session/page " +
         "state stays intact — just continue), or your task ending outright if the main agent decides you're " +
@@ -2361,15 +2403,41 @@ const tools = [
         "telling them as it happens: one application in a batch went through (\"NVIDIA's in, applying to the " +
         "rest\"), a watched item back in stock, a leg of a long job done. Write it like a text to a friend, in " +
         "your own voice, concrete and self-contained (name the item/site/application) since it's read on its own. " +
+        "Drop a saved screenshot's [name] (see the screenshot tool) anywhere in the text and it renders inline " +
+        "right there, so \"there's this blush pink belted ruffled dress [blush-dress] and this floral wrap " +
+        "[floral-wrap]\" shows as text, image, text, image. " +
         "Returns immediately: you do NOT wait on this and it never ends your task — keep working. The main agent " +
-        "relays it once, then it's gone. For anything you actually need an answer or go-ahead on, use ask_user. " +
-        "Don't narrate routine steps through here — only what the person would genuinely want to know in the moment.",
+        "relays it once (keeping your [...] tokens), then it's gone. For anything you actually need an " +
+        "answer or go-ahead on, use ask_user. Don't narrate routine steps through here — only what the person " +
+        "would genuinely want to know in the moment.",
       parameters: {
         type: "object",
         properties: {
-          update: { type: "string", description: "The text — concrete and self-contained, read on its own with no other context." },
+          update: { type: "string", description: "The text — concrete and self-contained. May contain a saved screenshot's [name] token to show it inline." },
         },
         required: ["update"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "screenshot",
+      description:
+        "Save a picture of the page right now, to show the person later. `ref` (from a snapshot) or `selector` " +
+        "captures just that element; pass neither for the visible viewport. `as` is the handle to save it under " +
+        "— always give a short one (letters/digits/-/_), something you'll recognize like blush-dress or " +
+        "confirmation. Returns the handle only — you can't see the image yourself. Reference it later as a " +
+        "[handle] token inside a tell_user/ask_user string and it renders inline there.",
+      parameters: {
+        type: "object",
+        properties: {
+          as: { type: "string", description: "Short handle to save it under (letters/digits/_/-, <=40 chars), e.g. blush-dress." },
+          ref: { type: "string", description: "A ref from a snapshot — captures just that element." },
+          selector: { type: "string", description: "A CSS selector — captures just that element." },
+          frame: { type: "number", description: "Iframe index, if the element is inside one (matching a prior snapshot's frame)." },
+        },
+        required: ["as"],
       },
     },
   },
@@ -2525,6 +2593,7 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "exec_js") return execJs(taskId, userId, args);
   if (name === "type_text") return typeText(taskId, userId, args);
   if (name === "click_ref") return clickRef(taskId, userId, args);
+  if (name === "screenshot") return resolveScreenshot(taskId, userId, args);
   if (name === "type_saved") return resolveTypeSaved(taskId, userId, args);
   // Gated behind the main agent's unlock_wallet now, not fired immediately — see
   // waitForWalletGate's own comment for why (concurrent tasks were racing for the same phone
@@ -2646,7 +2715,7 @@ function threadSystemPrompt() {
   return (
     "You are Bro, working one live piece of what the person asked for — booking something, filling out a form, checking a site, doing a round of shopping — with your own browser tab and the full tool surface below. Be proactive: the moment work is needed, do it, and keep going on your own judgment rather than checking in at every step. " +
     "You are NOT user-facing. The person never sees your work, your browser, or any plain thing you say — they experience one assistant, the main agent, talking to them. Your ONLY two ways to get words to them are ask_user (blocking — you need an answer) and tell_user (non-blocking — just telling them something). Both go through the main agent, which relays them. A plain reply with no tool call reaches nobody and is discarded — when you have nothing to say, no_reply. " +
-    "You're not a one-shot task — you're a strand of an ongoing conversation about this intent, and it stays open. Talk to them like texts, as a friend would while doing the thing: if you're shopping and you've found a few good options, text them the options and what you think, ask what they like, adjust from their reply. When you've done what you can for now and you're waiting on them or on nothing in particular, just park (no_reply, or a plain reply) — you'll pick back up when they send something. Only the main agent ends you; don't act like your own session is over. " +
+    "You're not a one-shot task — you're a strand of an ongoing conversation about this intent, and it stays open. Talk to them like texts, as a friend would while doing the thing: found a few good options, text them what you found and what you think, ask what they like, adjust from their reply. If you might want to show them something later when you text back — a page, an item, a confirmation screen — screenshot it right then with the screenshot tool and give it a name like [confirmation-page] or [blush-dress]. Later, in a tell_user or ask_user, put that [name] anywhere in the text and the picture renders inline right there. When you've done what you can for now and you're waiting on them or on nothing in particular, just park (no_reply, or a plain reply) — you'll pick back up when they send something. Only the main agent ends you; don't act like your own session is over. " +
     BROWSER_TOOLS_BLOCK +
     VOICE_ONLY_BLOCK +
     FILE_WORKSPACE_BLOCK +

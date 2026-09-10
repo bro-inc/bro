@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
 import { siteMemoryForUrl } from "./memory.js";
 import { browserView } from "./bridge.js";
+import { saveShot, clearShots } from "./media.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -517,6 +518,7 @@ export async function closePage(taskId) {
   recentDownloads.delete(taskId);
   buSessions.delete(taskId);
   cloudDownloadsPulled.delete(taskId);
+  clearShots(taskId); // ephemeral screenshots this thread grabbed while browsing — gone with its browser
   // Tell the phone this thread's browser is gone — the card flips to ✓ and blanks its stream.
   const owner = taskOwner.get(taskId);
   if (owner && liveViewUrls.has(taskId)) browserView(owner, taskId, "closed");
@@ -1206,6 +1208,46 @@ export async function clickRef(taskId, userId, { ref, frame, timeout = 5000 } = 
   } catch (e) {
     return { error: String(e.message ?? e) };
   }
+}
+
+// --- screenshot: grab a PNG of what's on the page right now and stash it under a short handle,
+// so a thread can collect a few product shots as it browses (different pages, different dresses)
+// and reference them all in one tell_user/ask_user via [handle] tokens. The model never
+// sees the image back (a thread has no vision) — it just gets the handle to reference later.
+// `ref`/`selector` scope it to one element (the product card/image); neither -> the viewport.
+// `as` names the handle; omitted -> auto s1, s2, … . See media.js for storage/limits. ---
+const autoShotCounters = new Map(); // taskId -> n, for the auto s1/s2/… names
+export async function captureShot(taskId, userId, { ref, selector, frame } = {}) {
+  const page = await resolvePage(taskId, userId);
+  const root = resolveRoot(page, frame);
+  if (ref || selector) {
+    const loc = (selector ? root.locator(selector) : root.locator(`aria-ref=${ref}`)).first();
+    return loc.screenshot({ timeout: 8000, type: "png" });
+  }
+  // Viewport, not fullPage — fullPage on a long product-listing page is huge and mostly chrome;
+  // what's visible is what the thread is actually looking at.
+  return page.screenshot({ type: "png" });
+}
+
+export async function resolveScreenshot(taskId, userId, { ref, selector, as, frame } = {}) {
+  let buf;
+  try {
+    buf = await captureShot(taskId, userId, { ref, selector, frame });
+  } catch (e) {
+    return { error: `couldn't capture that: ${String(e.message ?? e)}` };
+  }
+  let handle = String(as ?? "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
+  if (!handle) {
+    const n = (autoShotCounters.get(taskId) ?? 0) + 1;
+    autoShotCounters.set(taskId, n);
+    handle = `s${n}`;
+  }
+  const r = saveShot(taskId, handle, buf, "image/png");
+  if (r.error) return { error: r.error };
+  return {
+    saved: r.handle,
+    note: `Screenshot saved. Reference it later in a tell_user/ask_user string as [${r.handle}] — you can grab more before you send.`,
+  };
 }
 
 // --- upload: attach a file from this user's workspace to a file input on the page. ---

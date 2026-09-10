@@ -39,6 +39,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+import { getShotById } from "./media.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
 // read directly (Read/tail diag.log) without needing access to whatever terminal this process
@@ -115,7 +116,7 @@ function setCorsHeaders(res) {
 
 
 httpServer.on("request", (req, res) => {
-  const { pathname } = new URL(req.url, "http://localhost");
+  const { pathname, searchParams } = new URL(req.url, "http://localhost");
   // Diagnostics only, per request: a timestamp the INSTANT Node's own HTTP layer dispatches this
   // request, before any of our own body-parsing/routing work — catches event-loop congestion
   // (something else keeping Node busy) that wouldn't show up in any downstream, code-measured
@@ -136,6 +137,21 @@ httpServer.on("request", (req, res) => {
     readFile(new URL(file, import.meta.url))
       .then((buf) => { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(buf); })
       .catch(() => { res.writeHead(404); res.end("not found"); });
+    return;
+  }
+
+  // GET /shot/<id>?token=<session> — an ephemeral screenshot a thread grabbed while browsing
+  // (media.js), loaded by an <img> in the chat transcript. Session-token-gated (via query param,
+  // since <img> can't send an Authorization header); the id itself is 128-bit random and the
+  // bytes are gone after ~30 min. 404 once expired — the app shows a small "screenshot expired"
+  // placeholder on error.
+  if (req.method === "GET" && pathname.startsWith("/shot/")) {
+    const id = pathname.slice("/shot/".length);
+    if (!verifySessionToken(searchParams.get("token"))) { res.writeHead(401); res.end(); return; }
+    const shot = getShotById(id);
+    if (!shot) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { "Content-Type": shot.mime, "Cache-Control": "private, max-age=900" });
+    res.end(shot.buf);
     return;
   }
 
@@ -536,9 +552,9 @@ bridgeWss.on("connection", (ws, userId) => {
     // `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word; a
     // wake-word command never needs to be second-guessed. See ui/conversation/main.js.
     mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal)
-      .then(({ reply, taskIds, openItemPending }) => {
+      .then(({ reply, taskIds, openItemPending, shots }) => {
         inFlight.delete(msg.id);
-        sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending });
+        sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });
       })
       .catch((e) => {
         inFlight.delete(msg.id);

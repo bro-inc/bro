@@ -628,7 +628,10 @@ if (!Array.isArray(chatLog)) chatLog = [];
 
 function renderChatLog() {
   chatScroll.innerHTML = '';
-  for (const m of chatLog.slice(-250)) addChatMsg(m.side, m.text, m.err, { replay: true, at: m.at });
+  for (const m of chatLog.slice(-250)) {
+    if (m.img) addChatImg(m.img, { replay: true, at: m.at });
+    else addChatMsg(m.side, m.text, m.err, { replay: true, at: m.at });
+  }
 }
 
 function addChatMsg(side, text, isError, { replay = false, at } = {}) {
@@ -652,12 +655,71 @@ function addChatMsg(side, text, isError, { replay = false, at } = {}) {
   }
 }
 
-BroBackground.addListener('agentText', ({ text }) => {
-  if (text && text.trim()) addChatMsg('bro', text);
-});
+// Renders a bro reply. If it carries a `shots` map (a thread attached screenshots to a
+// tell_user/ask_user — see agent.js) and the text has [handle] tokens matching those shots, split
+// on just those tokens and render text / image / text / image as a sequence of chat rows. Any
+// other bracketed text is left alone. Otherwise a plain bubble.
+function renderAgentText(text, shots) {
+  const t = (text || '').trim();
+  if (!t) return;
+  const keys = shots ? Object.keys(shots) : [];
+  if (!keys.length) { addChatMsg('bro', t); return; }
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('\\[(' + keys.map(esc).join('|') + ')\\]', 'g');
+  if (!re.test(t)) { addChatMsg('bro', t); return; }
+  re.lastIndex = 0;
+  const parts = t.split(re); // [textChunk, handle, textChunk, handle, ...]
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 0) {
+      const chunk = parts[i].trim();
+      if (chunk) addChatMsg('bro', chunk);
+    } else {
+      const path = shots[parts[i]];
+      if (path) addChatImg(path);
+    }
+  }
+}
+
+BroBackground.addListener('agentText', ({ text, shots }) => renderAgentText(text, shots));
 BroBackground.addListener('userText', ({ text }) => {
   if (text && text.trim()) addChatMsg('me', text);
 });
+
+// A screenshot in the transcript — `path` is a server route like "/shot/<id>"; we add the origin
+// and session token here (an <img> can't set an Authorization header). Tap to view full-size.
+function addChatImg(path, { replay = false, at } = {}) {
+  const row = document.createElement('div');
+  row.className = 'chat-row bro';
+  const img = document.createElement('img');
+  img.className = 'chat-img';
+  // NOT loading="lazy" — a lazy image in a backgrounded WebView (the common case here: a thread
+  // finishes while the user's in another app) never fetches, so it'd stay blank until they scroll.
+  img.src = `${API_BASE}${path}?token=${encodeURIComponent(currentSessionToken || '')}`;
+  img.onerror = () => {
+    img.replaceWith(Object.assign(document.createElement('div'), {
+      className: 'chat-img-gone', textContent: 'screenshot expired',
+    }));
+  };
+  img.addEventListener('click', () => openImgOverlay(img.src));
+  row.appendChild(img);
+  chatScroll.appendChild(row);
+  requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+  if (!replay) {
+    chatLog.push({ img: path, at: Date.now() });
+    if (chatLog.length > 300) chatLog = chatLog.slice(-300);
+    try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+  }
+}
+
+function openImgOverlay(src) {
+  const ov = document.createElement('div');
+  ov.className = 'img-overlay';
+  const big = document.createElement('img');
+  big.src = src;
+  ov.appendChild(big);
+  ov.addEventListener('click', () => ov.remove());
+  document.body.appendChild(ov);
+}
 
 // --- Live browser-view cards ------------------------------------------------------------------
 // The service forwards server 'browser_view' pushes here (see BroBackgroundService.handleBridgeMessage).

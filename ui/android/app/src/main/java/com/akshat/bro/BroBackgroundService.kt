@@ -184,6 +184,11 @@ class BroBackgroundService : Service() {
   // serialized server-side, one open at a time).
   @Volatile private var assistantSpeaking = false
   private var pendingProactive: JSONObject? = null
+  // Screenshot map {handle: "/shot/id"} for the reply about to be spoken — set right before the
+  // speak() call in handleCheckpointReply/handleProactivePush, read and cleared inside speak()
+  // when it mirrors the line to the chat transcript (agentText). Replies are serialized
+  // (checkpointLocked), so there's never more than one pending.
+  private var pendingReplyShots: JSONObject? = null
 
   // --- Conversation state — direct counterpart of ui/conversation/main.js's own module-level
   // `history`. This service instance now lives for the whole app session (see startIdleStatic's
@@ -736,6 +741,7 @@ class BroBackgroundService : Service() {
       return
     }
     checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
+    pendingReplyShots = msg.optJSONObject("shots")
     speak(replyText) {
       history.put(JSONObject().put("role", "user").put("content", userText))
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
@@ -763,6 +769,7 @@ class BroBackgroundService : Service() {
     // handle rather than speak a literal "…" for it.
     if (replyText.isBlank()) { finishTurn(); return }
     checkpointLocked = true // committing to speak this — see checkpointLocked's own comment
+    pendingReplyShots = msg.optJSONObject("shots")
     speak(replyText) {
       history.put(JSONObject().put("role", "assistant").put("content", replyText))
       finishTurn()
@@ -932,7 +939,12 @@ class BroBackgroundService : Service() {
   private fun speak(text: String, onDone: (() -> Unit)?) {
     // Always mirror the line to the app's transcript (rendered as chat in text mode, kept for
     // scrollback otherwise). Fire-and-forget — a no-op if the WebView isn't there to receive it.
-    BroBackgroundPlugin.forwardRaw("agentText", JSONObject().put("text", text).toString())
+    // pendingReplyShots (if the reply carried [shot:...] tokens) rides along so the transcript can
+    // render them inline; read-and-clear so it never leaks onto an unrelated later speak().
+    val agentText = JSONObject().put("text", text)
+    pendingReplyShots?.let { agentText.put("shots", it) }
+    pendingReplyShots = null
+    BroBackgroundPlugin.forwardRaw("agentText", agentText.toString())
 
     // `foregrounded` = the Activity is actually VISIBLE (between onStart/onStop), not just "process
     // alive" — pressing Home flips it false even though the plugin instance is still around.

@@ -66,6 +66,17 @@ export function notify(userId, type, payload = {}) {
   } catch {}
 }
 
+// Live browser-view push — ui/text renders these as a card with an embedded stream so someone
+// testing on their phone can watch what a thread's browser is actually doing behind the scenes.
+// Keyed by taskId so the client updates the right card. `state`: "open" (carries `liveUrl`),
+// "paused" (thread parked — browser idle, not closed), "running" (resumed), "closed" (torn down,
+// card blanks). The Browser Use liveUrl embeds the per-session subdomain, which IS the session
+// credential — same trust boundary as everything else on this authenticated socket, but like
+// cdpUrl it must never be logged.
+export function browserView(userId, taskId, state, extra = {}) {
+  notify(userId, "browser_view", { taskId, state, ...extra });
+}
+
 
 // Every UI round trip funnels through here: push { id, type, payload } down this user's socket,
 // park a resolver keyed by id, return the promise. No timeout — these all gate a real user action

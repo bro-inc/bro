@@ -369,6 +369,11 @@ class BroBackgroundService : Service() {
 
     if (type == "task_working") return // purely informational status ping; nothing to do natively
 
+    // Live browser-view — a thread's cloud browser opened/paused/resumed/closed. Forwarded
+    // straight to JS to render (or update) an embedded stream card in the text transcript. Never
+    // spoken. `text` is the whole message ({ taskId, state, liveUrl? }).
+    if (type == "browser_view") { BroBackgroundPlugin.forwardRaw("browserView", text); return }
+
     if (!msg.has("id")) {
       // No id -> a proactive main_reply/main_reply_error (a background task checking in
       // unprompted — agent.js's maybeSurfaceNow, gated server-side on the client_idle ping
@@ -848,6 +853,13 @@ class BroBackgroundService : Service() {
    *  right now, same as enterIdle's own send — nothing worth surfacing an error for either way. */
   fun sendTypingFromJs() {
     bridgeWs?.send(JSONObject().put("type", "typing").toString())
+  }
+
+  /** Stop button on a browser-view card — ends that thread server-side (agent.js's killThread) so
+   *  a test run stops burning browser/model spend. One-way; the "closed" browser_view that comes
+   *  back is what updates the card. Silent no-op if the socket isn't up. */
+  fun stopThreadFromJs(taskId: String) {
+    bridgeWs?.send(JSONObject().put("type", "stop_thread").put("taskId", taskId).toString())
   }
 
   // --- Wallet handoff: always needs the real app — unchanged from before ------------------------

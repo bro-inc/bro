@@ -990,3 +990,50 @@ button, input {
   opacity: 0.6;
   margin-top: 2px;
 }
+
+/* --- Live browser-view card (see app.js handleBrowserView) ------------------------------- */
+.browser-card {
+  align-self: stretch;
+  flex: 0 0 auto;          /* flex-item in the column #chatScroll: never shrink below content */
+  margin: 8px 2px;
+  background: var(--white);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.browser-card .bc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+.browser-card .bc-title { font-weight: 600; color: var(--ink); }
+.browser-card .bc-badge { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; }
+.browser-card .bc-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #23c552;
+  animation: bc-pulse 1.6s infinite;
+}
+@keyframes bc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.browser-card .bc-stop {
+  border: 1px solid #e5544b;
+  background: none; color: #e5544b;
+  font: inherit; font-size: 11px; font-weight: 600;
+  padding: 3px 10px; border-radius: 12px;
+}
+.browser-card .bc-stop:active { background: #e5544b; color: #fff; }
+.browser-card .bc-stop:disabled { opacity: 0.5; }
+.browser-card .bc-frame {
+  display: block;
+  width: 100%;
+  height: 240px;          /* explicit, not aspect-ratio: a %-width iframe with aspect-ratio inside a
+                             zero-basis flex ancestor collapses (the card rendered at height 0) */
+  border: 0;
+  background: #000;
+}
+.browser-card.paused .bc-frame { filter: grayscale(0.6) brightness(0.82); }
+.browser-card.closed { opacity: 0.55; }
+.browser-card.closed .bc-frame { display: none; }

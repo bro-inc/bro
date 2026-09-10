@@ -659,6 +659,72 @@ BroBackground.addListener('userText', ({ text }) => {
   if (text && text.trim()) addChatMsg('me', text);
 });
 
+// --- Live browser-view cards ------------------------------------------------------------------
+// The service forwards server 'browser_view' pushes here (see BroBackgroundService.handleBridgeMessage).
+// "open" drops a card into the transcript with an embedded live stream of that thread's cloud
+// browser; "paused"/"running"/"closed" update the badge on the card already there. Ephemeral —
+// not written to chatLog, gone on reload (the stream URL dies with the session anyway).
+const browserCards = new Map(); // taskId -> { card, frame, badge, stopBtn }
+
+BroBackground.addListener('browserView', (msg) => handleBrowserView(msg || {}));
+
+function handleBrowserView({ taskId, state, liveUrl }) {
+  if (!taskId) return;
+  let entry = browserCards.get(taskId);
+
+  if (state === 'open') {
+    if (entry) entry.card.remove();
+    const card = document.createElement('div');
+    card.className = 'browser-card';
+    const head = document.createElement('div');
+    head.className = 'bc-head';
+    head.innerHTML =
+      '<span class="bc-title">🌐 browser</span>' +
+      '<span class="bc-badge"></span>' +
+      '<button class="bc-stop" type="button">Stop</button>';
+    const frame = document.createElement('iframe');
+    frame.className = 'bc-frame';
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.setAttribute('loading', 'lazy');
+    frame.src = liveUrl || 'about:blank';
+    card.appendChild(head);
+    card.appendChild(frame);
+    const stopBtn = head.querySelector('.bc-stop');
+    stopBtn.addEventListener('click', () => {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'stopping…';
+      BroBackground.stopThread({ taskId }).catch(() => {});
+    });
+    entry = { card, frame, badge: head.querySelector('.bc-badge'), stopBtn };
+    browserCards.set(taskId, entry);
+    chatScroll.appendChild(card);
+    setBrowserBadge(entry, 'running');
+    requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+    return;
+  }
+
+  if (!entry) return; // update for a card we never saw open
+
+  if (state === 'closed') {
+    entry.card.classList.add('closed');
+    entry.card.classList.remove('paused');
+    entry.frame.src = 'about:blank';
+    if (entry.stopBtn) entry.stopBtn.remove();
+  } else if (state === 'paused') {
+    entry.card.classList.add('paused');
+  } else if (state === 'running') {
+    entry.card.classList.remove('paused');
+  }
+  setBrowserBadge(entry, state);
+}
+
+function setBrowserBadge(entry, state) {
+  const label = state === 'closed' ? '✓ closed' : state === 'paused' ? '⏸ paused' : 'live';
+  const dot = state === 'running' ? '<span class="bc-dot"></span>' : '';
+  entry.badge.innerHTML = dot + label;
+}
+
 renderChatLog();
 
 // --- request_confirmation: Yes/No -----------------------------------------------------------

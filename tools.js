@@ -6,6 +6,7 @@ import { randomBytes, createHmac } from "node:crypto";
 import { chromium } from "playwright";
 import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } from "./files.js";
 import { siteMemoryForUrl } from "./memory.js";
+import { browserView } from "./bridge.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -289,6 +290,21 @@ export function drainRecentDownloads(taskId) {
 const buSessions = new Map();
 const cloudDownloadsPulled = new Map();
 
+// Live browser-view (see bridge.js's browserView / ui/text). `taskOwner` lets closePage —
+// which only gets a taskId — still address the right user's socket. `liveViewUrls` holds the
+// Browser Use liveUrl per task (never logged: it embeds the session credential) and doubles as
+// "does this task have a watchable browser at all" for agent.js's pause/resume pushes.
+const taskOwner = new Map();     // taskId -> userId
+const liveViewUrls = new Map();  // taskId -> Browser Use liveUrl
+export function hasLiveBrowser(taskId) { return liveViewUrls.has(taskId); }
+
+// taskIds that have been killed (Stop button / kill_thread) — resolvePage refuses to open a
+// browser for one, so a tool call that slips through mid-teardown can't spin up a fresh (billed)
+// Browser Use session for a thread that's already ending. taskIds are UUIDs, never reused, so
+// this just accumulates harmlessly over the process lifetime.
+const killedTaskIds = new Set();
+export function markTaskKilled(taskId) { killedTaskIds.add(taskId); }
+
 // Pull any not-yet-fetched files the cloud session downloaded into this user's workspace, the
 // same shape trackPage's download handler would have produced (registerFile + recentDownloads).
 // No-op (returns []) off the cloud path — the local branch's saveAs already works there.
@@ -341,6 +357,10 @@ function sanitizeDownloadName(suggested) {
 
 async function resolvePage(taskId, userId) {
   if (pages.has(taskId)) return pages.get(taskId);
+  // This thread was stopped — don't open (and start billing) a fresh browser for it. Its loop
+  // is about to break on the killedTasks check; this just makes any tool call that raced past
+  // that check fail cleanly instead of resurrecting a browser session.
+  if (killedTaskIds.has(taskId)) throw new Error("thread stopped — no browser");
 
   // Three ways to get a browser, in priority order:
   //
@@ -454,6 +474,14 @@ async function resolvePage(taskId, userId) {
     // Downloads on this path land on Browser Use's pod, not here — remember the session id so
     // syncCloudDownloads can pull them back via GET /browsers/{id}/downloads.
     buSessions.set(taskId, session.id);
+    // A fresh cloud browser just opened for this thread — push its live view so it shows up as a
+    // watchable card on the phone. Only the cloud path has a hosted liveUrl; local paths are a
+    // visible Chrome on the dev machine already, nothing to stream.
+    taskOwner.set(taskId, userId);
+    if (session.liveUrl) {
+      liveViewUrls.set(taskId, session.liveUrl);
+      browserView(userId, taskId, "open", { liveUrl: session.liveUrl });
+    }
     cleanups.set(taskId, async () => {
       // Stop before disconnecting, not just a raw CDP close — that's what flushes
       // cookies/localStorage back into the persistent profile, and closing CDP alone leaves the
@@ -489,6 +517,11 @@ export async function closePage(taskId) {
   recentDownloads.delete(taskId);
   buSessions.delete(taskId);
   cloudDownloadsPulled.delete(taskId);
+  // Tell the phone this thread's browser is gone — the card flips to ✓ and blanks its stream.
+  const owner = taskOwner.get(taskId);
+  if (owner && liveViewUrls.has(taskId)) browserView(owner, taskId, "closed");
+  taskOwner.delete(taskId);
+  liveViewUrls.delete(taskId);
   const page = pages.get(taskId);
   pages.delete(taskId);
   // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY

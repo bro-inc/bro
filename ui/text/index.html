@@ -140,6 +140,48 @@
     box-shadow: 0 1px 0.5px #0000001a;
   }
 
+  .browser-card {
+    align-self: center;
+    flex: 0 0 auto;
+    width: min(92%, 560px);
+    margin: 10px 0;
+    background: var(--bubble-in);
+    border: 1px solid var(--divider);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 1px 0.5px #0000001a;
+  }
+  .browser-card .bc-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    color: var(--sub-fg);
+    border-bottom: 1px solid var(--divider);
+  }
+  .browser-card .bc-head .bc-title { font-weight: 600; color: var(--bubble-in-fg); }
+  .browser-card .bc-head .bc-badge { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; }
+  .browser-card .bc-stop {
+    border: 1px solid var(--dot-err);
+    background: none; color: var(--dot-err);
+    font: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 3px 10px; border-radius: 12px; cursor: pointer;
+  }
+  .browser-card .bc-stop:active { background: var(--dot-err); color: #fff; }
+  .browser-card .bc-stop:disabled { opacity: .5; cursor: default; }
+  .browser-card .bc-badge .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dot-on); animation: bc-pulse 1.6s infinite; }
+  @keyframes bc-pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+  .browser-card .bc-frame {
+    display: block;
+    width: 100%;
+    height: 240px;
+    border: 0;
+    background: #000;
+  }
+  .browser-card.paused .bc-frame { filter: grayscale(0.6) brightness(0.8); }
+  .browser-card.closed .bc-frame { display: none; }
+  .browser-card.closed { opacity: 0.6; }
+  .browser-card .bc-time { font-size: 10.5px; color: var(--meta); }
+
   .typing .bubble { color: var(--sub-fg); font-style: italic; }
   .typing .dots span {
     display: inline-block; animation: blink 1.4s infinite both;

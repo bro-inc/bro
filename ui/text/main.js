@@ -70,6 +70,11 @@ function onBridge(msg) {
     return;
   }
 
+  if (msg.type === "browser_view") {
+    handleBrowserView(msg);
+    return;
+  }
+
   if (msg.type === "main_reply" || msg.type === "main_reply_error") {
     const reactive = msg.id && pendingIds.has(msg.id);
     if (reactive) pendingIds.delete(msg.id);
@@ -150,6 +155,68 @@ function addBubble(side, text, { error = false, quiet = false } = {}) {
   row.appendChild(bubble);
   scrollEl.appendChild(row);
   if (!quiet) scrollToEnd();
+}
+
+// --- live browser-view cards -------------------------------------------------------------------
+// server pushes { type: "browser_view", taskId, state, liveUrl? }. "open" drops a card with an
+// embedded live stream of that thread's browser; "paused"/"running"/"closed" update the badge on
+// the card already there. Ephemeral — never saved to history; they're gone on reload (the stream
+// URL dies with the session anyway).
+const browserCards = new Map(); // taskId -> { card, frame, badge }
+
+function handleBrowserView(msg) {
+  const { taskId, state, liveUrl } = msg;
+  let entry = browserCards.get(taskId);
+
+  if (state === "open") {
+    if (entry) { entry.card.remove(); browserCards.delete(taskId); } // stale card for a reused id — replace
+    const card = document.createElement("div");
+    card.className = "browser-card";
+    const head = document.createElement("div");
+    head.className = "bc-head";
+    head.innerHTML = '<span class="bc-title">🌐 browser</span><span class="bc-time"></span><span class="bc-badge"></span><button class="bc-stop" type="button">Stop</button>';
+    const frame = document.createElement("iframe");
+    frame.className = "bc-frame";
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("loading", "lazy");
+    frame.src = liveUrl || "about:blank";
+    card.appendChild(head);
+    card.appendChild(frame);
+    head.querySelector(".bc-time").textContent = now();
+    const stopBtn = head.querySelector(".bc-stop");
+    stopBtn.addEventListener("click", () => {
+      stopBtn.disabled = true;
+      stopBtn.textContent = "stopping…";
+      sendJSON({ type: "stop_thread", taskId });
+    });
+    scrollEl.appendChild(card);
+    entry = { card, frame, badge: head.querySelector(".bc-badge"), stopBtn };
+    browserCards.set(taskId, entry);
+    setBrowserBadge(entry, "running");
+    scrollToEnd();
+    return;
+  }
+
+  if (!entry) return; // paused/running/closed for a card we never saw open — ignore
+
+  if (state === "closed") {
+    entry.card.classList.add("closed");
+    entry.card.classList.remove("paused");
+    entry.frame.src = "about:blank";
+    if (entry.stopBtn) entry.stopBtn.remove();
+  } else if (state === "paused") {
+    entry.card.classList.add("paused");
+  } else if (state === "running") {
+    entry.card.classList.remove("paused");
+  }
+  setBrowserBadge(entry, state);
+}
+
+function setBrowserBadge(entry, state) {
+  const label = state === "closed" ? "✓ closed" : state === "paused" ? "⏸ paused" : "live";
+  const dot = state === "running" ? '<span class="live-dot"></span>' : "";
+  entry.badge.innerHTML = dot + label;
 }
 
 function systemLine(text) {

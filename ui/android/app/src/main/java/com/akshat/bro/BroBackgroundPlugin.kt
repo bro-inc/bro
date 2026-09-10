@@ -138,6 +138,16 @@ class BroBackgroundPlugin : Plugin() {
     call.resolve()
   }
 
+  /** Stop button on a browser-view card — forwards { type: "stop_thread", taskId } over the one
+   *  live bridge socket the service owns. Fire-and-forget; resolves even if the service isn't up. */
+  @PluginMethod
+  fun stopThread(call: PluginCall) {
+    val taskId = call.getString("taskId")
+    if (taskId == null) { call.reject("taskId is required"); return }
+    BroBackgroundService.instance?.stopThreadFromJs(taskId)
+    call.resolve()
+  }
+
   /** Text-mode toggle — OUTPUT only. On: the service renders the agent's reply as an 'agentText'
    *  chat message instead of speaking it via /tts. Off (default): spoken. Doesn't touch the mic.
    *  Resolves even if the service isn't up yet — re-applied on next start from app.js. */

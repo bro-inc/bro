@@ -37,7 +37,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
@@ -514,6 +514,13 @@ bridgeWss.on("connection", (ws, userId) => {
     if (msg.type === "cancel_user_message") {
       inFlight.get(msg.id)?.abort();
       inFlight.delete(msg.id);
+      return;
+    }
+
+    // Stop button on a browser-view card (ui/text) — end that thread now, so testing doesn't keep
+    // burning browser-use / model spend. Same as the main agent's own kill_thread.
+    if (msg.type === "stop_thread") {
+      if (msg.taskId) killThread(userId, msg.taskId);
       return;
     }
 

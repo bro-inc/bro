@@ -2989,13 +2989,19 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (QUIET_CONSOLE) {
     const { mkdirSync } = await import("node:fs");
     const { appendFile } = await import("node:fs/promises");
+    const { formatThreadLine } = await import("./thread-log-format.js");
     mkdirSync("thread-logs", { recursive: true });
     setLogSink((l) => void appendFile("diag.log", l + "\n").catch(() => {}));
     setTaskLogSink((l, taskId) => {
       appendFile("tasks.log", l + "\n").catch(() => {});
-      if (taskId) appendFile(`thread-logs/${taskId}.log`, l.replace("[task] ", "").replace(` [${taskId}]`, "") + "\n").catch(() => {});
+      if (taskId) {
+        const perThread = l.replace("[task] ", "").replace(` [${taskId}]`, "");
+        appendFile(`thread-logs/${taskId}.log`, perThread + "\n").catch(() => {});
+        const readable = formatThreadLine(perThread);
+        if (readable) appendFile(`thread-logs/${taskId}.txt`, readable).catch(() => {});
+      }
     });
-    console.log("(logs → diag.log / tasks.log / thread-logs/<id>.log; answer questions at the > prompt)");
+    console.log("(logs → diag.log / tasks.log / thread-logs/<id>.log + .txt; answer questions at the > prompt)");
   }
   const startedAt = Date.now();
   const stopResolver = startCliResolver(devUserId);

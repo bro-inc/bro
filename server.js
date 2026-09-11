@@ -40,6 +40,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+import { formatThreadLine } from "./thread-log-format.js";
 import { getShotById } from "./media.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
@@ -60,6 +61,11 @@ setLogSink(diagLog); // agent.js's main_agent_turn/maybe_surface_now_* lines lan
 // gave it, then every turn. Open one of those in vim to read a single thread end to end without
 // the interleave. Separate from diag.log so debugging the conversation never means scrolling past
 // a thread's 200 lines of DOM scraping.
+//
+// Alongside the raw .log we also write thread-logs/<taskId>.txt — the same content in the
+// human-readable shape (per turn: tools called, then reasoning, then what it said), via the
+// shared formatThreadLine. That's the one to open when debugging by eye; render-thread-logs.mjs
+// rebuilds every .txt from its .log if the formatter changes.
 mkdirSync("thread-logs", { recursive: true });
 function taskDiagLog(line, taskId) {
   const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
@@ -68,6 +74,8 @@ function taskDiagLog(line, taskId) {
   if (taskId) {
     const perThread = stamped.replace("[task] ", "").replace(` [${taskId}]`, ""); // drop the redundant tags
     appendFile(`thread-logs/${taskId}.log`, perThread + "\n").catch(() => {});
+    const readable = formatThreadLine(perThread);
+    if (readable) appendFile(`thread-logs/${taskId}.txt`, readable).catch(() => {});
   }
 }
 setTaskLogSink(taskDiagLog);

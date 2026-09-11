@@ -10,7 +10,10 @@
 
 import { randomBytes } from "node:crypto";
 
-const SHOT_TTL_MS = 30 * 60 * 1000;   // 30 min — long enough for a browsing session
+// The phone copies each shot into its own IndexedDB the moment it renders the bubble, so this
+// store only has to survive from "message sent" to "phone fetched it once" — an hour is plenty
+// even if the app was backgrounded when the reply landed.
+const SHOT_TTL_MS = 60 * 60 * 1000;
 const MAX_PER_TASK = 20;              // a thread that wants more than this is doing something wrong
 const MAX_BYTES_PER_TASK = 24 * 1024 * 1024; // ~24MB of PNGs per task, hard ceiling
 

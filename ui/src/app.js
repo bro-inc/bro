@@ -626,10 +626,66 @@ let chatLog = [];
 try { const raw = localStorage.getItem(CHAT_LOG_KEY); chatLog = raw ? JSON.parse(raw) : []; } catch {}
 if (!Array.isArray(chatLog)) chatLog = [];
 
+// chatLog entries: {side,text,err,at} | {img:{k},at} (screenshot, bytes in IndexedDB) |
+// {card:{taskId,state,liveUrl},at} (browser-view card). localStorage only holds these light
+// refs; screenshot bytes live in IndexedDB so they survive a server restart / TTL / reinstall.
+function trimAndSaveChatLog() {
+  if (chatLog.length > 400) chatLog = chatLog.slice(-400);
+  try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+}
+
+// --- local screenshot store (IndexedDB) ---------------------------------------------------------
+// A screenshot the app receives is fetched from the server ONCE and copied here, then rendered
+// from the local blob — so it's a real kept photo, not a link that 404s later.
+const IMG_DB = 'bro-media', IMG_STORE = 'img';
+let _imgDbP = null;
+function imgDB() {
+  return _imgDbP || (_imgDbP = new Promise((res, rej) => {
+    const r = indexedDB.open(IMG_DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(IMG_STORE);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+}
+async function imgPut(key, blob) {
+  const db = await imgDB();
+  await new Promise((res, rej) => {
+    const tx = db.transaction(IMG_STORE, 'readwrite');
+    tx.objectStore(IMG_STORE).put({ blob, at: Date.now() }, key);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+  if (Math.random() < 0.15) pruneImgStore().catch(() => {});
+}
+async function imgGet(key) {
+  try {
+    const db = await imgDB();
+    return await new Promise((res) => {
+      const rq = db.transaction(IMG_STORE).objectStore(IMG_STORE).get(key);
+      rq.onsuccess = () => res(rq.result && rq.result.blob || null);
+      rq.onerror = () => res(null);
+    });
+  } catch { return null; }
+}
+async function pruneImgStore(keep = 250) { // keep the newest N
+  const db = await imgDB();
+  const rows = await new Promise((res) => {
+    const out = [];
+    const rq = db.transaction(IMG_STORE).objectStore(IMG_STORE).openCursor();
+    rq.onsuccess = () => { const c = rq.result; if (!c) return res(out); out.push({ key: c.key, at: c.value && c.value.at || 0 }); c.continue(); };
+    rq.onerror = () => res(out);
+  });
+  if (rows.length <= keep) return;
+  rows.sort((a, b) => a.at - b.at);
+  const tx = db.transaction(IMG_STORE, 'readwrite');
+  for (const r of rows.slice(0, rows.length - keep)) tx.objectStore(IMG_STORE).delete(r.key);
+}
+
 function renderChatLog() {
   chatScroll.innerHTML = '';
+  browserCards.clear();
   for (const m of chatLog.slice(-250)) {
-    if (m.img) addChatImg(m.img, { replay: true, at: m.at });
+    if (m.card) buildBrowserCard(m.card.taskId, m.card.state, m.card.liveUrl);
+    else if (m.img) addChatImg(typeof m.img === 'string' ? { k: m.img } : m.img, { replay: true, at: m.at });
     else addChatMsg(m.side, m.text, m.err, { replay: true, at: m.at });
   }
 }
@@ -650,8 +706,7 @@ function addChatMsg(side, text, isError, { replay = false, at } = {}) {
   requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
   if (!replay) {
     chatLog.push({ side, text, err: !!isError, at: Date.now() });
-    if (chatLog.length > 300) chatLog = chatLog.slice(-300);
-    try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+    trimAndSaveChatLog();
   }
 }
 
@@ -685,30 +740,32 @@ BroBackground.addListener('userText', ({ text }) => {
   if (text && text.trim()) addChatMsg('me', text);
 });
 
-// A screenshot in the transcript — `path` is a server route like "/shot/<id>"; we add the origin
-// and session token here (an <img> can't set an Authorization header). Tap to view full-size.
-function addChatImg(path, { replay = false, at } = {}) {
+// A screenshot in the transcript. `src` is either a server path "/shot/<id>" (fresh — fetch it
+// once, copy into IndexedDB, render from the local blob and remember only its key) or {k: key}
+// (replay — load straight from IndexedDB, no server needed). Tap to view full-size.
+function addChatImg(src, { replay = false } = {}) {
   const row = document.createElement('div');
   row.className = 'chat-row bro';
   const img = document.createElement('img');
   img.className = 'chat-img';
-  // NOT loading="lazy" — a lazy image in a backgrounded WebView (the common case here: a thread
-  // finishes while the user's in another app) never fetches, so it'd stay blank until they scroll.
-  img.src = `${API_BASE}${path}?token=${encodeURIComponent(currentSessionToken || '')}`;
-  img.onerror = () => {
-    img.replaceWith(Object.assign(document.createElement('div'), {
-      className: 'chat-img-gone', textContent: 'screenshot expired',
-    }));
-  };
-  img.addEventListener('click', () => openImgOverlay(img.src));
+  const gone = (why) => img.replaceWith(Object.assign(document.createElement('div'), { className: 'chat-img-gone', textContent: why }));
+  img.addEventListener('click', () => { if (img.src) openImgOverlay(img.src); });
   row.appendChild(img);
   chatScroll.appendChild(row);
   requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
-  if (!replay) {
-    chatLog.push({ img: path, at: Date.now() });
-    if (chatLog.length > 300) chatLog = chatLog.slice(-300);
-    try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+
+  if (src && typeof src === 'object' && src.k) {
+    imgGet(src.k).then((blob) => { blob ? (img.src = URL.createObjectURL(blob)) : gone('screenshot unavailable'); });
+    return;
   }
+  if (typeof src !== 'string') { gone('screenshot unavailable'); return; }
+
+  const key = src; // "/shot/<id>" is a fine stable key for the local copy
+  const logIt = () => { if (!replay) { chatLog.push({ img: { k: key }, at: Date.now() }); trimAndSaveChatLog(); } };
+  fetch(`${API_BASE}${src}?token=${encodeURIComponent(currentSessionToken || '')}`)
+    .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+    .then((blob) => { img.src = URL.createObjectURL(blob); imgPut(key, blob).catch(() => {}); logIt(); })
+    .catch(() => { gone('screenshot expired'); logIt(); });
 }
 
 function openImgOverlay(src) {
@@ -724,54 +781,74 @@ function openImgOverlay(src) {
 // --- Live browser-view cards ------------------------------------------------------------------
 // The service forwards server 'browser_view' pushes here (see BroBackgroundService.handleBridgeMessage).
 // "open" drops a card into the transcript with an embedded live stream of that thread's cloud
-// browser; "paused"/"running"/"closed" update the badge on the card already there. Ephemeral —
-// not written to chatLog, gone on reload (the stream URL dies with the session anyway).
-const browserCards = new Map(); // taskId -> { card, frame, badge, stopBtn }
+// browser; "paused"/"running"/"closed" update it. Persisted into chatLog ({card:{taskId,state,
+// liveUrl}}) so it comes back on reload — with the live iframe still, if the thread's browser was
+// last known running/paused (the liveUrl is good for up to ~4h; if the session did end, the
+// live-view page just shows "disconnected").
+const browserCards = new Map(); // taskId -> { card, frame, badge, stopBtn, liveUrl }
 
 BroBackground.addListener('browserView', (msg) => handleBrowserView(msg || {}));
 
-function handleBrowserView({ taskId, state, liveUrl }) {
-  if (!taskId) return;
-  let entry = browserCards.get(taskId);
-
-  if (state === 'open') {
-    if (entry) entry.card.remove();
-    const card = document.createElement('div');
-    card.className = 'browser-card';
-    const head = document.createElement('div');
-    head.className = 'bc-head';
-    head.innerHTML =
-      '<span class="bc-title">🌐 browser</span>' +
-      '<span class="bc-badge"></span>' +
-      '<button class="bc-stop" type="button">Stop</button>';
-    const frame = document.createElement('iframe');
+function buildBrowserCard(taskId, state, liveUrl) {
+  const old = browserCards.get(taskId);
+  if (old) { old.card.remove(); browserCards.delete(taskId); }
+  const closed = state === 'closed';
+  const card = document.createElement('div');
+  card.className = 'browser-card' + (state === 'paused' ? ' paused' : closed ? ' closed' : '');
+  const head = document.createElement('div');
+  head.className = 'bc-head';
+  head.innerHTML =
+    '<span class="bc-title">🌐 browser</span>' +
+    '<span class="bc-badge"></span>' +
+    '<button class="bc-stop" type="button">Stop</button>';
+  card.appendChild(head);
+  let frame = null;
+  if (!closed && liveUrl) {
+    frame = document.createElement('iframe');
     frame.className = 'bc-frame';
     frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
     frame.setAttribute('referrerpolicy', 'no-referrer');
-    frame.setAttribute('loading', 'lazy');
-    frame.src = liveUrl || 'about:blank';
-    card.appendChild(head);
+    frame.src = liveUrl;
     card.appendChild(frame);
-    const stopBtn = head.querySelector('.bc-stop');
-    stopBtn.addEventListener('click', () => {
-      stopBtn.disabled = true;
-      stopBtn.textContent = 'stopping…';
-      BroBackground.stopThread({ taskId }).catch(() => {});
-    });
-    entry = { card, frame, badge: head.querySelector('.bc-badge'), stopBtn };
-    browserCards.set(taskId, entry);
-    chatScroll.appendChild(card);
-    setBrowserBadge(entry, 'running');
-    requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+  }
+  const stopBtn = head.querySelector('.bc-stop');
+  if (closed) stopBtn.remove();
+  else stopBtn.addEventListener('click', () => {
+    stopBtn.disabled = true;
+    stopBtn.textContent = 'stopping…';
+    BroBackground.stopThread({ taskId }).catch(() => {});
+  });
+  const entry = { card, frame, badge: head.querySelector('.bc-badge'), stopBtn, liveUrl: liveUrl || null };
+  browserCards.set(taskId, entry);
+  chatScroll.appendChild(card);
+  setBrowserBadge(entry, closed ? 'closed' : state === 'paused' ? 'paused' : 'running');
+  requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
+  return entry;
+}
+
+function persistCard(taskId, state, liveUrl) {
+  const existing = chatLog.find((m) => m.card && m.card.taskId === taskId);
+  if (existing) { existing.card.state = state; if (liveUrl) existing.card.liveUrl = liveUrl; }
+  else chatLog.push({ card: { taskId, state, liveUrl: liveUrl || null }, at: Date.now() });
+  trimAndSaveChatLog();
+}
+
+function handleBrowserView({ taskId, state, liveUrl }) {
+  if (!taskId) return;
+
+  if (state === 'open') {
+    buildBrowserCard(taskId, 'running', liveUrl);
+    persistCard(taskId, 'running', liveUrl);
     return;
   }
 
+  const entry = browserCards.get(taskId);
   if (!entry) return; // update for a card we never saw open
 
   if (state === 'closed') {
     entry.card.classList.add('closed');
     entry.card.classList.remove('paused');
-    entry.frame.src = 'about:blank';
+    if (entry.frame) entry.frame.src = 'about:blank';
     if (entry.stopBtn) entry.stopBtn.remove();
   } else if (state === 'paused') {
     entry.card.classList.add('paused');
@@ -779,6 +856,7 @@ function handleBrowserView({ taskId, state, liveUrl }) {
     entry.card.classList.remove('paused');
   }
   setBrowserBadge(entry, state);
+  persistCard(taskId, state, entry.liveUrl);
 }
 
 function setBrowserBadge(entry, state) {

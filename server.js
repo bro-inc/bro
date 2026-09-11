@@ -162,6 +162,15 @@ httpServer.on("request", (req, res) => {
   // bytes are gone after ~30 min. 404 once expired — the app shows a small "screenshot expired"
   // placeholder on error.
   if (req.method === "GET" && pathname.startsWith("/shot/")) {
+    // CORS: the WebView's own origin (http://localhost, per capacitor.config.json's
+    // androidScheme) is cross-origin from API_BASE (this Mac's LAN IP), and this route is loaded
+    // via `fetch` (not a plain <img src>, which isn't CORS-gated) so it can copy the bytes into
+    // IndexedDB — see addChatImg in ui/src/app.js. Without this header the browser silently
+    // discards a perfectly good 200 response before JS ever sees it, and fetch rejects with a
+    // bare "Failed to fetch" — which is exactly what was showing up as "screenshot expired" even
+    // though the server had served the image correctly every time. Every other route here already
+    // calls setCorsHeaders(); this one was just missed.
+    setCorsHeaders(res);
     const id = pathname.slice("/shot/".length);
     if (!verifySessionToken(searchParams.get("token"))) { res.writeHead(401); res.end(); return; }
     const shot = getShotById(id);

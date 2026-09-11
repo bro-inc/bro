@@ -2570,7 +2570,7 @@ function taskLog(taskId, event, data, { maxLen = 500 } = {}) {
   const line = typeof data === "string" ? data : JSON.stringify(data);
   const full = `[${ts}] [${taskId}] ${event}: ${line.slice(0, maxLen)}`;
   if (!QUIET_CONSOLE) console.log(`[task] ${full}`);
-  taskLogSink?.(`[task] ${full}`);
+  taskLogSink?.(`[task] ${full}`, taskId); // taskId passed so the sink can also fan out to a per-thread file
 }
 
 // Marks `taskId` as having earned grep — called right after a snapshot/diff result comes back,
@@ -2727,6 +2727,10 @@ function threadSystemPrompt() {
 }
 
 export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false } = {}) {
+  // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
+  // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
+  taskLog(taskId, "brief", { from_main: userPrompt });
+
   const messages = [
     {
       role: "system",
@@ -2983,10 +2987,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   // readable) but still writes it to diag.log / tasks.log for after-the-fact inspection —
   // the same sinks server.js installs.
   if (QUIET_CONSOLE) {
+    const { mkdirSync } = await import("node:fs");
     const { appendFile } = await import("node:fs/promises");
+    mkdirSync("thread-logs", { recursive: true });
     setLogSink((l) => void appendFile("diag.log", l + "\n").catch(() => {}));
-    setTaskLogSink((l) => void appendFile("tasks.log", l + "\n").catch(() => {}));
-    console.log("(logs → diag.log / tasks.log; answer questions at the > prompt)");
+    setTaskLogSink((l, taskId) => {
+      appendFile("tasks.log", l + "\n").catch(() => {});
+      if (taskId) appendFile(`thread-logs/${taskId}.log`, l.replace("[task] ", "").replace(` [${taskId}]`, "") + "\n").catch(() => {});
+    });
+    console.log("(logs → diag.log / tasks.log / thread-logs/<id>.log; answer questions at the > prompt)");
   }
   const startedAt = Date.now();
   const stopResolver = startCliResolver(devUserId);

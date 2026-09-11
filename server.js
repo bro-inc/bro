@@ -35,6 +35,7 @@
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread } from "./agent.js";
@@ -53,14 +54,21 @@ function diagLog(line) {
 }
 setLogSink(diagLog); // agent.js's main_agent_turn/maybe_surface_now_* lines land in diag.log — see setLogSink's own comment
 
-// A background task's own step-by-step internals (browsing tool calls, credential results,
-// spawn_tabs tabs) — separate file, separate sink, so debugging the main conversational
-// agent (diag.log) never means scrolling past however many dozens of lines one task's login flow
-// generated. Confirmed directly as a real debugging problem, by request.
-function taskDiagLog(line) {
+// A thread's own step-by-step internals (browsing tool calls, its reasoning, credential results).
+// Two destinations: the combined tasks.log (every thread interleaved, one timeline), and a
+// per-thread file thread-logs/<taskId>.log — self-contained, starts with the brief the main agent
+// gave it, then every turn. Open one of those in vim to read a single thread end to end without
+// the interleave. Separate from diag.log so debugging the conversation never means scrolling past
+// a thread's 200 lines of DOM scraping.
+mkdirSync("thread-logs", { recursive: true });
+function taskDiagLog(line, taskId) {
   const stamped = `[${new Date().toISOString().slice(11, 23)}] ${line}`;
   console.log(stamped);
   appendFile("tasks.log", stamped + "\n").catch(() => {});
+  if (taskId) {
+    const perThread = stamped.replace("[task] ", "").replace(` [${taskId}]`, ""); // drop the redundant tags
+    appendFile(`thread-logs/${taskId}.log`, perThread + "\n").catch(() => {});
+  }
 }
 setTaskLogSink(taskDiagLog);
 

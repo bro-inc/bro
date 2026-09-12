@@ -385,9 +385,7 @@ not-foregrounded case stays fully silent. It **always** mirrors the line to the 
 `agentText`, and every
 dispatched voice segment is mirrored as `userText` — so `#chatScroll` is the full scrollable
 history (voice + typed), persisted to `localStorage` (`bro-chat-log`), shown whenever text
-mode is on. Also a standalone page at `GET /text` off the API server (`ui/text/`) — same
-`/bridge` + `mainAgentTurn` path, no app build. Android only so far; iOS `speak()` needs the
-matching branch.
+mode is on. Android only so far; iOS `speak()` needs the matching branch.
 
 Sign-in: Google Sign-In (`@capawesome/capacitor-google-sign-in`) or a dev-only no-login path
 (`/auth/dev`, gated by `ALLOW_DEV_LOGIN=1` — never set in production) that issues a session
@@ -408,7 +406,8 @@ failure). A rearmable giveup timer returns to wake-word-only listening if nothin
 said.
 
 **Style**: every reply is told to talk like a 20-year-old friend texting — a few lines, not
-a paragraph, opinionated, casual — and never to expose internal machinery (tasks, tools,
+a paragraph, opinionated, casual, lowercase by default with ALL CAPS only for the word or two
+you'd actually raise your voice on — and never to expose internal machinery (tasks, tools,
 "running in the background") the way a status report would. Voice-only framing is explicit
 in the task-agent system prompt too: the person can never see the browser or any screen, so
 every question/summary has to describe what's actually there in words, never "does this look

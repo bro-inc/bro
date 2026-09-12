@@ -66,7 +66,7 @@ export function notify(userId, type, payload = {}) {
   } catch {}
 }
 
-// Live browser-view push — ui/text renders these as a card with an embedded stream so someone
+// Live browser-view push — the client renders these as a card with an embedded stream so someone
 // testing on their phone can watch what a thread's browser is actually doing behind the scenes.
 // Keyed by taskId so the client updates the right card. `state`: "open" (carries `liveUrl`),
 // "paused" (thread parked — browser idle, not closed), "running" (resumed), "closed" (torn down,

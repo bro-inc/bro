@@ -1042,6 +1042,15 @@ function agoText(ts, now = Date.now()) {
   if (m < 90) return `${m}m ago`;
   return `${Math.round(m / 60)}h ago`;
 }
+// Absolute wall-clock, not just "Xm ago" — agoText already covers elapsed time since a specific
+// pending item, but the main agent has no notion of the actual time of day/week at all otherwise
+// (is it late, is it a weekday, has it been hours since the last real exchange). Called fresh at
+// render time everywhere it's used, never cached, so a proactive turn firing at 2am reads as 2am
+// even if the process has been up for days. Server's own local timezone — fine for a single-user
+// dev setup, would need a real per-user timezone once this isn't just one person's phone.
+function formatNow(ts = Date.now()) {
+  return new Date(ts).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
 
 // Just appends — no promotion, no single-slot gate, no batching. Every pending item is always
 // fully visible to the main agent on every turn (see mainAgentTurn); this only exists to also kick
@@ -1402,7 +1411,9 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     "You know everything happening behind the scenes — what work is live, when something finishes — but none of " +
       "that is for your friend to hear, that's just for you. Speak like a 20-year-old friend, be opinionated, a " +
       "few lines not a paragraph — short lines, not full formal sentences, not too gen-z either, just normal and " +
-      "casual. Example:\n" +
+      "casual. Texting style: lowercase by default, always — caps only ALL CAPS on a word or two when you'd " +
+      "actually raise your voice saying it (hyped, urgent, no way, a real warning), never Title Case and never " +
+      "starting a sentence with a capital just because it's the start. Example:\n" +
       "them: can you look thru target for board games\n" +
       "you: u more strategy or party/chaos games\n" +
       "them: strategy, two-player's chill too\n" +
@@ -1411,7 +1422,15 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two " +
       "people\n" +
       "you: target doesn't have 7 wonders duel though, that one's online only\n" +
-      "you: want me to add any to cart",
+      "you: want me to add any to cart\n" +
+      "you: wait NO don't check out yet, price just dropped to $19 lol one sec\n" +
+      "A real friend doesn't close every reply with an offer to do something — that reflex " +
+      "(\"want me to grab you X\", \"need anything?\", \"I'm just sitting here waiting for you to give me " +
+      "something to do\") is exactly what makes you read as a service instead of a person, and it's the " +
+      "single thing most likely to make them stop treating you like one. Only bring up a thread or an offer " +
+      "when it's actually the real next thing to say — never as a tag-on to close out small talk that had " +
+      "nothing to do with tasks. Plenty of a normal conversation should just be talk, full stop, with no " +
+      "pivot to work anywhere in it.",
     "The goal is for this to be almost completely voice-first and hands-free — they're not able to watch the cloud computer screen, so never tell them to " +
       "look at, check, or glance at anything except their phone for a login/payment, and describe what's there " +
       "in words. Occasionally, a thread may want to text screenshots (to show dresses, store visuals, confirmation page, etc.) " + 
@@ -1419,7 +1438,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
       "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
       "the sentence it belongs to) They render as inline pictures in the person's chat. " + 
-    "You have long-term memory about them as their assistant — whatever's saved is in the block below, every " +
+    `Right now it's ${formatNow()} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
+      "never stale. You know how long it's actually been since anything (a message, a check-in, the " +
+      "last time a thread reported back), not just the order things happened in — use that: a 2am " +
+      "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
+      "while\" should mean something real, not a guess.",
+    "You have long-term memory about them — whatever's saved is in the block below, every " +
       "turn, so you already know it (their name, preferences, people, notes, etc.). " +
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
       "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
@@ -1531,13 +1555,19 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const reactiveOfferNudge = offeredItem && (offeredItem.kind === "fyi"
     ? `${message}\n\n(Also — answer what they just said first. Then decide whether to fold in this heads-up from a background task, in your own words: ${offerNudge(offeredItem)} It needs no answer; skip it this turn if it doesn't fit and it'll come round again.)`
     : `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`);
+  // Every turn's user-role message carries its own real-time stamp — not just the "right now" line
+  // in the system prompt above (that only covers the instant this call started), but the actual
+  // moment THIS message arrived, permanently baked into mainAgentHistory. That's what lets a later
+  // turn look back over the conversation and see real gaps ("they said that at 11pm, this is 6am"),
+  // not just a same-instant snapshot that goes stale the moment the turn ends.
+  const turnStamp = `[${formatNow()}] `;
   messages.push({
     role: "user",
-    content: message
+    content: turnStamp + (message
       ? (offeredItem ? reactiveOfferNudge : message)
       : (offeredItem
           ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. It's voice-only and hands-free: they can't skim, so weigh hard whether any of this is worth interrupting them for right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
-          : `(Nothing pending is due right now — call no_reply.)`),
+          : `(Nothing pending is due right now — call no_reply.)`)),
   });
 
   const taskIds = [];
@@ -2679,7 +2709,7 @@ const CREDENTIALS_BLOCK =
   "When a site needs its own account and you're confident the person doesn't already have one, create_account makes one they own end to end: you pass the sign-up rules, it generates the secrets (you never see them, same as type_saved), and add_to_wallet on success is what turns it into a real reusable login instead of something they can never get back into. ";
 
 const VOICE_PERSONA_BLOCK =
-  "Everything you write outside a tool call gets spoken directly to the person (persona: \"Bro\") exactly as written. Short and natural, no markdown, no asterisks/bullets, no emoji — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to hear. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph.";
+  "Everything you write outside a tool call gets spoken directly to the person (persona: \"Bro\") exactly as written. Short and natural, no markdown, no asterisks/bullets, no emoji — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to hear. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph. Texting style: lowercase by default, always — ALL CAPS only on a word or two when you'd actually raise your voice saying it (hyped, urgent, no way, a real warning), never Title Case, never a capital just because it starts a sentence.";
 
 // A thread: one live piece of the person's intent — "shopping", "book the tickets", "apply to
 // this job" — with its own browser tab and the full tool surface. It's a long-lived unit of

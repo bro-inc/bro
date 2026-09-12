@@ -291,7 +291,7 @@ export function drainRecentDownloads(taskId) {
 const buSessions = new Map();
 const cloudDownloadsPulled = new Map();
 
-// Live browser-view (see bridge.js's browserView / ui/text). `taskOwner` lets closePage —
+// Live browser-view (see bridge.js's browserView). `taskOwner` lets closePage —
 // which only gets a taskId — still address the right user's socket. `liveViewUrls` holds the
 // Browser Use liveUrl per task (never logged: it embeds the session credential) and doubles as
 // "does this task have a watchable browser at all" for agent.js's pause/resume pushes.

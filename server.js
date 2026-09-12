@@ -142,20 +142,6 @@ httpServer.on("request", (req, res) => {
     diagLog(`[diag] ${req.method} ${pathname} received`); // diagLog's own prefix already timestamps this
   }
 
-  // Text-mode chat UI (ui/text/) — a plain WhatsApp-style page for typing back and forth with the
-  // main agent over the SAME /bridge socket + mainAgentTurn path the voice app uses, so it's real
-  // end-to-end iteration with no STT/TTS in the way. Served straight off this process so `npm run
-  // server` is the only thing you need running. Static, tiny, allow-listed to two files with no
-  // path handling — nothing else under ui/ is reachable.
-  if (req.method === "GET" && (pathname === "/text" || pathname === "/text/" || pathname === "/text/index.html" || pathname === "/text/main.js")) {
-    const file = pathname === "/text/main.js" ? "ui/text/main.js" : "ui/text/index.html";
-    const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8";
-    readFile(new URL(file, import.meta.url))
-      .then((buf) => { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(buf); })
-      .catch(() => { res.writeHead(404); res.end("not found"); });
-    return;
-  }
-
   // GET /shot/<id>?token=<session> — an ephemeral screenshot a thread grabbed while browsing
   // (media.js), loaded by an <img> in the chat transcript. Session-token-gated (via query param,
   // since <img> can't send an Authorization header); the id itself is 128-bit random and the
@@ -558,7 +544,7 @@ bridgeWss.on("connection", (ws, userId) => {
       return;
     }
 
-    // Stop button on a browser-view card (ui/text) — end that thread now, so testing doesn't keep
+    // Stop button on a browser-view card — end that thread now, so testing doesn't keep
     // burning browser-use / model spend. Same as the main agent's own kill_thread.
     if (msg.type === "stop_thread") {
       if (msg.taskId) killThread(userId, msg.taskId);

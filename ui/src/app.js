@@ -690,6 +690,12 @@ function renderChatLog() {
   }
 }
 
+// Shared by every transcript row (text bubble, screenshot, browser-view card) so a timestamp
+// always reads the same way, whether freshly received or replayed from chatLog on reload.
+function formatChatTime(at) {
+  return (at ? new Date(at) : new Date()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 function addChatMsg(side, text, isError, { replay = false, at } = {}) {
   const row = document.createElement('div');
   row.className = `chat-row ${side === 'me' ? 'me' : 'bro'}`;
@@ -698,8 +704,7 @@ function addChatMsg(side, text, isError, { replay = false, at } = {}) {
   bubble.textContent = text;
   const meta = document.createElement('span');
   meta.className = 'chat-meta';
-  const when = at ? new Date(at) : new Date();
-  meta.textContent = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  meta.textContent = formatChatTime(at);
   bubble.appendChild(meta);
   row.appendChild(bubble);
   chatScroll.appendChild(row);
@@ -743,14 +748,22 @@ BroBackground.addListener('userText', ({ text }) => {
 // A screenshot in the transcript. `src` is either a server path "/shot/<id>" (fresh — fetch it
 // once, copy into IndexedDB, render from the local blob and remember only its key) or {k: key}
 // (replay — load straight from IndexedDB, no server needed). Tap to view full-size.
-function addChatImg(src, { replay = false } = {}) {
+function addChatImg(src, { replay = false, at } = {}) {
+  at = at ?? Date.now(); // pin one timestamp for both the label and what gets logged below
   const row = document.createElement('div');
   row.className = 'chat-row bro';
+  const wrap = document.createElement('div');
+  wrap.className = 'chat-img-wrap';
   const img = document.createElement('img');
   img.className = 'chat-img';
   const gone = (why) => img.replaceWith(Object.assign(document.createElement('div'), { className: 'chat-img-gone', textContent: why }));
   img.addEventListener('click', () => { if (img.src) openImgOverlay(img.src); });
-  row.appendChild(img);
+  wrap.appendChild(img);
+  const meta = document.createElement('span');
+  meta.className = 'chat-meta chat-meta-img';
+  meta.textContent = formatChatTime(at);
+  wrap.appendChild(meta);
+  row.appendChild(wrap);
   chatScroll.appendChild(row);
   requestAnimationFrame(() => { chatScroll.scrollTop = chatScroll.scrollHeight; });
 
@@ -761,7 +774,7 @@ function addChatImg(src, { replay = false } = {}) {
   if (typeof src !== 'string') { gone('screenshot unavailable'); return; }
 
   const key = src; // "/shot/<id>" is a fine stable key for the local copy
-  const logIt = () => { if (!replay) { chatLog.push({ img: { k: key }, at: Date.now() }); trimAndSaveChatLog(); } };
+  const logIt = () => { if (!replay) { chatLog.push({ img: { k: key }, at }); trimAndSaveChatLog(); } };
   fetch(`${API_BASE}${src}?token=${encodeURIComponent(currentSessionToken || '')}`)
     .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
     .then((blob) => { img.src = URL.createObjectURL(blob); imgPut(key, blob).catch(() => {}); logIt(); })

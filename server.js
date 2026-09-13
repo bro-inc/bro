@@ -38,7 +38,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { formatThreadLine } from "./thread-log-format.js";
 import { getShotById } from "./media.js";
@@ -236,6 +236,38 @@ httpServer.on("request", (req, res) => {
     setCorsHeaders(res);
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  // Clears the server-side conversation memory (agent.js's mainAgentHistory) for the calling
+  // user — the "clear texts" button in the UI. The client wipes its own local transcript on its
+  // own; this is just so the agent actually forgets too, rather than the next turn still seeing
+  // everything before the clear.
+  if (pathname === "/chat/clear" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/chat/clear" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        clearMainAgentHistory(userId);
+        res.writeHead(204);
+        res.end();
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
     return;
   }
 

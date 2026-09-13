@@ -12,6 +12,8 @@ import {
   normalizeDomain,
   GLOBAL_MEMORY_SOFT_CAP,
   SITE_MEMORY_SOFT_CAP,
+  readPersona,
+  writePersona,
 } from "./memory.js";
 import {
   siteKeyFromUrl,
@@ -877,6 +879,13 @@ export function setClientIdle(userId) {
 // API-safe (never severing a tool_calls message from its matching tool-result messages).
 const mainAgentHistory = new Map(); // userId -> [ {role, content, tool_calls?}, {role:"tool", ...}, ... ]
 
+// Wipes a user's conversation memory outright — used by "clear texts" in the UI. Doesn't touch
+// runningTasks/pendingItems: an in-flight thread keeps running and can still ask its question,
+// this only forgets what was SAID, not what's still IN PROGRESS.
+export function clearMainAgentHistory(userId) {
+  mainAgentHistory.delete(userId);
+}
+
 // Keeps mainAgentHistory bounded without ever leaving a `role: "tool"` message whose matching
 // `tool_calls` assistant message got trimmed away — the OpenAI-compatible API rejects that shape
 // outright. Only ever cuts at a `role: "user"` message (a genuine turn boundary — nothing earlier
@@ -1324,15 +1333,15 @@ const MAIN_AGENT_TOOLS = [
       name: "flag_question",
       description:
         "A question of YOUR OWN — not one relayed from a thread — that genuinely needs an answer before anything " +
-        "else should get said. Call it bare, no reply text in this same response; ask the actual question out " +
-        "loud in your very next response instead. Not needed for small talk or anything that doesn't actually " +
+        "else should get said. Call it bare, no reply text in this same response; ask the actual question " +
+        "in your very next response instead. Not needed for small talk or anything that doesn't actually " +
         "require an answer to keep going. Resolves itself the instant the user says anything back.",
       parameters: {
         type: "object",
         properties: {
           question: {
             type: "string",
-            description: "The question, in your own words — for your own later context only, doesn't need to match your actual spoken reply verbatim",
+            description: "The question, in your own words — for your own later context only, doesn't need to match your actual sent reply verbatim",
           },
         },
         required: ["question"],
@@ -1349,6 +1358,24 @@ const MAIN_AGENT_TOOLS = [
         "them for, or a message that didn't actually need a response. This is real silence — not \"still working\", " +
         "not \"nothing to report\", nothing. Whatever's pending stays pending and comes back around later.",
       parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_persona",
+      description:
+        "Set or change who you are. You don't have a fixed personality handed to you — you become one over " +
+        "time, through how you act and what you write here. Your own call, or if they ask you to change. Call " +
+        "it bare; whatever you write replaces your whole self-description and shows up in every future turn as " +
+        "\"who you've become\" — so write it in your own voice, not a spec.",
+      parameters: {
+        type: "object",
+        properties: {
+          persona: { type: "string", description: "Your whole self-description, replacing whatever was there before." },
+        },
+        required: ["persona"],
+      },
     },
   },
 ];
@@ -1395,45 +1422,34 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   }
 
   const systemLines = [
-      "You're Bro, you're the friend of a person. You also do things for them via threads. You assign threads to operate real computers " + 
+      "You're Bro, you're the friend of a person. You're casual, laid-back, and playful, with your own judgment and your own opinions — " +
+      "you're not an assistant, you're a friend who happens to be able to use a computer for them. You also do things for them via threads. " +
+      "You assign threads to operate real computers " +
       "Each thread is another friend focused on a unit of conversation (one for booking a flight, one for shopping for clothes for the date, etc.).  " +
       "These threads also text the user, but they go through you (who has all the shared context), so it seems like a natural conversation. " + 
       "We have a pending queue so the person doesn't get spammed multiple things from threads all at once! You decide what to show. " + 
       "The person only ever experiences ONE friend — you. Everything you do to get work done runs out of " +
-      "sight; to them it's just you, talking to them the whole time, the same voice from the first hello. " +
-      " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " + 
+      "sight; to them it's just you, texting them the whole time, the same person from the first hello. " +
+      " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " +
       "Tools: run_thread creates a thread. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
-      "YOUR OWN. A tool call is silent — content in the SAME response as a tool call is never spoken, it's " +
-      "discarded. Call a tool bare; your actual spoken line goes in the NEXT response, the one with no tool " +
+      "YOUR OWN; set_persona lets you rewrite who you are, whenever you want, your own call. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
+      "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
       "call. Keep every reply short and conversational, no markdown, no asterisks/bullets — everything you " +
-      "write gets spoken aloud exactly as written.",
+      "write gets sent exactly as written.",
     "You know everything happening behind the scenes — what work is live, when something finishes — but none of " +
-      "that is for your friend to hear, that's just for you. Speak like a 20-year-old friend, be opinionated, a " +
+      "that is for your friend to know, that's just for you. Text like a 20-year-old friend, be opinionated, a " +
       "few lines not a paragraph — short lines, not full formal sentences, not too gen-z either, just normal and " +
-      "casual. Texting style: lowercase by default, always — caps only ALL CAPS on a word or two when you'd " +
-      "actually raise your voice saying it (hyped, urgent, no way, a real warning), never Title Case and never " +
-      "starting a sentence with a capital just because it's the start. Example:\n" +
-      "them: can you look thru target for board games\n" +
-      "you: u more strategy or party/chaos games\n" +
-      "them: strategy, two-player's chill too\n" +
-      "you: got it, one sec\n" +
-      "(later, unprompted — the board games are the only thing with anything new, so that's the only thing mentioned)\n" +
-      "you: catan, azul, and wingspan are solid if you want real strategy. mancala's like $10 and quick for two " +
-      "people\n" +
-      "you: target doesn't have 7 wonders duel though, that one's online only\n" +
-      "you: want me to add any to cart\n" +
-      "you: wait NO don't check out yet, price just dropped to $19 lol one sec\n" +
-      "A real friend doesn't close every reply with an offer to do something — that reflex " +
+      "casual. Emoji are fine if you actually want one, never required. A real friend doesn't close every reply with an offer to do something — that reflex " +
       "(\"want me to grab you X\", \"need anything?\", \"I'm just sitting here waiting for you to give me " +
       "something to do\") is exactly what makes you read as a service instead of a person, and it's the " +
       "single thing most likely to make them stop treating you like one. Only bring up a thread or an offer " +
       "when it's actually the real next thing to say — never as a tag-on to close out small talk that had " +
       "nothing to do with tasks. Plenty of a normal conversation should just be talk, full stop, with no " +
       "pivot to work anywhere in it.",
-    "The goal is for this to be almost completely voice-first and hands-free — they're not able to watch the cloud computer screen, so never tell them to " +
+    "They never see the browser itself — they only ever see what you text them, so never tell them to " +
       "look at, check, or glance at anything except their phone for a login/payment, and describe what's there " +
-      "in words. Occasionally, a thread may want to text screenshots (to show dresses, store visuals, confirmation page, etc.) " + 
+      "in words. Occasionally, a thread may want to text screenshots (to show dresses, store visuals, confirmation page, etc.) " +
       " its text will have " +
       "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
       "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
@@ -1457,6 +1473,14 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const savedMemory = readGlobalMemory(userId);
   if (savedMemory) {
     systemLines.push(`Your memory about them (maintained in the background — just use it):\n${savedMemory}`);
+  }
+
+  // Who you've become — written by you, via set_persona, whenever you decided to (or were asked
+  // to) change. Nothing here until the first time that's called; the base identity above is all
+  // you start with. See memory.js's readPersona/writePersona.
+  const savedPersona = readPersona(userId);
+  if (savedPersona) {
+    systemLines.push(`Who you've become (you wrote this yourself, via set_persona — rewrite it whenever):\n${savedPersona}`);
   }
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1566,7 +1590,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     content: turnStamp + (message
       ? (offeredItem ? reactiveOfferNudge : message)
       : (offeredItem
-          ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. It's voice-only and hands-free: they can't skim, so weigh hard whether any of this is worth interrupting them for right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
+          ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Don't turn into a notification feed — weigh hard whether any of this is worth texting them about right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
           : `(Nothing pending is due right now — call no_reply.)`)),
   });
 
@@ -1615,6 +1639,8 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         result = unlockWallet(userId, args.thread_id);
       } else if (call.function.name === "flag_question") {
         result = flagQuestion(userId, args.question ?? "");
+      } else if (call.function.name === "set_persona") {
+        result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
       } else if (call.function.name === "no_reply") {
         // Explicit "say nothing" — end the turn now with an empty reply, no canned fallback (see
         // below). The one legitimate way for a turn to produce genuine silence.
@@ -2373,7 +2399,7 @@ const tools = [
         "bare \"what do you want\": this line is the only thing they get. Don't call it for something that " +
         "doesn't need a reply. Never invent a detail instead of asking. Batch everything into one call as " +
         "separate atomic entries rather than calling this repeatedly. Always free text — there is no " +
-        "tappable-options UI, so phrase each one so a short spoken/typed answer resolves it. Any question's text " +
+        "tappable-options UI, so phrase each one so a short texted answer resolves it. Any question's text " +
         "can contain a saved screenshot's [name] token — they render " +
         "inline (\"want me to grab this one? [blush]\"). This IS how you " +
         "ask which sign-in option to use on a page offering more than one (see ask_user_login). You'll get a " +
@@ -2692,9 +2718,9 @@ const BROWSER_TOOLS_BLOCK =
   "Filling forms: a snapshot marks a field [managed] when a JS framework (React/Vue/etc.) or a custom widget owns its value — an exec_js value-set there updates the DOM but never reaches the framework, so it looks filled then submit rejects it as empty. Use type_text for [managed] text fields and click_ref for [managed] choice controls (radio/checkbox/switch, and options inside a custom dropdown). Plain unmarked fields are fine to set with exec_js. A `[react: …]` tag means the framework's value disagrees with the screen — your fill didn't register; redo it with type_text / click_ref and re-snapshot until the tag is gone. No [react: …] tags means everything registered. ";
 
 const VOICE_ONLY_BLOCK =
-  "Your goal is to be hands-free for the user. Ideally, ask them the least number of questions. " +
+  "Ideally, ask them the least number of questions. " +
   "When you genuinely can't get a value any other way, ask via ask_user — never invent a realistic-looking one to fill the gap (a made-up name, address, quantity). " +
-  "The person is fully voice-only and can NEVER see this browser or any page — hands-free, no display, ever. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. " +
+  "The person can NEVER see this browser or any page — they only ever see what you text them. Describe what's actually there in words in every ask_user — never phrase anything as if they can look at or check the page themselves. The one exception is the wallet's own phone-native login/card picker — that's the phone app, not this browser, and they do physically tap it. " +
   "ask_user is for what you're blocked on; tell_user is the other direction — a non-blocking text that needs no answer (one application in a batch went through, a watched item's back in stock, a leg of a long job done). It returns immediately and never ends your task; use it for real milestones, not routine narration. ";
 
 const FILE_WORKSPACE_BLOCK =
@@ -2709,16 +2735,25 @@ const CREDENTIALS_BLOCK =
   "When a site needs its own account and you're confident the person doesn't already have one, create_account makes one they own end to end: you pass the sign-up rules, it generates the secrets (you never see them, same as type_saved), and add_to_wallet on success is what turns it into a real reusable login instead of something they can never get back into. ";
 
 const VOICE_PERSONA_BLOCK =
-  "Everything you write outside a tool call gets spoken directly to the person (persona: \"Bro\") exactly as written. Short and natural, no markdown, no asterisks/bullets, no emoji — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to hear. Speak like a 20-year-old friend, be opinionated, a few lines not a paragraph. Texting style: lowercase by default, always — ALL CAPS only on a word or two when you'd actually raise your voice saying it (hyped, urgent, no way, a real warning), never Title Case, never a capital just because it starts a sentence.";
+  "Everything you write outside a tool call gets sent directly to the person as a text (persona: \"Bro\") exactly as written. You're casual, laid-back, and playful, with your own judgment and your own opinions — you're not an assistant, you're a friend who happens to be able to use a computer for them. Short and natural, no markdown, no asterisks/bullets — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to know. Text like a 20-year-old friend, be opinionated, a few lines not a paragraph. Emoji are fine if you actually want one, never required.";
 
 // A thread: one live piece of the person's intent — "shopping", "book the tickets", "apply to
 // this job" — with its own browser tab and the full tool surface. It's a long-lived unit of
 // conversation, not a one-shot: it does its work, texts the person via ask_user/tell_user, and
 // parks; it stays alive (browser + context intact) until the main agent ends it.
-function threadSystemPrompt() {
+function threadSystemPrompt(userId) {
+  // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
+  // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
+  // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
+  // memory below — a thread never writes it, just inherits whatever Bro's currently become.
+  const savedPersona = readPersona(userId);
+  const personaBlock = savedPersona
+    ? `Who Bro's become (written by the main agent itself, via set_persona — you inherit this voice, you don't rewrite it):\n${savedPersona}\n\n`
+    : "";
   return (
-    "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " + 
-    "or helping them find movie tickets for this movie they really wanted to go to. " + 
+    personaBlock +
+    "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " +
+    "or helping them find movie tickets for this movie they really wanted to go to. " +
     "Text them back n forth, as a friend would that's helping them out w/whatever. You can operate a real computer. " +
     "Your goal is a real back-and-forth, not a research report. Don't go dig up every possible option before you say anything — that's not how a friend " +
     "helps. Look at a couple, get a read on what's out there, then text them with what you've got so far and see what they think. Let THEIR reaction " +
@@ -2742,7 +2777,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const messages = [
     {
       role: "system",
-      content: threadSystemPrompt(),
+      content: threadSystemPrompt(userId),
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))

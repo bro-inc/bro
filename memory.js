@@ -22,6 +22,7 @@ import { workspaceDir } from "./files.js";
 // to stay small.
 export const GLOBAL_MEMORY_SOFT_CAP = 12_000; // chars
 export const SITE_MEMORY_SOFT_CAP = 6_000;
+export const PERSONA_SOFT_CAP = 2_000;
 
 // Created on first touch (any read below hits this).
 function memoryDir(userId) {
@@ -80,5 +81,19 @@ export function siteMemoryForUrl(userId, url) {
   return "";
 }
 
-// There is no write helper here on purpose — the ONLY writer is the memory subagent in agent.js,
-// editing these files with `shell` (sed -i / here-doc / >>). memory.js stays read-only.
+// There is no write helper for global/site memory here on purpose — the ONLY writer for those is
+// the memory subagent in agent.js, editing these files with `shell` (sed -i / here-doc / >>).
+
+// Persona is different: it's Bro's own self-description, not a note about the user, so it's
+// written directly by the main agent itself (the set_persona tool in agent.js) rather than by a
+// background pass. Whatever's here gets spliced back into every future system prompt — same
+// "who you've become, you wrote this" loop as conversation-memory's friend.py.
+export function readPersona(userId) {
+  return readTrim(path.join(memoryDir(userId), "persona.md"));
+}
+
+export function writePersona(userId, text) {
+  const trimmed = String(text || "").trim().slice(0, PERSONA_SOFT_CAP);
+  fs.writeFileSync(path.join(memoryDir(userId), "persona.md"), trimmed + "\n");
+  return trimmed;
+}

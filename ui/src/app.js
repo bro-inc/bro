@@ -216,6 +216,7 @@ const overlay = document.getElementById('overlay');
 const sheetBody = document.getElementById('sheetBody');
 const textModeToggle = document.getElementById('textModeToggle');
 const handsOffToggle = document.getElementById('handsOffToggle');
+const clearChatBtn = document.getElementById('clearChatBtn');
 const chatScroll = document.getElementById('chatScroll');
 
 // Robot is a static logo now — no mouth/idle animation. Kept as a named placeholder (rather
@@ -877,6 +878,33 @@ function setBrowserBadge(entry, state) {
   const dot = state === 'running' ? '<span class="bc-dot"></span>' : '';
   entry.badge.innerHTML = dot + label;
 }
+
+// Wipes the transcript everywhere it lives: the DOM, the in-memory/localStorage log, the
+// IndexedDB screenshot store, any live browser-view cards, and — via /chat/clear — the agent's
+// own server-side conversation memory (mainAgentHistory), so the next turn really does start
+// fresh instead of the agent still remembering everything that was just cleared on screen.
+async function clearChatLog() {
+  chatLog = [];
+  trimAndSaveChatLog();
+  chatScroll.innerHTML = '';
+  browserCards.clear();
+  try {
+    const db = await imgDB();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(IMG_STORE, 'readwrite');
+      tx.objectStore(IMG_STORE).clear();
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+  } catch {}
+  try {
+    await fetch(`${API_BASE}/chat/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: currentSessionToken }),
+    });
+  } catch {} // best-effort — local transcript is already cleared either way
+}
+clearChatBtn.addEventListener('click', () => { clearChatLog(); });
 
 renderChatLog();
 

@@ -293,10 +293,11 @@ const cloudDownloadsPulled = new Map();
 
 // Live browser-view (see bridge.js's browserView). `taskOwner` lets closePage —
 // which only gets a taskId — still address the right user's socket. `liveViewUrls` holds the
-// Browser Use liveUrl per task (never logged: it embeds the session credential) and doubles as
-// "does this task have a watchable browser at all" for agent.js's pause/resume pushes.
+// per-task live view URL (never logged: it embeds a session/proxy credential) — Browser Use's
+// own hosted liveUrl, or cloud-browser's own /view/<targetId> page for REMOTE_CDP_URL — and
+// doubles as "does this task have a watchable browser at all" for agent.js's pause/resume pushes.
 const taskOwner = new Map();     // taskId -> userId
-const liveViewUrls = new Map();  // taskId -> Browser Use liveUrl
+const liveViewUrls = new Map();  // taskId -> live view URL
 export function hasLiveBrowser(taskId) { return liveViewUrls.has(taskId); }
 
 // taskIds that have been killed (Stop button / kill_thread) — resolvePage refuses to open a
@@ -459,6 +460,27 @@ async function resolvePage(taskId, userId) {
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);
+
+  // REMOTE_CDP_URL has no hosted liveUrl the way Browser Use Cloud does — cloud-browser's own
+  // proxy serves one instead. Its /view/<targetId> page opens a CDP screencast over a second
+  // websocket and redraws each JPEG frame, so it can be embedded exactly like Browser Use's
+  // liveUrl (see the existing browser-card iframe in ui/text/app.js — unchanged). LOCAL_CDP_URL
+  // is left out on purpose: that's a visible Chrome on the dev machine, nothing to stream.
+  if (process.env.REMOTE_CDP_URL) {
+    try {
+      const cdp = await context.newCDPSession(page);
+      const { targetInfo } = await cdp.send("Target.getTargetInfo");
+      const liveUrl = `${process.env.REMOTE_CDP_URL.replace(/\/+$/, "")}/view/${targetInfo.targetId}` +
+        (process.env.REMOTE_CDP_TOKEN ? `?token=${encodeURIComponent(process.env.REMOTE_CDP_TOKEN)}` : "");
+      taskOwner.set(taskId, userId);
+      liveViewUrls.set(taskId, liveUrl);
+      browserView(userId, taskId, "open", { liveUrl });
+    } catch (e) {
+      // Best-effort: a thread's browser still works with no live view if this fails.
+      console.error(`live view setup failed for ${taskId}:`, e);
+    }
+  }
+
   return page;
 }
 

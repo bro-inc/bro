@@ -375,17 +375,18 @@ function sendUserMessage(text) {
 async function revealReply(text, shots) {
   hideTyping();
   const chunks = (text || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
-  if (!chunks.length) { awaitingReply = false; return; }
+  if (!chunks.length) { awaitingReply = false; sendClientIdle(); return; }
   for (let i = 0; i < chunks.length; i++) {
     if (i > 0) {
       showTyping();
       await sleep(350 + Math.random() * 500);
       hideTyping();
     }
-    renderAgentChunk(chunks[i], i === chunks.length - 1 ? shots : undefined);
+    renderAgentChunk(chunks[i], shots);
     await sleep(120);
   }
   awaitingReply = false;
+  sendClientIdle();
 }
 
 // If this chunk carries [handle] tokens matching a `shots` map (a thread attached screenshots —
@@ -427,12 +428,15 @@ function buildBrowserCard(taskId, state, liveUrl) {
   card.appendChild(head);
   let frame = null;
   if (!closed && liveUrl) {
+    const wrap = document.createElement("div");
+    wrap.className = "bc-frame-wrap";
     frame = document.createElement("iframe");
     frame.className = "bc-frame";
     frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.src = liveUrl;
-    card.appendChild(frame);
+    wrap.appendChild(frame);
+    card.appendChild(wrap);
   }
   const stopBtn = head.querySelector(".bc-stop");
   if (closed) stopBtn.remove();
@@ -498,11 +502,20 @@ let reconnectTimer = null;
 
 function setHeaderStatus(text) { if (headerStatus) headerStatus.textContent = text; }
 
+// Tells the server this client has nothing in flight right now — the one thing that lets a
+// queued proactive item (a thread's tell_user/ask_user) actually push instead of just sitting
+// there (see agent.js's clientIdle/maybeSurfaceNow). This UI has no wake-word/speaking state the
+// way voice mode does, so "idle" here is simply "no request currently awaiting a reply" — sent on
+// connect, and again the moment each round-trip (text or voice) finishes with nothing new typed.
+function sendClientIdle() {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "client_idle" }));
+}
+
 function connectBridge() {
   if (!currentSessionToken) return;
   clearTimeout(reconnectTimer);
   ws = new WebSocket(`${WS_BASE}/bridge?token=${encodeURIComponent(currentSessionToken)}`);
-  ws.addEventListener("open", () => setHeaderStatus("Online"));
+  ws.addEventListener("open", () => { setHeaderStatus("Online"); sendClientIdle(); });
   ws.addEventListener("close", () => {
     setHeaderStatus("Reconnecting…");
     reconnectTimer = setTimeout(connectBridge, 2000);
@@ -527,8 +540,12 @@ const WALLET_HANDLERS = {
 };
 
 async function handleBridgeMessage(msg) {
-  if (msg.type === "main_reply" && msg.id) {
-    if (msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReply(msg); return; }
+  if (msg.type === "main_reply") {
+    // A proactive push (maybeSurfaceNow's unprompted reports/questions) carries no `id` — it
+    // isn't answering any user_message. Requiring msg.id here silently dropped every one of
+    // those: the server generated and sent the reply, the socket delivered it, and this handler
+    // matched nothing, so it just vanished client-side with no error anywhere.
+    if (msg.id && msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReply(msg); return; }
     await revealReply(msg.reply, msg.shots);
     return;
   }
@@ -536,6 +553,7 @@ async function handleBridgeMessage(msg) {
     if (msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReplyError(msg); return; }
     hideTyping();
     awaitingReply = false;
+    sendClientIdle();
     addTextRow({ id: randomId(), kind: "text", from: "bot", text: "hm, something glitched on my end — say that again?", at: Date.now(), isError: true });
     return;
   }
@@ -1081,7 +1099,7 @@ if (BroBackground) {
   BroBackground.addListener("agentText", ({ text, shots }) => {
     if (!text) return;
     const chunks = text.split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
-    chunks.forEach((c, i) => renderAgentChunk(c, i === chunks.length - 1 ? shots : undefined));
+    chunks.forEach((c) => renderAgentChunk(c, shots));
     if (mode !== "voice") return;
     setVoiceState("speaking");
     voiceStatus.textContent = "Speaking…";
@@ -1140,6 +1158,7 @@ function resetVoiceIdle() {
   setVoiceState("idle");
   voiceStatus.textContent = voiceScreen.classList.contains("native") ? "…" : "Tap to talk";
   voiceCaption.textContent = "";
+  sendClientIdle();
 }
 
 async function startVoiceTurn() {
@@ -1252,7 +1271,7 @@ function sendVoiceMessage(text) {
 
 async function handleVoiceReply(msg) {
   const chunks = (msg.reply || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
-  chunks.forEach((c, i) => renderAgentChunk(c, i === chunks.length - 1 ? msg.shots : undefined));
+  chunks.forEach((c) => renderAgentChunk(c, msg.shots));
   const spoken = chunks.join(" ");
   if (!spoken) { resetVoiceIdle(); return; }
   setVoiceState("speaking");

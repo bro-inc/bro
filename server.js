@@ -41,7 +41,7 @@ import { setSocket, getSocket } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory } from "./agent.js";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { formatThreadLine } from "./thread-log-format.js";
-import { getShotById } from "./media.js";
+import { getShotById, saveShot } from "./media.js";
 
 // All [diag]/[client] lines go here (gitignored, *.log) as well as to console — so they can be
 // read directly (Read/tail diag.log) without needing access to whatever terminal this process
@@ -89,12 +89,12 @@ const httpServer = createServer();
 const bridgeWss = new WebSocketServer({ noServer: true });
 const sttWss = new WebSocketServer({ noServer: true });
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1_000_000) {
   return new Promise((resolve, reject) => {
     let data = "";
     req.on("data", (chunk) => {
       data += chunk;
-      if (data.length > 1_000_000) req.destroy(new Error("body too large")); // an ID token is a few KB at most
+      if (data.length > maxBytes) req.destroy(new Error("body too large")); // an ID token is a few KB at most
     });
     req.on("end", () => {
       try {
@@ -267,6 +267,40 @@ httpServer.on("request", (req, res) => {
       .catch(() => {
         res.writeHead(400);
         res.end();
+      });
+    return;
+  }
+
+  // Chat attachments (camera/gallery photo from the composer's + button — see ui/text). Body is
+  // JSON { token, base64, mime }; reuses media.js's existing ephemeral shot store (same one
+  // screenshot tool results live in) under a synthetic per-user "taskId" so it rides the same
+  // TTL/sweep/GET-/shot/<id> machinery rather than a second parallel store — this is for durable
+  // storage/replay in the transcript. The model itself sees the picture separately and inline,
+  // this same turn, via `imageDataUrl` on the user_message (see mainAgentTurn) — this endpoint
+  // has nothing to do with that path.
+  if (pathname === "/upload" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/upload" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req, 16_000_000) // base64 photo, a few MB decoded — well under saveShot's own per-task cap
+      .then(({ token, base64, mime }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) { res.writeHead(401); res.end(); return; }
+        if (!base64) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "Missing base64" })); return; }
+        const buf = Buffer.from(base64, "base64");
+        const result = saveShot(`user-upload:${userId}`, randomUUID(), buf, mime || "image/jpeg");
+        if (result.error) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify(result)); return; }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ url: `/shot/${result.id}` }));
+      })
+      .catch((e) => {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
       });
     return;
   }
@@ -594,7 +628,7 @@ bridgeWss.on("connection", (ws, userId) => {
     // a spawned task) is the one that should get the reply, not necessarily the one that sent this.
     // `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word; a
     // wake-word command never needs to be second-guessed. See ui/conversation/main.js.
-    mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal)
+    mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal, false, msg.id, msg.imageDataUrl || null)
       .then(({ reply, taskIds, openItemPending, shots }) => {
         inFlight.delete(msg.id);
         sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });

@@ -1,4 +1,8 @@
 node_modules/
+
+# Generated fresh by `npm run build` (ui/scripts/generate-config.js) with this Mac's current LAN
+# IP baked in — machine-specific, regenerated on every build, never meant to be committed.
+ui/text/config.js
 .env
 snapshots/*.txt
 chrome-profile-copy/

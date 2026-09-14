@@ -1,0 +1,984 @@
+// Bro — text-mode chat app. Wired to the real backend (server.js/agent.js) over the same
+// /bridge WebSocket protocol the old voice app used (see bridge.js) — just no mic, no
+// background native service, no wake word. Runs both as a plain web page (Google sign-in falls
+// back to the dev-login button; attachments use plain <input type=file>) and inside the
+// Capacitor native shell, where window.Capacitor.Plugins.* (Preferences, GoogleSignIn) are
+// auto-injected at runtime — no bundler/ESM import needed for either.
+
+const API_BASE = window.__BRO_API_BASE__ || "http://localhost:8787";
+const WS_BASE = API_BASE.replace(/^http/, "ws");
+// Must match GOOGLE_WEB_CLIENT_ID in the backend's .env — see auth.js.
+const GOOGLE_WEB_CLIENT_ID = "227114605213-84rtlb4o2ho7t4dg22mei2k4pado6s07.apps.googleusercontent.com";
+const AVATAR = "assets/bro-avatar.png";
+
+const Cap = window.Capacitor;
+const Preferences = Cap?.Plugins?.Preferences;
+const GoogleSignIn = Cap?.Plugins?.GoogleSignIn;
+// On-device card vault (Android only for now — see CardVaultPlugin.kt): cards are generated,
+// stored, AND decrypted entirely on the phone, gated by a real biometric prompt for every
+// decrypt. Same runtime-injection pattern as the other two — undefined on iOS/plain web, where
+// handlePickCard/handleSaveCard below fall back to "no saved cards yet."
+const CardVault = Cap?.Plugins?.CardVault;
+
+function randomId() {
+  return crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+function formatTime(at) { return new Date(at || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// ==== DOM refs =================================================================================
+const loginScreen = document.getElementById("loginScreen");
+const chatScreen = document.getElementById("chatScreen");
+const googleBtn = document.getElementById("googleBtn");
+const devLoginBtn = document.getElementById("devLoginBtn");
+const headerStatus = document.getElementById("headerStatus");
+
+const messageList = document.getElementById("messageList");
+const composerInput = document.getElementById("composerInput");
+const sendBtn = document.getElementById("sendBtn");
+const reactionPicker = document.getElementById("reactionPicker");
+const pickerBackdrop = document.getElementById("pickerBackdrop");
+const emojiBtn = document.querySelector(".emoji-btn");
+const emojiPanel = document.getElementById("emojiPanel");
+
+const attachBtn = document.getElementById("attachBtn");
+const attachSheet = document.getElementById("attachSheet");
+const attachCamera = document.getElementById("attachCamera");
+const attachLibrary = document.getElementById("attachLibrary");
+const attachCancel = document.getElementById("attachCancel");
+const cameraInput = document.getElementById("cameraInput");
+const libraryInput = document.getElementById("libraryInput");
+
+const walletOverlay = document.getElementById("walletOverlay");
+const walletSheetBody = document.getElementById("sheetBody");
+
+// ==== Session / auth ===========================================================================
+let currentSessionToken = null;
+
+async function getStoredToken() {
+  if (Preferences) {
+    const { value } = await Preferences.get({ key: "sessionToken" });
+    return value || null;
+  }
+  return localStorage.getItem("bro_session_token");
+}
+async function setStoredToken(token) {
+  if (Preferences) await Preferences.set({ key: "sessionToken", value: token });
+  else localStorage.setItem("bro_session_token", token);
+}
+
+async function checkSession() {
+  const token = await getStoredToken();
+  if (token) enterApp(token);
+  else loginScreen.classList.remove("hidden");
+}
+
+function enterApp(token) {
+  currentSessionToken = token;
+  loginScreen.classList.add("hidden");
+  chatScreen.classList.remove("hidden");
+  replayChatLog();
+  connectBridge();
+}
+
+async function completeLogin(sessionToken) {
+  await setStoredToken(sessionToken);
+  enterApp(sessionToken);
+}
+
+googleBtn.addEventListener("click", async () => {
+  if (!GoogleSignIn) {
+    alert("Google sign-in only works in the installed app — use the test account below for now.");
+    return;
+  }
+  try {
+    await GoogleSignIn.initialize({ clientId: GOOGLE_WEB_CLIENT_ID });
+    const result = await GoogleSignIn.signIn();
+    const idToken = result?.authentication?.idToken ?? result?.idToken;
+    const res = await fetch(`${API_BASE}/auth/google`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+    });
+    if (!res.ok) throw new Error(`auth failed (${res.status})`);
+    const body = await res.json();
+    await completeLogin(body.sessionToken);
+  } catch (e) {
+    console.error("[auth] google sign-in failed", e);
+    alert("Sign-in failed — try again.");
+  }
+});
+
+devLoginBtn.addEventListener("click", async () => {
+  try {
+    const res = await fetch(`${API_BASE}/auth/dev`, { method: "POST" });
+    if (!res.ok) throw new Error(`dev login unavailable (${res.status})`);
+    const body = await res.json();
+    await completeLogin(body.sessionToken);
+  } catch (e) {
+    console.error("[auth] dev login failed", e);
+    alert("Dev login isn't enabled on this server (needs ALLOW_DEV_LOGIN=1).");
+  }
+});
+
+// ==== Local screenshot/photo cache (IndexedDB) — survives reload/server restart/TTL ===========
+const IMG_DB = "bro-img-cache";
+const IMG_STORE = "shots";
+function imgDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IMG_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IMG_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function imgPut(key, blob) {
+  const db = await imgDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IMG_STORE, "readwrite");
+    tx.objectStore(IMG_STORE).put(blob, key);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function imgGet(key) {
+  const db = await imgDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IMG_STORE, "readonly");
+    const req = tx.objectStore(IMG_STORE).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+// ==== Chat log persistence (localStorage) — the transcript survives reload/relaunch ============
+const CHAT_LOG_KEY = "bro_chat_log";
+const CHAT_LOG_MAX = 300;
+let chatLog = [];
+try { chatLog = JSON.parse(localStorage.getItem(CHAT_LOG_KEY) || "[]"); } catch { chatLog = []; }
+
+function saveChatLog() {
+  if (chatLog.length > CHAT_LOG_MAX) chatLog = chatLog.slice(-CHAT_LOG_MAX);
+  try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+}
+
+async function replayChatLog() {
+  for (const entry of chatLog) {
+    if (entry.kind === "text") addTextRow(entry, { replay: true });
+    else if (entry.kind === "img") await addImgRow(entry, { replay: true });
+    else if (entry.kind === "card") buildBrowserCard(entry.taskId, entry.state, entry.liveUrl);
+  }
+}
+
+function scrollToBottom() {
+  requestAnimationFrame(() => { messageList.scrollTop = messageList.scrollHeight; });
+}
+
+// ==== Text bubble rows ==========================================================================
+function addTextRow(entry, { replay = false } = {}) {
+  const { id, from, text, at, isError } = entry;
+  const row = document.createElement("div");
+  row.className = "msg-row" + (from === "me" ? " mine" : "");
+  row.dataset.id = id;
+
+  if (from === "bot") {
+    const av = document.createElement("img");
+    av.src = AVATAR; av.className = "avatar"; av.alt = "";
+    row.appendChild(av);
+  }
+
+  const col = document.createElement("div");
+  col.className = "msg-col";
+
+  const bubble = document.createElement("div");
+  bubble.className = "bubble" + (isError ? " err" : "");
+  bubble.textContent = text;
+  paintReactionBadges(bubble, entry);
+  attachLongPress(bubble, id);
+  col.appendChild(bubble);
+
+  const meta = document.createElement("div");
+  meta.className = "meta-row";
+  meta.innerHTML = from === "me" ? `<span>${formatTime(at)}</span><span class="checkmark">✓</span>` : `<span>${formatTime(at)}</span>`;
+  col.appendChild(meta);
+
+  row.appendChild(col);
+  messageList.appendChild(row);
+  scrollToBottom();
+
+  if (!replay) {
+    chatLog.push({ id, kind: "text", from, text, at, isError: !!isError });
+    saveChatLog();
+  }
+}
+
+function paintReactionBadges(bubbleOrWrap, entry) {
+  if (entry.reaction) {
+    const b = document.createElement("div");
+    b.className = "reaction-badge";
+    b.textContent = entry.reaction;
+    bubbleOrWrap.appendChild(b);
+  }
+  if (entry.agentReaction) {
+    const b = document.createElement("div");
+    b.className = "agent-reaction-badge";
+    b.textContent = entry.agentReaction;
+    bubbleOrWrap.appendChild(b);
+  }
+}
+
+// ==== Image rows (screenshots the agent sends, and photos the user attaches) ==================
+// entry: { id, from, at, url? (fresh "/shot/<id>"), k? (replay — IndexedDB key only), localBlob? (just-picked file, shown instantly before the upload round trip resolves) }
+async function addImgRow(entry, { replay = false } = {}) {
+  const { id, from, at } = entry;
+  const row = document.createElement("div");
+  row.className = "msg-row" + (from === "me" ? " mine" : "");
+  row.dataset.id = id;
+
+  if (from === "bot") {
+    const av = document.createElement("img");
+    av.src = AVATAR; av.className = "avatar"; av.alt = "";
+    row.appendChild(av);
+  }
+
+  const col = document.createElement("div");
+  col.className = "msg-col";
+  const wrap = document.createElement("div");
+  wrap.className = "chat-img-wrap";
+  const img = document.createElement("img");
+  img.className = "chat-img";
+  const gone = (why) => img.replaceWith(Object.assign(document.createElement("div"), { className: "chat-img-gone", textContent: why }));
+  img.addEventListener("click", () => { if (img.src) openImgOverlay(img.src); });
+  wrap.appendChild(img);
+  paintReactionBadges(wrap, entry);
+  attachLongPress(wrap, id);
+  col.appendChild(wrap);
+
+  const meta = document.createElement("div");
+  meta.className = "meta-row";
+  meta.innerHTML = from === "me" ? `<span>${formatTime(at)}</span><span class="checkmark">✓</span>` : `<span>${formatTime(at)}</span>`;
+  col.appendChild(meta);
+
+  row.appendChild(col);
+  messageList.appendChild(row);
+  scrollToBottom();
+
+  const cacheKey = entry.k || `local:${id}`;
+
+  if (entry.localBlob) {
+    img.src = URL.createObjectURL(entry.localBlob);
+    imgPut(cacheKey, entry.localBlob).catch(() => {});
+    if (!replay) { chatLog.push({ id, kind: "img", from, k: cacheKey, at }); saveChatLog(); }
+    return;
+  }
+  if (entry.k) {
+    const blob = await imgGet(entry.k);
+    if (blob) img.src = URL.createObjectURL(blob);
+    else gone("photo unavailable");
+    return;
+  }
+  if (entry.url) {
+    try {
+      const r = await fetch(`${API_BASE}${entry.url}?token=${encodeURIComponent(currentSessionToken || "")}`);
+      if (!r.ok) throw new Error(String(r.status));
+      const blob = await r.blob();
+      img.src = URL.createObjectURL(blob);
+      imgPut(cacheKey, blob).catch(() => {});
+    } catch {
+      gone("photo expired");
+    }
+    if (!replay) { chatLog.push({ id, kind: "img", from, k: cacheKey, at }); saveChatLog(); }
+  }
+}
+
+function openImgOverlay(src) {
+  const ov = document.createElement("div");
+  ov.className = "img-overlay";
+  const big = document.createElement("img");
+  big.src = src;
+  ov.appendChild(big);
+  ov.addEventListener("click", () => ov.remove());
+  document.body.appendChild(ov);
+}
+
+// ==== Typing indicator (real — shown while awaiting a reply, and between multi-bubble chunks) ==
+let typingRow = null;
+function showTyping() {
+  if (typingRow) return;
+  typingRow = document.createElement("div");
+  typingRow.className = "msg-row";
+  const av = document.createElement("img");
+  av.src = AVATAR; av.className = "avatar"; av.alt = "";
+  typingRow.appendChild(av);
+  const col = document.createElement("div");
+  col.className = "msg-col";
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+  col.appendChild(bubble);
+  typingRow.appendChild(col);
+  messageList.appendChild(typingRow);
+  scrollToBottom();
+}
+function hideTyping() {
+  if (typingRow) { typingRow.remove(); typingRow = null; }
+}
+
+// ==== Sending + receiving =======================================================================
+let awaitingReply = false;
+
+function buildHistory() {
+  return chatLog
+    .filter((e) => e.kind === "text" || e.kind === "img")
+    .map((e) => ({ role: e.from === "me" ? "user" : "assistant", content: e.kind === "img" ? "(sent a photo)" : e.text }));
+}
+
+function sendMessage() {
+  const text = composerInput.value.trim();
+  if (!text || awaitingReply) return;
+  composerInput.value = "";
+  sendUserMessage(text);
+}
+
+function sendUserMessage(text) {
+  const id = randomId();
+  addTextRow({ id, kind: "text", from: "me", text, at: Date.now() });
+  awaitingReply = true;
+  showTyping();
+  ws?.send(JSON.stringify({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false }));
+}
+
+// Splits a reply on blank lines into separate bubbles and reveals them one at a time with a
+// typing pause in between — real double/triple-texting, not one big paragraph. See agent.js's
+// system prompt for the matching instruction to the model.
+async function revealReply(text, shots) {
+  hideTyping();
+  const chunks = (text || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
+  if (!chunks.length) { awaitingReply = false; return; }
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) {
+      showTyping();
+      await sleep(350 + Math.random() * 500);
+      hideTyping();
+    }
+    renderAgentChunk(chunks[i], i === chunks.length - 1 ? shots : undefined);
+    await sleep(120);
+  }
+  awaitingReply = false;
+}
+
+// If this chunk carries [handle] tokens matching a `shots` map (a thread attached screenshots —
+// see agent.js), split on just those tokens and render text/image/text/image in order.
+function renderAgentChunk(text, shots) {
+  const keys = shots ? Object.keys(shots) : [];
+  if (!keys.length) { addTextRow({ id: randomId(), kind: "text", from: "bot", text, at: Date.now() }); return; }
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp("\\[(" + keys.map(esc).join("|") + ")\\]", "g");
+  if (!re.test(text)) { addTextRow({ id: randomId(), kind: "text", from: "bot", text, at: Date.now() }); return; }
+  re.lastIndex = 0;
+  const parts = text.split(re);
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 0) {
+      const chunk = parts[i].trim();
+      if (chunk) addTextRow({ id: randomId(), kind: "text", from: "bot", text: chunk, at: Date.now() });
+    } else {
+      const url = shots[parts[i]];
+      if (url) addImgRow({ id: randomId(), kind: "img", from: "bot", url, at: Date.now() });
+    }
+  }
+}
+
+sendBtn.addEventListener("click", sendMessage);
+composerInput.addEventListener("keydown", (e) => { if (e.key === "Enter") sendMessage(); });
+
+// ==== Live browser-view card — a real video feed of a thread's browser, embedded live =========
+const browserCards = new Map(); // taskId -> { card, frame, badge, stopBtn, liveUrl }
+
+function buildBrowserCard(taskId, state, liveUrl) {
+  const old = browserCards.get(taskId);
+  if (old) { old.card.remove(); browserCards.delete(taskId); }
+  const closed = state === "closed";
+  const card = document.createElement("div");
+  card.className = "browser-card" + (state === "paused" ? " paused" : closed ? " closed" : "");
+  const head = document.createElement("div");
+  head.className = "bc-head";
+  head.innerHTML = '<span class="bc-title">🌐 browser</span><span class="bc-badge"></span><button class="bc-stop" type="button">Stop</button>';
+  card.appendChild(head);
+  let frame = null;
+  if (!closed && liveUrl) {
+    frame = document.createElement("iframe");
+    frame.className = "bc-frame";
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.src = liveUrl;
+    card.appendChild(frame);
+  }
+  const stopBtn = head.querySelector(".bc-stop");
+  if (closed) stopBtn.remove();
+  else stopBtn.addEventListener("click", () => {
+    stopBtn.disabled = true;
+    stopBtn.textContent = "stopping…";
+    ws?.send(JSON.stringify({ type: "stop_thread", taskId }));
+  });
+  const entry = { card, frame, badge: head.querySelector(".bc-badge"), stopBtn, liveUrl: liveUrl || null };
+  browserCards.set(taskId, entry);
+  messageList.appendChild(card);
+  setBrowserBadge(entry, closed ? "closed" : state === "paused" ? "paused" : "running");
+  scrollToBottom();
+  return entry;
+}
+
+function persistCard(taskId, state, liveUrl) {
+  const existing = chatLog.find((m) => m.kind === "card" && m.taskId === taskId);
+  if (existing) { existing.state = state; if (liveUrl) existing.liveUrl = liveUrl; }
+  else chatLog.push({ kind: "card", taskId, state, liveUrl: liveUrl || null, at: Date.now() });
+  saveChatLog();
+}
+
+function handleBrowserView({ taskId, state, liveUrl }) {
+  if (!taskId) return;
+  if (state === "open") { buildBrowserCard(taskId, "running", liveUrl); persistCard(taskId, "running", liveUrl); return; }
+  const entry = browserCards.get(taskId);
+  if (!entry) return;
+  if (state === "closed") {
+    entry.card.classList.add("closed");
+    entry.card.classList.remove("paused");
+    if (entry.frame) entry.frame.src = "about:blank";
+    if (entry.stopBtn) entry.stopBtn.remove();
+  } else if (state === "paused") entry.card.classList.add("paused");
+  else if (state === "running") entry.card.classList.remove("paused");
+  setBrowserBadge(entry, state);
+  persistCard(taskId, state, entry.liveUrl);
+}
+
+function setBrowserBadge(entry, state) {
+  const label = state === "closed" ? "✓ closed" : state === "paused" ? "⏸ paused" : "live";
+  const dot = state === "running" ? '<span class="bc-dot"></span>' : "";
+  entry.badge.innerHTML = dot + label;
+}
+
+// ==== Agent reacting to a message (react_to_message tool — see agent.js) =======================
+function applyAgentReaction(targetId, emoji) {
+  if (!targetId || !emoji) return;
+  const entry = chatLog.find((m) => m.id === targetId);
+  if (entry) { entry.agentReaction = emoji; saveChatLog(); }
+  const holder = document.querySelector(`.msg-row[data-id="${CSS.escape(targetId)}"] .bubble, .msg-row[data-id="${CSS.escape(targetId)}"] .chat-img-wrap`);
+  if (!holder) return;
+  holder.querySelectorAll(".agent-reaction-badge").forEach((n) => n.remove());
+  const b = document.createElement("div");
+  b.className = "agent-reaction-badge";
+  b.textContent = emoji;
+  holder.appendChild(b);
+}
+
+// ==== Bridge WebSocket ==========================================================================
+let ws = null;
+let reconnectTimer = null;
+
+function setHeaderStatus(text) { if (headerStatus) headerStatus.textContent = text; }
+
+function connectBridge() {
+  if (!currentSessionToken) return;
+  clearTimeout(reconnectTimer);
+  ws = new WebSocket(`${WS_BASE}/bridge?token=${encodeURIComponent(currentSessionToken)}`);
+  ws.addEventListener("open", () => setHeaderStatus("Online"));
+  ws.addEventListener("close", () => {
+    setHeaderStatus("Reconnecting…");
+    reconnectTimer = setTimeout(connectBridge, 2000);
+  });
+  ws.addEventListener("error", () => ws.close());
+  ws.addEventListener("message", (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    handleBridgeMessage(msg).catch((e) => console.error("[bridge] handling message failed", e));
+  });
+}
+
+function walletReply(id, payload) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id, payload }));
+}
+
+const WALLET_HANDLERS = {
+  wallet_collect_identity: handleCollectIdentity,
+  wallet_pick_card: handlePickCard,
+  wallet_collect_card: handleCollectCard,
+  wallet_save_card: handleSaveCard,
+};
+
+async function handleBridgeMessage(msg) {
+  if (msg.type === "main_reply" && msg.id) { await revealReply(msg.reply, msg.shots); return; }
+  if (msg.type === "main_reply_error" && msg.id) {
+    hideTyping();
+    awaitingReply = false;
+    addTextRow({ id: randomId(), kind: "text", from: "bot", text: "hm, something glitched on my end — say that again?", at: Date.now(), isError: true });
+    return;
+  }
+  if (msg.type === "browser_view") { handleBrowserView(msg); return; }
+  if (msg.type === "react") { applyAgentReaction(msg.targetId, msg.emoji); return; }
+  if (msg.id && WALLET_HANDLERS[msg.type]) {
+    const payload = await WALLET_HANDLERS[msg.type](msg.payload || {});
+    walletReply(msg.id, payload);
+    return;
+  }
+}
+
+// ==== Attachments — camera/gallery via plain <input type=file> ================================
+// No native Camera plugin dependency: a file input with capture="environment" opens the real
+// camera app on both iOS/Android (inside the Capacitor WebView, same as in mobile Safari/Chrome),
+// and a plain file input opens the real photo library — same end result as @capacitor/camera's
+// own web fallback, with no extra native plugin to add/sync/test.
+attachBtn.addEventListener("click", () => attachSheet.classList.remove("hidden"));
+attachCancel.addEventListener("click", () => attachSheet.classList.add("hidden"));
+attachCamera.addEventListener("click", () => { attachSheet.classList.add("hidden"); cameraInput.click(); });
+attachLibrary.addEventListener("click", () => { attachSheet.classList.add("hidden"); libraryInput.click(); });
+cameraInput.addEventListener("change", () => handleFileChosen(cameraInput));
+libraryInput.addEventListener("change", () => handleFileChosen(libraryInput));
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleFileChosen(input) {
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+
+  // Shown instantly from the local file — no round trip needed to see your own photo.
+  const id = randomId();
+  addImgRow({ id, kind: "img", from: "me", localBlob: file, at: Date.now() });
+
+  const mime = file.type || "image/jpeg";
+  try {
+    const base64 = await fileToBase64(file);
+    // Uploaded for durable storage/replay (the same /shot/<id> screenshots use — see media.js),
+    // but the model itself sees the real picture inline this turn, as a data: URI image content
+    // part (agent.js's mainAgentTurn) — not just a "(sent a photo)" text stand-in.
+    const res = await fetch(`${API_BASE}/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, base64, mime }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+
+    const caption = composerInput.value.trim();
+    composerInput.value = "";
+    awaitingReply = true;
+    showTyping();
+    ws?.send(JSON.stringify({
+      type: "user_message",
+      id: randomId(),
+      text: caption || "(sent a photo)",
+      history: buildHistory(),
+      directednessCheckNeeded: false,
+      imageDataUrl: `data:${mime};base64,${base64}`,
+    }));
+  } catch (e) {
+    console.error("[upload] failed", e);
+  }
+}
+
+// ==== Reactions — hold a bubble to react (iMessage-style) ======================================
+let activeMsgId = null;
+let pressTimer = null;
+
+function attachLongPress(el, msgId) {
+  let firedOpen = false;
+  const start = () => {
+    firedOpen = false;
+    pressTimer = setTimeout(() => {
+      firedOpen = true;
+      el.classList.add("pressed");
+      el.closest(".msg-row").classList.add("active-msg");
+      if (navigator.vibrate) navigator.vibrate(12);
+      openPicker(el, msgId);
+    }, 420);
+  };
+  const cancel = () => {
+    clearTimeout(pressTimer);
+    if (!firedOpen) el.classList.remove("pressed");
+  };
+  el.addEventListener("pointerdown", start);
+  el.addEventListener("pointerup", cancel);
+  el.addEventListener("pointerleave", cancel);
+  el.addEventListener("pointercancel", cancel);
+}
+
+function openPicker(el, msgId) {
+  activeMsgId = msgId;
+  const rect = el.getBoundingClientRect();
+  reactionPicker.style.left = `${rect.left + rect.width / 2}px`;
+  reactionPicker.style.top = `${rect.top}px`;
+  reactionPicker.classList.remove("hidden");
+  pickerBackdrop.classList.remove("hidden");
+}
+
+function closePicker() {
+  reactionPicker.classList.add("hidden");
+  pickerBackdrop.classList.add("hidden");
+  document.querySelectorAll(".pressed").forEach((el) => el.classList.remove("pressed"));
+  document.querySelectorAll(".msg-row.active-msg").forEach((r) => r.classList.remove("active-msg"));
+  activeMsgId = null;
+}
+
+function patchReactionBadge(id, entry) {
+  const holder = document.querySelector(`.msg-row[data-id="${CSS.escape(id)}"] .bubble, .msg-row[data-id="${CSS.escape(id)}"] .chat-img-wrap`);
+  if (!holder) return;
+  holder.querySelectorAll(".reaction-badge").forEach((n) => n.remove());
+  if (entry.reaction) {
+    const b = document.createElement("div");
+    b.className = "reaction-badge";
+    b.textContent = entry.reaction;
+    holder.appendChild(b);
+  }
+}
+
+reactionPicker.addEventListener("click", (e) => {
+  const opt = e.target.closest(".reaction-opt");
+  if (!opt || !activeMsgId) return;
+  const emoji = opt.dataset.emoji;
+  const entry = chatLog.find((m) => m.id === activeMsgId);
+  if (entry) {
+    entry.reaction = entry.reaction === emoji ? null : emoji;
+    saveChatLog();
+    patchReactionBadge(activeMsgId, entry);
+  }
+  closePicker();
+});
+
+pickerBackdrop.addEventListener("click", closePicker);
+
+// ==== Emoji keyboard sheet ======================================================================
+const EMOJI_SET = [
+  "😀","😃","😄","😁","😆","😅","😂","🤣","😊","😇","🙂","🙃","😉","😌","😍","🥰",
+  "😘","😗","😙","😚","😋","😛","😝","😜","🤪","🤨","🧐","🤓","😎","🥳","😏","😒",
+  "😞","😔","😟","😕","🙁","☹️","😣","😖","😫","😩","🥺","😢","😭","😤","😠","😡",
+  "🤯","😳","🥵","🥶","😱","😨","😰","🥱","😴","🤤","😪","🤔","🤭","🤫","🤥","😶",
+  "😐","🙄","😯","😮","😲","🤢","🤮","🤧","😷","🤒","🥴","🤠","😈","👍","👎","👏",
+  "🙌","🙏","💪","🔥","💯","❤️","🎉","✨",
+];
+
+function populateEmojiPanel() {
+  emojiPanel.innerHTML = "";
+  for (const emoji of EMOJI_SET) {
+    const btn = document.createElement("button");
+    btn.className = "emoji-opt";
+    btn.type = "button";
+    btn.textContent = emoji;
+    emojiPanel.appendChild(btn);
+  }
+}
+
+function insertAtCursor(input, text) {
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  const caret = start + text.length;
+  input.setSelectionRange(caret, caret);
+}
+
+function toggleEmojiPanel(forceOpen) {
+  const willOpen = forceOpen ?? emojiPanel.classList.contains("hidden");
+  emojiPanel.classList.toggle("hidden", !willOpen);
+  emojiBtn.classList.toggle("active", willOpen);
+  if (willOpen) closePicker();
+}
+
+populateEmojiPanel();
+emojiBtn.addEventListener("click", () => toggleEmojiPanel());
+emojiPanel.addEventListener("click", (e) => {
+  const opt = e.target.closest(".emoji-opt");
+  if (!opt) return;
+  insertAtCursor(composerInput, opt.textContent);
+});
+
+// ==== Wallet bottom sheet =======================================================================
+// Real logic, ported from app/public/app.js (the original prototype) — field validation, card
+// brand detection, live card preview — just re-homed onto this app's own sheet element/classes.
+let walletCancelHandler = null;
+
+function openWalletSheet(html, { onCancel = null } = {}) {
+  walletSheetBody.innerHTML = html;
+  walletCancelHandler = onCancel;
+  walletOverlay.classList.remove("hidden");
+}
+function closeWalletSheet() {
+  walletOverlay.classList.add("hidden");
+  walletSheetBody.innerHTML = "";
+  walletCancelHandler = null;
+}
+walletOverlay.addEventListener("click", (e) => {
+  if (e.target !== walletOverlay) return;
+  if (walletCancelHandler) walletCancelHandler();
+});
+
+const FIELD_LABEL = { email: "Email", phone: "Phone number", username: "Username", password: "Password", name: "Full name" };
+
+// --- wallet_collect_identity ---
+function handleCollectIdentity({ label, identityFields, secretFields, previousValues }) {
+  return new Promise((resolve) => {
+    const fields = [...(identityFields || []), ...(secretFields || [])];
+    const fieldsHtml = fields
+      .map((f) => {
+        const inputType = f === "password" ? "password" : f === "phone" ? "tel" : "text";
+        const prefill = previousValues?.[f] ? ` value="${escapeHtml(previousValues[f])}"` : "";
+        return `
+        <div class="field-label">${FIELD_LABEL[f] || escapeHtml(f)}</div>
+        <input class="field-input" data-field="${escapeHtml(f)}" type="${inputType}" placeholder="Enter ${(FIELD_LABEL[f] || f).toLowerCase()}" autocomplete="off"${prefill}>
+      `;
+      })
+      .join("");
+
+    openWalletSheet(`
+      <div class="sheet-header"><div class="title">Sign in to ${escapeHtml(label || "")}</div></div>
+      <div class="form-wrap">
+        ${fieldsHtml}
+        <button class="sheet-btn-primary" id="submitIdentity">Sign in</button>
+      </div>
+    `);
+
+    const inputs = [...walletSheetBody.querySelectorAll("[data-field]")];
+    const submitBtn = document.getElementById("submitIdentity");
+    function validate() { submitBtn.disabled = inputs.some((i) => !i.value.trim()); }
+    inputs.forEach((i) => i.addEventListener("input", validate));
+    validate();
+
+    submitBtn.onclick = () => {
+      if (submitBtn.disabled) return;
+      const values = {};
+      inputs.forEach((i) => (values[i.dataset.field] = i.value.trim()));
+      closeWalletSheet();
+      resolve({ values });
+    };
+  });
+}
+
+// --- wallet_pick_card ---
+// When CardVault is present (Android, for now — see CardVaultPlugin.kt), this device is the only
+// source of truth for what's saved: the list comes from CardVault.listCards() (metadata only, no
+// decrypt), and picking a row triggers CardVault.useCard(label), which fires a real biometric
+// prompt and only on success returns the actual decrypted card — one tap, one native round trip.
+// Without it (iOS/plain web — no vault built there yet), falls back to "add card" only.
+async function handlePickCard() {
+  const cards = CardVault ? (await CardVault.listCards()).cards : [];
+  return new Promise((resolve) => {
+    function finish(payload) { closeWalletSheet(); resolve(payload); }
+
+    const rows = cards
+      .map((c) => {
+        const brand = c.brand || "unknown";
+        const skin = BRAND_SKIN[brand] || "slate";
+        const label = BRAND_LABEL[brand] || brand.toUpperCase();
+        return `
+        <div class="card-row" data-pick="${escapeHtml(c.label)}">
+          <div class="card-thumb ${skin}"><div class="network" data-long="${label.length > 5}">${label}</div></div>
+          <div class="details">
+            <div class="masked">&bull;&bull;&bull;&bull; ${escapeHtml(c.last4)}</div>
+            <div class="expires">Expires ${escapeHtml(String(c.expiryMonth).padStart(2, "0"))}/${escapeHtml(String(c.expiryYear).slice(-2))}</div>
+          </div>
+        </div>`;
+      })
+      .join("");
+    const emptyNote = !cards.length
+      ? `<p style="font-size:13px;color:#8f8aa8;padding:0 6px 14px;">${CardVault ? "No saved cards on this device yet." : "Card storage isn't available on this device yet."}</p>`
+      : "";
+
+    openWalletSheet(`
+      <div class="sheet-header">
+        <div class="provider-icon">💳</div>
+        <div class="title">My Cards</div>
+        <div class="cancel" id="sheetCancel">Cancel</div>
+      </div>
+      ${rows}${emptyNote}
+      <div class="add-row" id="rowAddCard">
+        <div class="icon">+</div>
+        <div class="label">Add card</div>
+      </div>
+    `, { onCancel: () => finish({ cancelled: true }) });
+
+    document.getElementById("sheetCancel").onclick = () => finish({ cancelled: true });
+    document.getElementById("rowAddCard").onclick = () => finish({ addNew: true });
+
+    // One tap = one biometric prompt + decrypt — `busy` guards a fast double-tap from firing two
+    // concurrent prompts.
+    let busy = false;
+    walletSheetBody.querySelectorAll("[data-pick]").forEach((el) => {
+      el.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        try { finish(await CardVault.useCard({ label: el.dataset.pick })); }
+        catch { finish({ cancelled: true }); }
+        finally { busy = false; }
+      };
+    });
+  });
+}
+
+// --- wallet_collect_card --- (brand detection + live preview + Luhn/expiry/CVV/zip validation)
+function getCardBrand(number) {
+  const n = String(number).replace(/\D/g, "");
+  if (/^4/.test(n)) return "visa";
+  if (/^5[1-5]/.test(n) || /^2(22[1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)/.test(n)) return "mastercard";
+  if (/^3[47]/.test(n)) return "amex";
+  if (/^6(011|5)/.test(n)) return "discover";
+  return "unknown";
+}
+const BRAND_SKIN = { visa: "visa-purple", mastercard: "pastel", amex: "gold", discover: "sunset", unknown: "slate" };
+const BRAND_LABEL = { visa: "VISA", mastercard: "MASTERCARD", amex: "AMEX", discover: "DISCOVER", unknown: "CARD" };
+
+function luhnCheck(number) {
+  const digits = String(number).replace(/\D/g, "");
+  if (digits.length < 12 || digits.length > 19) return false;
+  let sum = 0, dbl = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = Number(digits[i]);
+    if (dbl) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+    dbl = !dbl;
+  }
+  return sum % 10 === 0;
+}
+function formatCardNumber(digits, brand) {
+  if (brand === "amex") return [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 15)].filter(Boolean).join(" ");
+  return digits.replace(/(.{4})/g, "$1 ").trim();
+}
+
+function handleCollectCard() {
+  return new Promise((resolve) => {
+    openWalletSheet(`
+      <div class="sheet-header">
+        <div class="back" id="backToCards"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="title">Add Card</div>
+      </div>
+      <div class="card-preview visa-purple" id="preview">
+        <div class="chip"></div>
+        <div class="pan" id="previewPan">&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;</div>
+        <div class="bottom-row">
+          <div class="holder" id="previewHolder">YOUR NAME<span class="exp" id="previewExp">MM/YY</span></div>
+          <div class="network" id="previewNetwork"></div>
+        </div>
+      </div>
+      <div class="form-wrap">
+        <div class="field-label">Card number</div>
+        <input class="field-input" id="cardNumber" type="text" inputmode="numeric" placeholder="1234 5678 9012 3456" maxlength="23">
+        <div class="field-row">
+          <div class="field-group">
+            <div class="field-label">Expiry</div>
+            <input class="field-input" id="cardExpiry" type="text" inputmode="numeric" placeholder="MM/YY" maxlength="5">
+          </div>
+          <div class="field-group">
+            <div class="field-label">CVV</div>
+            <input class="field-input" id="cardCvv" type="text" inputmode="numeric" placeholder="123" maxlength="4">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field-group">
+            <div class="field-label">Name on card</div>
+            <input class="field-input" id="cardName" type="text" placeholder="Full name">
+          </div>
+          <div class="field-group">
+            <div class="field-label">Zip</div>
+            <input class="field-input" id="cardZip" type="text" inputmode="numeric" placeholder="12345" maxlength="10">
+          </div>
+        </div>
+        <button class="sheet-btn-primary" id="submitCard" disabled>Add card</button>
+      </div>
+    `);
+
+    const numberInput = document.getElementById("cardNumber");
+    const expiryInput = document.getElementById("cardExpiry");
+    const cvvInput = document.getElementById("cardCvv");
+    const nameInput = document.getElementById("cardName");
+    const zipInput = document.getElementById("cardZip");
+    const submitBtn = document.getElementById("submitCard");
+    const preview = document.getElementById("preview");
+    const previewPan = document.getElementById("previewPan");
+    const previewHolder = document.getElementById("previewHolder");
+    const previewExp = document.getElementById("previewExp");
+    const previewNetwork = document.getElementById("previewNetwork");
+
+    function updatePreview() {
+      const digits = numberInput.value.replace(/\D/g, "");
+      const brand = digits ? getCardBrand(digits) : "";
+      preview.className = "card-preview " + (brand ? BRAND_SKIN[brand] : "visa-purple");
+      const label = brand ? BRAND_LABEL[brand] : "";
+      previewNetwork.textContent = label;
+      previewNetwork.setAttribute("data-long", label.length > 5);
+      previewPan.innerHTML = digits.length
+        ? formatCardNumber(digits.padEnd(16, " "), brand).replace(/ /g, "&bull;")
+        : "&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;";
+      previewHolder.childNodes[0].textContent = (nameInput.value || "YOUR NAME").toUpperCase() + " ";
+      previewExp.textContent = expiryInput.value || "MM/YY";
+    }
+    function validate() {
+      const digits = numberInput.value.replace(/\D/g, "");
+      const brand = getCardBrand(digits);
+      const numOk = (brand === "amex" ? digits.length === 15 : digits.length === 16) && luhnCheck(digits);
+      const expOk = /^\d{2}\/\d{2}$/.test(expiryInput.value);
+      const cvvOk = cvvInput.value.length === (brand === "amex" ? 4 : 3);
+      const nameOk = nameInput.value.trim().length > 1;
+      const zipOk = /^\d{5}(-\d{4})?$/.test(zipInput.value.trim());
+      submitBtn.disabled = !(numOk && expOk && cvvOk && nameOk && zipOk);
+    }
+
+    numberInput.addEventListener("input", () => {
+      const digits = numberInput.value.replace(/\D/g, "").slice(0, 16);
+      numberInput.value = formatCardNumber(digits, getCardBrand(digits));
+      updatePreview(); validate();
+    });
+    expiryInput.addEventListener("input", () => {
+      let digits = expiryInput.value.replace(/\D/g, "").slice(0, 4);
+      if (digits.length >= 3) digits = digits.slice(0, 2) + "/" + digits.slice(2);
+      expiryInput.value = digits;
+      updatePreview(); validate();
+    });
+    cvvInput.addEventListener("input", () => { cvvInput.value = cvvInput.value.replace(/\D/g, "").slice(0, 4); validate(); });
+    nameInput.addEventListener("input", () => { updatePreview(); validate(); });
+    zipInput.addEventListener("input", () => { zipInput.value = zipInput.value.replace(/[^\d-]/g, ""); validate(); });
+
+    submitBtn.onclick = () => {
+      if (submitBtn.disabled) return;
+      const digits = numberInput.value.replace(/\D/g, "");
+      const [month, year] = expiryInput.value.split("/");
+      const brand = getCardBrand(digits);
+      const label = `${brand}-${digits.slice(-4)}-${Math.random().toString(16).slice(2, 6)}`;
+      const card = { cardNumber: digits, expiryMonth: month, expiryYear: year, cvv: cvvInput.value, name: nameInput.value.trim(), zip: zipInput.value.trim() };
+      closeWalletSheet();
+      resolve({ label, card });
+    };
+    document.getElementById("backToCards").onclick = () => { closeWalletSheet(); resolve({ cancelled: true }); };
+
+    updatePreview();
+    validate();
+  });
+}
+
+// --- wallet_save_card --- persists a just-verified card on-device via CardVault.addCard (real
+// public-key encrypt, no biometric needed for a write — same as CardVaultPlugin.kt's own
+// reasoning). Where CardVault isn't available (iOS/plain web), this stays a best-effort no-op —
+// bridge.js already treats a timeout here the same as success, so that's honest, not a shortcut.
+async function handleSaveCard({ label, card }) {
+  if (!CardVault) return {};
+  await CardVault.addCard({
+    label,
+    brand: getCardBrand(card.cardNumber),
+    last4: String(card.cardNumber).slice(-4),
+    expiryMonth: Number(card.expiryMonth),
+    expiryYear: Number(card.expiryYear),
+    cardNumber: card.cardNumber,
+    cvv: card.cvv,
+    name: card.name,
+    zip: card.zip,
+  });
+  return {};
+}
+
+// ==== Boot ======================================================================================
+checkSession();

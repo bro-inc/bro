@@ -5,14 +5,13 @@
   "type": "module",
   "description": "bro — mobile companion app (Capacitor)",
   "scripts": {
-    "build": "node scripts/generate-config.js && esbuild src/app.js --bundle --format=iife --outfile=www/app.js",
+    "build": "node scripts/generate-config.js",
     "sync": "npm run build && cap sync",
     "ios": "npm run build && cap run ios",
     "android": "npm run build && cap run android",
-    "serve": "npm run build && npx serve www -l 8100"
+    "serve": "npm run build && npx serve text -l 8100"
   },
   "dependencies": {
-    "@capacitor/browser": "^8",
     "@capacitor/core": "^8",
     "@capacitor/preferences": "^8.0.1",
     "@capawesome/capacitor-google-sign-in": "^0.1"
@@ -20,8 +19,6 @@
   "devDependencies": {
     "@capacitor/android": "^8",
     "@capacitor/cli": "^8",
-    "@capacitor/ios": "^8",
-    "esbuild": "^0.28.2",
-    "typescript": "^7.0.2"
+    "@capacitor/ios": "^8"
   }
 }

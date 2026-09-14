@@ -1,5 +1,5 @@
-// Runs as part of `npm run build` (see package.json) — writes www/config.js with this Mac's
-// current LAN IP baked in, so ui/src/app.js's API_BASE never has to be hand-edited. "Baked in
+// Runs as part of `npm run build` (see package.json) — writes text/config.js with this Mac's
+// current LAN IP baked in, so ui/text/app.js's API_BASE never has to be hand-edited. "Baked in
 // at build time" is the honest version of "the phone reads the Mac's IP": true runtime network
 // discovery (the phone scanning the LAN live, via Bonjour/mDNS) needs a native plugin and an
 // iOS Local Network permission prompt — real complexity for a local dev setup. This instead just
@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const OUT_PATH = path.join(__dirname, "..", "www", "config.js");
+const OUT_PATH = path.join(__dirname, "..", "text", "config.js");
 const PORT = process.env.UI_BRIDGE_PORT || 8787;
 
 // Private-LAN ranges only (RFC 1918) — a real WiFi/Ethernet address, never loopback, a Docker
@@ -56,4 +56,4 @@ function findLanIp() {
 // as this Mac. e.g. `API_BASE=https://browser-agent-production-e748.up.railway.app npm run ios`.
 const apiBase = process.env.API_BASE || `http://${findLanIp()}:${PORT}`;
 writeFileSync(OUT_PATH, `// Generated at build time by scripts/generate-config.js — do not edit, do not commit.\nwindow.__BRO_API_BASE__ = ${JSON.stringify(apiBase)};\n`);
-console.log(`[generate-config] www/config.js -> ${apiBase}`);
+console.log(`[generate-config] text/config.js -> ${apiBase}`);

@@ -1363,6 +1363,24 @@ const MAIN_AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "react_to_message",
+      description:
+        "Drop a tapback-style emoji reaction directly on the message the person just sent you — like reacting " +
+        "to a text instead of (or alongside) replying to it. Use it the way a real friend would: a quick ❤️ on " +
+        "something sweet, a 😂 on something funny, a 👍 to acknowledge without derailing into a full reply. " +
+        "Only reacts to their most recent message, and only if the app is actually open to receive it.",
+      parameters: {
+        type: "object",
+        properties: {
+          emoji: { type: "string", description: "A single emoji — ❤️, 👍, 👎, 😂, 😮, or 😢." },
+        },
+        required: ["emoji"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "set_persona",
       description:
         "Set or change who you are. You don't have a fixed personality handed to you — you become one over " +
@@ -1407,7 +1425,7 @@ const MAIN_AGENT_TOOLS = [
 // `_selfCheck`: internal only, never passed by a real caller — set exclusively by
 // checkMissedToolCall's own call to itself (see its comment, just below this function) so that a
 // self-check turn can never chain into re-checking itself.
-export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false) {
+export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false, incomingMessageId = null, imageDataUrl = null) {
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -1433,10 +1451,17 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " +
       "Tools: run_thread creates a thread. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
-      "YOUR OWN; set_persona lets you rewrite who you are, whenever you want, your own call. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
+      "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
+      "set_persona lets you rewrite who you are, whenever you want, your own call. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
       "call. Keep every reply short and conversational, no markdown, no asterisks/bullets — everything you " +
       "write gets sent exactly as written.",
+    "You're texting, not writing an email — a real person almost never sends one big paragraph. Split what " +
+      "you'd naturally say into separate texts the way you'd actually thumb them out one after another " +
+      "(\"omg\" then \"wait fr?\" then \"okay tell me everything\"), by putting a blank line between each " +
+      "separate text. Each chunk between blank lines lands as its own message bubble, in order, exactly like " +
+      "double- or triple-texting a friend — use it whenever that's how you'd actually send it, not on every " +
+      "single reply (plenty of things really are just one line).",
     "You know everything happening behind the scenes — what work is live, when something finishes — but none of " +
       "that is for your friend to know, that's just for you. Text like a 20-year-old friend, be opinionated, a " +
       "few lines not a paragraph — short lines, not full formal sentences, not too gen-z either, just normal and " +
@@ -1585,13 +1610,20 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // turn look back over the conversation and see real gaps ("they said that at 11pm, this is 6am"),
   // not just a same-instant snapshot that goes stale the moment the turn ends.
   const turnStamp = `[${formatNow()}] `;
+  const turnText = turnStamp + (message
+    ? (offeredItem ? reactiveOfferNudge : message)
+    : (offeredItem
+        ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Don't turn into a notification feed — weigh hard whether any of this is worth texting them about right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
+        : `(Nothing pending is due right now — call no_reply.)`));
+  // A photo the person just attached rides along as a real image content part (OpenAI-style
+  // multimodal — [{type:"text"},{type:"image_url"}]), not just a "(sent a photo)" text stand-in —
+  // the model actually sees it. `imageDataUrl` is a data: URI (base64), not a server URL, so this
+  // works regardless of whether the model provider can reach back into our network.
   messages.push({
     role: "user",
-    content: turnStamp + (message
-      ? (offeredItem ? reactiveOfferNudge : message)
-      : (offeredItem
-          ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Don't turn into a notification feed — weigh hard whether any of this is worth texting them about right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
-          : `(Nothing pending is due right now — call no_reply.)`)),
+    content: imageDataUrl
+      ? [{ type: "text", text: turnText }, { type: "image_url", image_url: { url: imageDataUrl } }]
+      : turnText,
   });
 
   const taskIds = [];
@@ -1639,6 +1671,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         result = unlockWallet(userId, args.thread_id);
       } else if (call.function.name === "flag_question") {
         result = flagQuestion(userId, args.question ?? "");
+      } else if (call.function.name === "react_to_message") {
+        if (incomingMessageId) {
+          notify(userId, "react", { targetId: incomingMessageId, emoji: args.emoji ?? "❤️" });
+          result = { status: "ok" };
+        } else {
+          result = { status: "no_target", reason: "No live message to react to right now." };
+        }
       } else if (call.function.name === "set_persona") {
         result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
       } else if (call.function.name === "no_reply") {

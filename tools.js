@@ -224,10 +224,10 @@ function trackPage(taskId, userId, page, parent) {
   // and `upload_file` can hand it to the next form) and tag it with where it came from. Wired
   // per tracked page — including OAuth/portal popups — so a download triggered from a popup
   // still lands. Best-effort: a cancelled/failed download is logged, not surfaced as a tool
-  // error, since nothing asked for it synchronously. On a locally-launched browser
-  // (LOCAL_STORAGE_STATE_FILE) `saveAs` writes the bytes straight to the workspace. On the CDP-
-  // attached paths (Browser Use Cloud especially) `saveAs` can't stream across a context we
-  // didn't create, so it throws — the file is on the remote pod; syncCloudDownloads pulls it
+  // error, since nothing asked for it synchronously. On LOCAL_CDP_URL (a real Chrome on this same
+  // machine, just CDP-attached) `saveAs` writes the bytes straight to the workspace. On the
+  // remote paths (Browser Use Cloud especially) `saveAs` can't stream across a context on a
+  // different machine, so it throws — the file is on the remote pod; syncCloudDownloads pulls it
   // back via the cloud API instead (kicked off here, and again from navigate / list_files).
   page.on("download", async (download) => {
     try {
@@ -365,61 +365,19 @@ async function resolvePage(taskId, userId) {
 
   // Three ways to get a browser, in priority order:
   //
-  // 1. LOCAL_STORAGE_STATE_FILE set -> every task gets its own REAL, separate, disposable Chrome
-  //    process, seeded with real cookies/localStorage/IndexedDB via Playwright's own
-  //    `storageState` — NOT a copy of the whole profile directory. That was tried first and
-  //    confirmed directly to be a bad idea: the real profile here is 4.5GB (caches, extensions,
-  //    telemetry — none of it real session state), copying it took 90-190s+ per task, and it
-  //    filled this machine's disk outright (ENOSPC) well before any actual work started. A
-  //    storageState file is small (just cookies + per-origin localStorage/IndexedDB, see
-  //    export-storage-state.js) and costs nothing to load — no copy, no disk risk, no
-  //    Singleton-lock/symlink quirks to keep discovering. This is what makes local concurrent
-  //    testing actually concurrent, cheaply: N tasks, N real disposable browsers, no shared state.
-  //    The real, honest tradeoff versus a full profile copy: this doesn't carry Chrome's own
-  //    saved-password autofill or installed extensions — only cookies/storage. Not a loss here
-  //    specifically, since this app's own credentials already live in wallet.js, not Chrome's.
-  // 2. LOCAL_CDP_URL set -> attach to one already-running Chrome (e.g. started by hand against a
-  //    real profile dir) and open a new tab in it — also what export-storage-state.js itself
-  //    connects to, to capture the state option 1 then reuses. Every task sharing this one
-  //    browser process, so it's NOT a good choice for testing real concurrency, only for driving
-  //    one specific already-open, already-logged-in browser directly.
+  // 1. LOCAL_CDP_URL set -> attach to one already-running Chrome (e.g. started by hand against a
+  //    real profile dir) and open a new tab in it. Every task shares this one browser process, so
+  //    it's NOT a good choice for testing real concurrency, only for driving one specific
+  //    already-open, already-logged-in browser directly — which is exactly the point locally:
+  //    real saved passwords/extensions/profile, zero setup.
+  // 2. REMOTE_CDP_URL set -> our own self-hosted cloud browser (see below).
   // 3. Otherwise -> a fresh Browser Use Cloud session against this user's own persistent profile
   //    (see getOrCreateProfileId) — cookies/localStorage carry across sessions on that profile.
   //
-  // Local paths are inherently single-user (this machine's own Chrome/profile), so userId isn't
-  // used by either of them — it only matters for picking which cloud profile to attach to.
+  // The local path is inherently single-user (this machine's own Chrome/profile), so userId isn't
+  // used there — it only matters for picking which cloud profile to attach to.
   let context;
-  if (process.env.LOCAL_STORAGE_STATE_FILE) {
-    // executablePath: the real, installed Google Chrome — not Playwright's own bundled test
-    // Chromium (chromium.launch()'s default, and a separate binary that has to be fetched via
-    // `npx playwright install` on top of the `playwright` package itself, confirmed directly to
-    // not already be present here). Overridable via CHROME_EXECUTABLE_PATH for a non-default
-    // install location.
-    const browser = await chromium.launch({
-      headless: false,
-      executablePath: process.env.CHROME_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    });
-    try {
-      // acceptDownloads so trackPage's page.on("download") handler actually receives the event
-      // and can save the file into the user's workspace.
-      context = await browser.newContext({ storageState: process.env.LOCAL_STORAGE_STATE_FILE, acceptDownloads: true });
-    } catch (e) {
-      // The browser above is already launched and visible by the time newContext can fail (a
-      // missing/corrupt storage-state file, most commonly) — without this it leaks silently, and
-      // since resolvePage only caches into `pages` on success, every retry after a failure here
-      // (navigateTo's own error path, called again by a model retrying `navigate`) launches
-      // ANOTHER real Chrome window and leaks that one too. Confirmed directly as a real, live
-      // bug: a bad storage-state path turned into a dozen-plus orphaned Chrome windows piling up
-      // on screen, one per retry, none of them ever closed — this is what actually fixes that,
-      // not just the missing-file case that happened to trigger it.
-      await browser.close().catch(() => {});
-      throw e;
-    }
-    cleanups.set(taskId, async () => {
-      await context.close().catch(() => {});
-      await browser.close().catch(() => {});
-    });
-  } else if (process.env.LOCAL_CDP_URL) {
+  if (process.env.LOCAL_CDP_URL) {
     // connectOverCDP attaches to an already-running browser rather than launching a new one, so
     // there's nothing to leak if this itself throws — unlike the two branches on either side of
     // it, which both spin up a fresh browser/session first.
@@ -495,10 +453,9 @@ async function resolvePage(taskId, userId) {
   // Always a fresh, dedicated tab for either local path, never context.pages()[0] — a real
   // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
   // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
-  // tab), and a fresh storageState-seeded context (LOCAL_STORAGE_STATE_FILE) starts with its own
-  // blank page anyway, so opening a new one is harmless there too. Browser Use Cloud sessions
-  // start from a single blank page already, so pages()[0] there is unambiguous and left as-is.
-  const page = (process.env.LOCAL_CDP_URL || process.env.LOCAL_STORAGE_STATE_FILE || process.env.REMOTE_CDP_URL)
+  // tab). Browser Use Cloud sessions start from a single blank page already, so pages()[0] there
+  // is unambiguous and left as-is.
+  const page = (process.env.LOCAL_CDP_URL || process.env.REMOTE_CDP_URL)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);

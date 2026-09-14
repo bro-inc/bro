@@ -306,21 +306,13 @@ the model skips driving a search-engine page. Pluggable behind `SEARCH_PROVIDER`
 to tasks and tabs, not the main agent.
 
 ## Local vs. production browser (`resolvePage` in `tools.js`)
-Four paths, tried in this order:
+Three paths, tried in this order:
 
-- **`LOCAL_STORAGE_STATE_FILE`** — every task gets its own real, disposable Chrome process,
-  seeded with cookies/localStorage from a small storageState snapshot (not a full profile
-  copy — copying the real 4.5GB profile per task filled disk outright before doing any real
-  work). What makes concurrent local tasks actually independent (Chrome allows one process
-  per user-data-dir). The snapshot is a point-in-time capture, not a live link — regenerate
-  it with `LOCAL_CDP_URL=http://localhost:PORT node --env-file=.env export-storage-state.js`
-  against a real signed-in Chrome any time a session looks stale or signed out (Google
-  session cookies rotate periodically even when nothing else changed).
 - **`LOCAL_CDP_URL`** (e.g. `http://localhost:9223`) — attach to one already-running Chrome
-  you started by hand (`--remote-debugging-port=9223 --user-data-dir=...`). Every task
-  shares that one browser process (not real concurrency), and its cookies persist across
-  runs — useful for driving one already-logged-in browser directly, or for capturing a
-  storageState snapshot from it.
+  you started by hand (`--remote-debugging-port=9223 --user-data-dir=...`), your real
+  profile: saved logins, extensions, everything, zero setup. Every task shares that one
+  browser process (not real concurrency, so not for testing concurrent tasks) — this is the
+  easy path for driving one already-logged-in browser directly during local dev.
 - **`REMOTE_CDP_URL`** (+ `REMOTE_CDP_TOKEN`) — our own self-hosted cloud browser (see
   `cloud-browser/`): one long-lived headful Chromium in a Railway container, DevTools port
   fronted by a token-checked proxy (`cloud-browser/proxy.mjs`), profile dir on a persistent
@@ -430,7 +422,7 @@ on a slower ARM target).
 `.env` (gitignored) needs `DEEPSEEK_API_KEY` (default provider) or `XAI_API_KEY`
 (`MODEL_PROVIDER=grok`), `WALLET_MASTER_KEY` (any long random string), and either
 `BROWSER_USE_API_KEY` (cloud browser, the default) or a local browser path (see above). Optional:
-`EXA_API_KEY` (search), `LOCAL_STORAGE_STATE_FILE`/`LOCAL_CDP_URL` (local dev),
+`EXA_API_KEY` (search), `LOCAL_CDP_URL` (local dev),
 `REMOTE_CDP_URL`+`REMOTE_CDP_TOKEN` (self-hosted cloud browser, `cloud-browser/`), `PORT`/
 `UI_BRIDGE_PORT` (server listen port — `PORT` wins, it's the PaaS convention), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).

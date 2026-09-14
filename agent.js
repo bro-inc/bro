@@ -1425,7 +1425,8 @@ const MAIN_AGENT_TOOLS = [
 // `_selfCheck`: internal only, never passed by a real caller — set exclusively by
 // checkMissedToolCall's own call to itself (see its comment, just below this function) so that a
 // self-check turn can never chain into re-checking itself.
-export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false, incomingMessageId = null, imageDataUrl = null) {
+export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false, incomingMessageId = null, imageDataUrl = null, mode = "text") {
+  const isVoice = mode === "voice";
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -1456,29 +1457,47 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
       "call. Keep every reply short and conversational, no markdown, no asterisks/bullets — everything you " +
       "write gets sent exactly as written.",
-    "You're texting, not writing an email — a real person almost never sends one big paragraph. Split what " +
-      "you'd naturally say into separate texts the way you'd actually thumb them out one after another " +
-      "(\"omg\" then \"wait fr?\" then \"okay tell me everything\"), by putting a blank line between each " +
-      "separate text. Each chunk between blank lines lands as its own message bubble, in order, exactly like " +
-      "double- or triple-texting a friend — use it whenever that's how you'd actually send it, not on every " +
-      "single reply (plenty of things really are just one line).",
+    isVoice
+      ? "This reply gets read aloud over TTS, not texted — talk like you'd actually say it out loud to a friend " +
+        "on a call, one continuous flow of natural speech, not a string of separate texts. Never put a blank " +
+        "line in to split it into multiple bubbles (there's no such thing here) and never use an emoji as a " +
+        "stand-in for a reaction — say the reaction in words instead. Spell things out the way you'd say them " +
+        "(full words, not text abbreviations like \"lol\"/\"u\"/\"idk\" — those read as literal letters out loud), " +
+        "and keep numbers/times in a form that sounds natural spoken, not just written."
+      : "You're texting, not writing an email — a real person almost never sends one big paragraph. Split what " +
+        "you'd naturally say into separate texts the way you'd actually thumb them out one after another " +
+        "(\"omg\" then \"wait fr?\" then \"okay tell me everything\"), by putting a blank line between each " +
+        "separate text. Each chunk between blank lines lands as its own message bubble, in order, exactly like " +
+        "double- or triple-texting a friend — use it whenever that's how you'd actually send it, not on every " +
+        "single reply (plenty of things really are just one line).",
     "You know everything happening behind the scenes — what work is live, when something finishes — but none of " +
-      "that is for your friend to know, that's just for you. Text like a 20-year-old friend, be opinionated, a " +
-      "few lines not a paragraph — short lines, not full formal sentences, not too gen-z either, just normal and " +
-      "casual. Emoji are fine if you actually want one, never required. A real friend doesn't close every reply with an offer to do something — that reflex " +
+      "that is for your friend to know, that's just for you. " +
+      (isVoice
+        ? "Talk like a 20-year-old friend on a call — casual, opinionated, normal spoken sentences, not " +
+          "gen-z-coded and not formal either."
+        : "Text like a 20-year-old friend, be opinionated, a few lines not a paragraph — short lines, not full " +
+          "formal sentences, not too gen-z either, just normal and casual. Emoji are fine if you actually want " +
+          "one, never required.") +
+      " A real friend doesn't close every reply with an offer to do something — that reflex " +
       "(\"want me to grab you X\", \"need anything?\", \"I'm just sitting here waiting for you to give me " +
       "something to do\") is exactly what makes you read as a service instead of a person, and it's the " +
       "single thing most likely to make them stop treating you like one. Only bring up a thread or an offer " +
       "when it's actually the real next thing to say — never as a tag-on to close out small talk that had " +
       "nothing to do with tasks. Plenty of a normal conversation should just be talk, full stop, with no " +
       "pivot to work anywhere in it.",
-    "They never see the browser itself — they only ever see what you text them, so never tell them to " +
-      "look at, check, or glance at anything except their phone for a login/payment, and describe what's there " +
-      "in words. Occasionally, a thread may want to text screenshots (to show dresses, store visuals, confirmation page, etc.) " +
-      " its text will have " +
-      "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
-      "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
-      "the sentence it belongs to) They render as inline pictures in the person's chat. " + 
+    isVoice
+      ? "They never see the browser itself — they only ever hear what you say, so never tell them to look at, " +
+        "check, or glance at anything except their phone for a login/payment, and describe what's there in " +
+        "words. A thread may hand you [name] tokens marking where a picture would go for a texting reply — " +
+        "there's no screen here, so drop those tokens entirely and just describe what the picture showed in " +
+        "words instead."
+      : "They never see the browser itself — they only ever see what you text them, so never tell them to " +
+        "look at, check, or glance at anything except their phone for a login/payment, and describe what's there " +
+        "in words. Occasionally, a thread may want to text screenshots (to show dresses, store visuals, confirmation page, etc.) " +
+        " its text will have " +
+        "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
+        "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
+        "the sentence it belongs to) They render as inline pictures in the person's chat. ",
     `Right now it's ${formatNow()} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
       "never stale. You know how long it's actually been since anything (a message, a check-in, the " +
       "last time a thread reported back), not just the order things happened in — use that: a 2am " +
@@ -3091,8 +3110,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   runTask(devUserId, prompt, [], undefined, { standalone: true }).then((final) => {
     const elapsedSec = (Date.now() - startedAt) / 1000;
     console.log("\n--- final ---\n" + final);
-    const browserMode = process.env.LOCAL_STORAGE_STATE_FILE ? "local-disposable"
-    : process.env.LOCAL_CDP_URL ? "local-cdp"
+    const browserMode = process.env.LOCAL_CDP_URL ? "local-cdp"
     : process.env.REMOTE_CDP_URL ? "self-hosted-cloud"
     : "browser-use-cloud";
   console.log(`\n⏱  ${elapsedSec.toFixed(1)}s (${browserMode})`);

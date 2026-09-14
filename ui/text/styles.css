@@ -852,3 +852,181 @@ html, body {
 .card-row .details { flex: 1; min-width: 0; }
 .card-row .masked { font-size: 15px; font-weight: 500; color: #29253d; letter-spacing: 0.02em; }
 .card-row .expires { font-size: 12.5px; color: #8f8aa8; margin-top: 1px; }
+
+/* ---- Mode toggle (header button, shared between text/voice screens) ---- */
+.mode-toggle-btn {
+  background: var(--purple-pale);
+  border: none;
+  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--purple);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.mode-toggle-btn:active { background: #e2dbff; }
+
+/* ---- Voice mode ---- */
+.voice-screen {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 480px;
+  margin: 0 auto;
+  background: var(--bg);
+}
+
+.voice-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: calc(env(safe-area-inset-top, 0px) + 10px) 12px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.voice-header-name { font-size: 16px; font-weight: 600; }
+
+.voice-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  padding: 24px;
+  min-height: 0;
+}
+
+.voice-avatar-wrap {
+  position: relative;
+  width: 168px;
+  height: 168px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.voice-avatar {
+  width: 140px;
+  height: 140px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--purple-pale);
+  position: relative;
+  z-index: 1;
+  transition: transform 0.25s ease;
+}
+.voice-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 3px solid var(--purple);
+  opacity: 0;
+}
+
+/* idle: still, no ring */
+.voice-avatar-wrap[data-state="idle"] .voice-avatar { transform: scale(1); }
+
+/* listening: gentle pulsing ring — you're being heard */
+.voice-avatar-wrap[data-state="listening"] .voice-ring {
+  opacity: 1;
+  animation: voice-pulse 1.4s ease-out infinite;
+}
+
+/* thinking: soft breathing scale on the avatar itself */
+.voice-avatar-wrap[data-state="thinking"] .voice-avatar {
+  animation: voice-breathe 1.2s ease-in-out infinite;
+}
+
+/* speaking: brighter, faster ring — bro is talking */
+.voice-avatar-wrap[data-state="speaking"] .voice-ring {
+  opacity: 1;
+  border-color: var(--online);
+  animation: voice-pulse 0.9s ease-out infinite;
+}
+.voice-avatar-wrap[data-state="speaking"] .voice-avatar {
+  animation: voice-breathe 0.6s ease-in-out infinite;
+}
+
+@keyframes voice-pulse {
+  0% { transform: scale(0.92); opacity: 0.7; }
+  70% { transform: scale(1.22); opacity: 0; }
+  100% { transform: scale(1.22); opacity: 0; }
+}
+@keyframes voice-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.04); }
+}
+
+.voice-caption {
+  max-width: 100%;
+  min-height: 1.4em;
+  text-align: center;
+  font-size: 17px;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.voice-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 20px calc(env(safe-area-inset-bottom, 0px) + 26px);
+  flex-shrink: 0;
+}
+.voice-status { font-size: 13px; color: var(--text-dim); }
+
+.voice-mic-btn {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  border: none;
+  background: var(--purple);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+.voice-mic-btn:active { transform: scale(0.94); }
+.voice-mic-btn[data-state="listening"] { background: #e0453f; }
+
+/* ---- Proximity badge (voice mode, Android native only) ---- */
+.proximity-badge-group {
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+  padding: 10px 12px 0;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.proximity-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: var(--bubble-in);
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-dim);
+  min-width: 44px;
+}
+.proximity-pill-label { font-size: 9px; opacity: 0.7; }
+.proximity-pill-state span:first-child { font-weight: 700; font-size: 12px; color: var(--text); }
+.proximity-badge-group.proximity-near .proximity-pill-state { background: #e7f9ec; }
+.proximity-badge-group.proximity-near .proximity-pill-state span:first-child { color: var(--online); }
+.proximity-badge-group.proximity-far .proximity-pill-state { background: var(--bubble-in); }
+
+/* Mic button hidden entirely on the native ambient path — nothing to tap, just talk. */
+.voice-screen.native .voice-mic-btn,
+.voice-screen.native .voice-status { display: none; }

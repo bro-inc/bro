@@ -19,6 +19,11 @@ const GoogleSignIn = Cap?.Plugins?.GoogleSignIn;
 // decrypt. Same runtime-injection pattern as the other two — undefined on iOS/plain web, where
 // handlePickCard/handleSaveCard below fall back to "no saved cards yet."
 const CardVault = Cap?.Plugins?.CardVault;
+// The real proximity-gated, always-listening voice pipeline (BroBackgroundService — see
+// project.md), Android-only for now. When present, voice mode hands off to it entirely (no mic
+// button — see applyMode/startNativeVoice below); everywhere else (plain web, iOS) voice mode
+// falls back to the press-to-talk /stt+/bridge+/tts engine further down this file.
+const BroBackground = Cap?.Plugins?.BroBackground;
 
 function randomId() {
   return crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -55,6 +60,19 @@ const libraryInput = document.getElementById("libraryInput");
 const walletOverlay = document.getElementById("walletOverlay");
 const walletSheetBody = document.getElementById("sheetBody");
 
+const voiceScreen = document.getElementById("voiceScreen");
+const modeToggleBtn = document.getElementById("modeToggleBtn");
+const voiceModeToggleBtn = document.getElementById("voiceModeToggleBtn");
+const voiceAvatarWrap = document.getElementById("voiceAvatarWrap");
+const voiceCaption = document.getElementById("voiceCaption");
+const voiceStatus = document.getElementById("voiceStatus");
+const voiceMicBtn = document.getElementById("voiceMicBtn");
+const proximityBadge = document.getElementById("proximityBadge");
+const proximityState = document.getElementById("proximityState");
+const proximityDb = document.getElementById("proximityDb");
+const proximityL = document.getElementById("proximityL");
+const proximityR = document.getElementById("proximityR");
+
 // ==== Session / auth ===========================================================================
 let currentSessionToken = null;
 
@@ -79,7 +97,7 @@ async function checkSession() {
 function enterApp(token) {
   currentSessionToken = token;
   loginScreen.classList.add("hidden");
-  chatScreen.classList.remove("hidden");
+  applyMode(mode, { persist: false });
   replayChatLog();
   connectBridge();
 }
@@ -509,8 +527,13 @@ const WALLET_HANDLERS = {
 };
 
 async function handleBridgeMessage(msg) {
-  if (msg.type === "main_reply" && msg.id) { await revealReply(msg.reply, msg.shots); return; }
+  if (msg.type === "main_reply" && msg.id) {
+    if (msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReply(msg); return; }
+    await revealReply(msg.reply, msg.shots);
+    return;
+  }
   if (msg.type === "main_reply_error" && msg.id) {
+    if (msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReplyError(msg); return; }
     hideTyping();
     awaitingReply = false;
     addTextRow({ id: randomId(), kind: "text", from: "bot", text: "hm, something glitched on my end — say that again?", at: Date.now(), isError: true });
@@ -978,6 +1001,356 @@ async function handleSaveCard({ label, card }) {
     zip: card.zip,
   });
   return {};
+}
+
+// ==== Mode: text <-> voice ======================================================================
+// Two screens sharing one session/bridge/chatLog — switching never loses anything (a voice turn
+// mirrors into chatLog exactly like a typed one; see handleVoiceReply). No hands-off/wake-word
+// here on purpose — every turn is an explicit tap of voiceMicBtn, so there's no ambient mic and
+// no "is this even directed at me" judgment call needed (directednessCheckNeeded stays false,
+// same as text mode).
+let mode = localStorage.getItem("bro_mode") === "voice" ? "voice" : "text";
+
+function applyMode(next, { persist = true } = {}) {
+  mode = next;
+  if (persist) { try { localStorage.setItem("bro_mode", mode); } catch {} }
+  const isVoice = mode === "voice";
+  chatScreen.classList.toggle("hidden", isVoice);
+  voiceScreen.classList.toggle("hidden", !isVoice);
+  voiceScreen.classList.toggle("native", !!BroBackground);
+  proximityBadge.classList.toggle("hidden", !BroBackground);
+  if (isVoice) {
+    if (BroBackground) startNativeVoice();
+  } else {
+    if (BroBackground) stopNativeVoice();
+    else stopVoiceTurn();
+  }
+}
+
+modeToggleBtn.addEventListener("click", () => applyMode("voice"));
+voiceModeToggleBtn.addEventListener("click", () => applyMode("text"));
+
+// ---- Native voice engine (Android): hands the whole turn-taking loop to BroBackgroundService —
+// real proximity-gated always-listening mic, native TTS playback, same /bridge protocol but over
+// the service's own socket, not this page's `ws`. This page just renders what it forwards
+// (transcript/userText/agentText/proximity/bridgeMessage — see BroBackgroundPlugin.kt) and mirrors
+// every turn into the ordinary chat history so text mode stays in sync. Listeners are registered
+// once, globally — harmless no-ops whenever the service isn't running.
+let voiceSpeakingTimer = null;
+
+async function startNativeVoice() {
+  resetVoiceIdle();
+  try {
+    await BroBackground.start({ token: currentSessionToken, apiBase: API_BASE });
+    await BroBackground.setHandsOff({ on: true }); // mic live, ambient
+    await BroBackground.setTextMode({ on: false }); // speak replies, don't just bubble them
+  } catch (e) {
+    console.error("[voice] native start failed", e);
+    voiceStatus.textContent = "couldn't start the mic — try again";
+  }
+}
+
+function stopNativeVoice() {
+  clearTimeout(voiceSpeakingTimer);
+  BroBackground?.stop().catch(() => {});
+  resetVoiceIdle();
+}
+
+if (BroBackground) {
+  BroBackground.addListener("transcript", ({ active, text }) => {
+    if (mode !== "voice") return;
+    if (active) {
+      clearTimeout(voiceSpeakingTimer);
+      setVoiceState("listening");
+      voiceStatus.textContent = "Listening…";
+      voiceCaption.textContent = text || "";
+    } else {
+      setVoiceState("thinking");
+      voiceStatus.textContent = "Thinking…";
+    }
+  });
+
+  // Mirrors into the shared chat history the instant the service actually dispatches a checkpoint
+  // — same moment sendVoiceMessage does it on the web fallback path, just triggered by the
+  // service's own turn-taking instead of this page's.
+  BroBackground.addListener("userText", ({ text }) => {
+    if (!text) return;
+    addTextRow({ id: randomId(), kind: "text", from: "me", text, at: Date.now() });
+  });
+
+  BroBackground.addListener("agentText", ({ text, shots }) => {
+    if (!text) return;
+    const chunks = text.split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
+    chunks.forEach((c, i) => renderAgentChunk(c, i === chunks.length - 1 ? shots : undefined));
+    if (mode !== "voice") return;
+    setVoiceState("speaking");
+    voiceStatus.textContent = "Speaking…";
+    voiceCaption.textContent = chunks.join(" ");
+    // No explicit "done speaking" event comes back from the native TTS player — approximate it
+    // off word count (native playback runs at a fairly steady pace) so the ring animation doesn't
+    // just freeze on "speaking" once native playback actually finishes.
+    clearTimeout(voiceSpeakingTimer);
+    const words = chunks.join(" ").split(/\s+/).filter(Boolean).length;
+    voiceSpeakingTimer = setTimeout(() => { if (mode === "voice") resetVoiceIdle(); }, Math.max(1200, words * 340));
+  });
+
+  BroBackground.addListener("proximity", ({ near, ildDb, dbL, dbR }) => {
+    proximityBadge.classList.toggle("proximity-near", near);
+    proximityBadge.classList.toggle("proximity-far", !near);
+    proximityState.textContent = near ? "NEAR" : "FAR";
+    proximityDb.textContent = `${ildDb >= 0 ? "+" : ""}${ildDb.toFixed(1)}dB`;
+    if (typeof dbL === "number") proximityL.textContent = `${dbL.toFixed(1)}dB`;
+    if (typeof dbR === "number") proximityR.textContent = `${dbR.toFixed(1)}dB`;
+    if (mode === "voice" && (voiceAvatarWrap.dataset.state || "idle") === "idle") {
+      voiceStatus.textContent = near ? "…" : "hold me a little closer";
+    }
+  });
+
+  BroBackground.addListener("browserView", (msg) => handleBrowserView(msg || {}));
+
+  // Forwarded live only while the app is open (wallet_*, unlock_phone) — same handlers/sheet UI
+  // as the direct-socket path, just replying over the service's own connection instead of `ws`.
+  BroBackground.addListener("bridgeMessage", async (msg) => {
+    if (!msg?.id || !WALLET_HANDLERS[msg.type]) return;
+    const payload = await WALLET_HANDLERS[msg.type](msg.payload || {});
+    BroBackground.reply({ id: msg.id, payload }).catch(() => {});
+  });
+}
+
+// ---- Voice engine: press-to-talk STT (/stt, Deepgram) -> /bridge user_message -> spoken TTS
+// (/tts, Fish Audio) reply. Adapted from ui/conversation/main.js's turn-taking, stripped down to
+// one explicit tap-triggered turn at a time — no speculative-commit/supersede machinery needed
+// since nothing here is ambient.
+let voiceMicStream = null;
+let voiceSttSocket = null;
+let voiceRecorder = null;
+let voiceListening = false;
+let voiceTranscript = "";
+let voiceTurnGen = 0; // bumped on teardown so a stale socket's own handlers no-op
+let voiceFinishListening = null; // this turn's own commit function, exposed so the mic button's manual-stop tap can call it
+let voicePendingId = null; // id of the user_message currently awaiting a reply, so handleBridgeMessage knows to route it here instead of to the text-mode path
+let voiceCurrentAudio = null; // the Audio currently playing a spoken reply, so a mic tap can interrupt it
+
+function setVoiceState(state) { // idle | listening | thinking | speaking
+  voiceAvatarWrap.dataset.state = state;
+  voiceMicBtn.dataset.state = state;
+}
+
+function resetVoiceIdle() {
+  setVoiceState("idle");
+  voiceStatus.textContent = voiceScreen.classList.contains("native") ? "…" : "Tap to talk";
+  voiceCaption.textContent = "";
+}
+
+async function startVoiceTurn() {
+  if (voiceListening) return;
+  if (!voiceMicStream) {
+    try {
+      voiceMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      voiceStatus.textContent = "mic permission needed";
+      return;
+    }
+  }
+  voiceListening = true;
+  voiceTranscript = "";
+  voiceCaption.textContent = "";
+  setVoiceState("listening");
+  voiceStatus.textContent = "Listening…";
+  const myGen = ++voiceTurnGen;
+
+  const socket = new WebSocket(`${WS_BASE}/stt?token=${encodeURIComponent(currentSessionToken)}`);
+  voiceSttSocket = socket;
+  let recorder = null;
+  let committed = false;
+  let silenceTimer = null;
+
+  function finishListening(send) {
+    if (committed || myGen !== voiceTurnGen) return;
+    committed = true;
+    clearTimeout(silenceTimer);
+    voiceListening = false;
+    voiceFinishListening = null;
+    if (recorder?.state === "recording") recorder.stop();
+    if (socket.readyState === WebSocket.OPEN) socket.close();
+    const text = voiceTranscript.trim();
+    if (send && text) sendVoiceMessage(text);
+    else resetVoiceIdle();
+  }
+  voiceFinishListening = finishListening;
+
+  function armSilence() {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => finishListening(true), 1600); // no new speech for 1.6s — treat as done talking
+  }
+
+  socket.addEventListener("open", () => {
+    try {
+      if (!MediaRecorder.isTypeSupported("audio/webm")) {
+        console.warn("[voice] audio/webm not supported by this browser's MediaRecorder");
+      }
+      recorder = new MediaRecorder(voiceMicStream, { mimeType: "audio/webm" });
+    } catch (e) {
+      console.error("[voice] MediaRecorder error", e);
+      finishListening(false);
+      return;
+    }
+    voiceRecorder = recorder;
+    recorder.addEventListener("dataavailable", (e) => {
+      if (e.data.size > 0 && socket.readyState === WebSocket.OPEN) socket.send(e.data);
+    });
+    recorder.start(250);
+    armSilence();
+  });
+
+  socket.addEventListener("message", (event) => {
+    if (myGen !== voiceTurnGen || committed) return;
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    const alt = msg.channel?.alternatives?.[0]?.transcript;
+    if (alt) {
+      armSilence(); // real speech — the person is still talking, keep the window open
+      if (msg.is_final) {
+        voiceTranscript = voiceTranscript ? `${voiceTranscript} ${alt}` : alt;
+        voiceCaption.textContent = voiceTranscript;
+      } else {
+        voiceCaption.textContent = (voiceTranscript ? `${voiceTranscript} ` : "") + alt; // interim words filling in live, word by word
+      }
+    }
+    if (msg.speech_final && voiceTranscript.trim()) finishListening(true);
+  });
+
+  socket.addEventListener("close", () => {
+    if (committed || myGen !== voiceTurnGen) return;
+    finishListening(!!voiceTranscript.trim());
+  });
+  socket.addEventListener("error", () => console.error("[voice] stt socket error"));
+}
+
+function stopVoiceTurn() {
+  voiceTurnGen++; // invalidates any in-flight stt handlers/timers
+  voiceListening = false;
+  voiceFinishListening = null;
+  if (voiceRecorder?.state === "recording") voiceRecorder.stop();
+  if (voiceSttSocket?.readyState === WebSocket.OPEN) voiceSttSocket.close();
+  voiceMicStream?.getTracks().forEach((t) => t.stop());
+  voiceMicStream = null;
+  voiceCurrentAudio?.pause();
+  voiceCurrentAudio = null;
+  resetVoiceIdle();
+}
+
+function sendVoiceMessage(text) {
+  const id = randomId();
+  voicePendingId = id;
+  addTextRow({ id, kind: "text", from: "me", text, at: Date.now() }); // mirrors into the shared chat history
+  setVoiceState("thinking");
+  voiceStatus.textContent = "Thinking…";
+  voiceCaption.textContent = "";
+  ws?.send(JSON.stringify({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false, mode: "voice" }));
+}
+
+async function handleVoiceReply(msg) {
+  const chunks = (msg.reply || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
+  chunks.forEach((c, i) => renderAgentChunk(c, i === chunks.length - 1 ? msg.shots : undefined));
+  const spoken = chunks.join(" ");
+  if (!spoken) { resetVoiceIdle(); return; }
+  setVoiceState("speaking");
+  voiceStatus.textContent = "Speaking…";
+  voiceCaption.textContent = spoken;
+  try { await speakVoiceText(spoken); } catch (e) { console.error("[voice] tts failed", e); }
+  resetVoiceIdle();
+}
+
+async function handleVoiceReplyError(msg) {
+  const text = "hm, something glitched on my end — say that again?";
+  addTextRow({ id: randomId(), kind: "text", from: "bot", text, at: Date.now(), isError: true });
+  setVoiceState("speaking");
+  voiceStatus.textContent = "Speaking…";
+  voiceCaption.textContent = text;
+  try { await speakVoiceText(text); } catch (e) { console.error("[voice] tts failed", e); }
+  resetVoiceIdle();
+}
+
+voiceMicBtn.addEventListener("click", () => {
+  const state = voiceAvatarWrap.dataset.state || "idle";
+  if (state === "idle") startVoiceTurn();
+  else if (state === "listening") voiceFinishListening?.(true);
+  else if (state === "speaking") {
+    voiceCurrentAudio?.pause();
+    voiceCurrentAudio = null;
+    resetVoiceIdle();
+  }
+  // "thinking" — a reply is already in flight, nothing to do until it lands
+});
+
+// ---- Speak a reply out loud (/tts, Fish Audio) — same streamed-MediaSource/buffered-fallback
+// approach as ui/conversation/main.js's speak(), just without its checkpoint-cancellation signal
+// (there's only ever one voice turn in flight here).
+async function speakVoiceText(text) {
+  const canStream = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported?.("audio/mpeg");
+  if (canStream) {
+    try { return await speakVoiceStreamed(text); }
+    catch (e) { console.error("[voice] streamed tts failed, falling back to buffered", e); }
+  }
+  return await speakVoiceBuffered(text);
+}
+
+async function speakVoiceStreamed(text) {
+  const res = await fetch(`${API_BASE}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: currentSessionToken, text }),
+  });
+  if (!res.ok) throw new Error(`/tts -> ${res.status}`);
+
+  const mediaSource = new MediaSource();
+  const audio = new Audio();
+  audio.src = URL.createObjectURL(mediaSource);
+  voiceCurrentAudio = audio;
+  const playbackEnded = new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; });
+
+  await new Promise((resolve) => mediaSource.addEventListener("sourceopen", resolve, { once: true }));
+  const sourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
+  const waitIdle = () => (sourceBuffer.updating
+    ? new Promise((r) => sourceBuffer.addEventListener("updateend", r, { once: true }))
+    : Promise.resolve());
+  async function appendSafe(value) {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await waitIdle();
+      try { sourceBuffer.appendBuffer(value); return; }
+      catch (e) { if (e.name !== "InvalidStateError" || attempt === 9) throw e; }
+    }
+  }
+
+  let started = false;
+  const reader = res.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await appendSafe(value);
+    if (!started) { started = true; audio.play().catch(() => {}); }
+  }
+  await waitIdle();
+  if (mediaSource.readyState === "open") mediaSource.endOfStream();
+  await playbackEnded;
+  voiceCurrentAudio = null;
+}
+
+async function speakVoiceBuffered(text) {
+  const res = await fetch(`${API_BASE}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: currentSessionToken, text }),
+  });
+  if (!res.ok) throw new Error(`/tts -> ${res.status}`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  voiceCurrentAudio = audio;
+  await new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; audio.play().catch(resolve); });
+  URL.revokeObjectURL(url);
+  voiceCurrentAudio = null;
 }
 
 // ==== Boot ======================================================================================

@@ -628,7 +628,7 @@ bridgeWss.on("connection", (ws, userId) => {
     // a spawned task) is the one that should get the reply, not necessarily the one that sent this.
     // `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word; a
     // wake-word command never needs to be second-guessed. See ui/conversation/main.js.
-    mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal, false, msg.id, msg.imageDataUrl || null)
+    mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal, false, msg.id, msg.imageDataUrl || null, msg.mode === "voice" ? "voice" : "text")
       .then(({ reply, taskIds, openItemPending, shots }) => {
         inFlight.delete(msg.id);
         sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });

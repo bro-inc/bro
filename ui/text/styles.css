@@ -880,6 +880,37 @@ html, body {
 }
 .mode-toggle-btn:active { background: #e2dbff; }
 
+/* ---- Sign-out / switch-account button (chat header, left side) ---- */
+.signout-btn {
+  background: none;
+  border: none;
+  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--purple);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.signout-btn:active { background: var(--purple-pale); }
+
+.reset-account-btn {
+  background: none;
+  border: none;
+  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--purple);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.reset-account-btn:active { background: var(--purple-pale); }
+
 /* ---- Voice mode ---- */
 .voice-screen {
   display: flex;

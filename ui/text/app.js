@@ -40,6 +40,8 @@ const chatScreen = document.getElementById("chatScreen");
 const googleBtn = document.getElementById("googleBtn");
 const devLoginBtn = document.getElementById("devLoginBtn");
 const headerStatus = document.getElementById("headerStatus");
+const signOutBtn = document.getElementById("signOutBtn");
+const resetAccountBtn = document.getElementById("resetAccountBtn");
 
 const messageList = document.getElementById("messageList");
 const composerInput = document.getElementById("composerInput");
@@ -106,6 +108,56 @@ async function completeLogin(sessionToken) {
   await setStoredToken(sessionToken);
   enterApp(sessionToken);
 }
+
+// Drops the stored session and the on-device chat transcript, back to the login screen — for
+// testing as a different account (Google sign-in with a different account, or the shared dev
+// account again). The transcript is wiped on purpose: it's one global localStorage key, not
+// scoped per-user (see CHAT_LOG_KEY below), so leaving it would show the previous account's
+// messages mixed into whichever account signs in next. Server-side state (memory, reminders,
+// onboarding stage, wallet) is untouched — this only resets what's local to this device/app.
+async function signOut() {
+  try { ws?.close(); } catch {}
+  ws = null;
+  currentSessionToken = null;
+  if (Preferences) await Preferences.remove({ key: "sessionToken" });
+  else localStorage.removeItem("bro_session_token");
+  chatLog = [];
+  try { localStorage.removeItem(CHAT_LOG_KEY); } catch {}
+  messageList.innerHTML = "";
+  chatScreen.classList.add("hidden");
+  voiceScreen.classList.add("hidden"); // in case sign-out happens while in voice mode
+  loginScreen.classList.remove("hidden");
+}
+
+signOutBtn.addEventListener("click", () => {
+  if (confirm("Sign out and switch accounts?")) signOut();
+});
+
+// Wipes THIS account's server-side state (memory, reminders, onboarding stage, conversation
+// history — see server.js /account/reset) and the local transcript, then re-arms the client_idle
+// ping so a fresh onboarding kickoff can fire right away — same session, no sign-out needed, for
+// repeatedly re-testing first-contact flows.
+async function resetAccount() {
+  try {
+    const res = await fetch(`${API_BASE}/account/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken }),
+    });
+    if (!res.ok) throw new Error(`reset failed (${res.status})`);
+    chatLog = [];
+    try { localStorage.removeItem(CHAT_LOG_KEY); } catch {}
+    messageList.innerHTML = "";
+    sendClientIdle(); // nothing was pending a moment ago either, but this is what lets the fresh onboarding kickoff actually fire now that the stage file's gone
+  } catch (e) {
+    console.error("[account] reset failed", e);
+    alert("Reset failed — check the server's running and reachable.");
+  }
+}
+
+resetAccountBtn.addEventListener("click", () => {
+  if (confirm("Reset this account's memory, reminders, and chat history? This can't be undone.")) resetAccount();
+});
 
 googleBtn.addEventListener("click", async () => {
   if (!GoogleSignIn) {

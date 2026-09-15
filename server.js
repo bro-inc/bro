@@ -38,7 +38,9 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, getSocket } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks } from "./agent.js";
+import { rmSync } from "node:fs";
+import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { formatThreadLine } from "./thread-log-format.js";
 import { getShotById, saveShot } from "./media.js";
@@ -221,6 +223,7 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
+
   // TEMP DEBUG: lets the app forward its console output here since WKWebView console.log never
   // reaches the OS unified log (Capacitor doesn't bridge it) — makes client-side logs visible in
   // this process's stdout instead of requiring Safari Web Inspector. Remove once simulator
@@ -261,6 +264,58 @@ httpServer.on("request", (req, res) => {
           return;
         }
         clearMainAgentHistory(userId);
+        res.writeHead(204);
+        res.end();
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  // Wipes the CALLING account back to a blank slate — memory (MEMORY.md/persona/onboarding
+  // stage — everything memory.js keeps under its file workspace), heartbeats, server-side
+  // conversation history, any pending items still queued for it, and any threads still actually
+  // running. The "reset account" button on the chat header, for repeatedly re-testing
+  // first-contact flows (onboarding, etc.) on whichever account you're actually signed into — no
+  // separate dev-only path, this works the same for a real Google account or the shared dev one.
+  // Deliberately does NOT touch wallet.js (saved logins/cards) — those aren't onboarding state.
+  // safeId mirrors files.js's/heartbeats.js's own userId sanitizing (neither exports it, so it's
+  // inlined here too).
+  //
+  // Threads are killed FIRST, before the blanket pendingItems.delete() below — confirmed directly
+  // as a real bug: deleting pendingItems alone just drops the bookkeeping entry, it never resolves
+  // the Promise a thread's blocking ask_user/confirm call is actually awaiting. That left a thread
+  // mid-question permanently stuck (a zombie, awaiting an answer that can structurally never
+  // arrive) the instant reset ran. killThread (agent.js) does this properly — it resolves every
+  // pending item for that thread with the same { __finish: true } signal a normal stop uses, THEN
+  // tears down its browser — so nothing gets orphaned.
+  if (pathname === "/account/reset" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/account/reset" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const runningIds = [...(runningTasks.get(userId)?.keys() ?? [])];
+        for (const taskId of runningIds) killThread(userId, taskId);
+        const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, "_");
+        rmSync(path.join(process.cwd(), "data", "files", safeId), { recursive: true, force: true });
+        rmSync(path.join(process.cwd(), "data", "heartbeats", `${safeId}.json`), { force: true });
+        clearMainAgentHistory(userId);
+        pendingItems.delete(userId); // catch-all sweep for anything left (a self_ask has no thread to kill, for instance)
+        diagLog(`[server] account reset (${userId}) — killed ${runningIds.length} running thread(s)`);
         res.writeHead(204);
         res.end();
       })

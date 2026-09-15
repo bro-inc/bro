@@ -5,6 +5,7 @@ import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, ty
 import { listFiles } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
+import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue } from "./heartbeats.js";
 import {
   readGlobalMemory,
   readSiteMemory,
@@ -14,6 +15,9 @@ import {
   SITE_MEMORY_SOFT_CAP,
   readPersona,
   writePersona,
+  readGoals,
+  getOnboardingStage,
+  setOnboardingStage,
 } from "./memory.js";
 import {
   siteKeyFromUrl,
@@ -24,7 +28,7 @@ import {
   listReusableIdentities,
   findIdentitiesByTitleAndId,
 } from "./wallet.js";
-import { collectIdentity, pickCard, collectCard, saveCardOnDevice, notify, browserView } from "./bridge.js";
+import { collectIdentity, pickCard, collectCard, saveCardOnDevice, notify, notifyOrQueue, browserView } from "./bridge.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -724,9 +728,9 @@ function untrackTask(userId, taskId) {
 // means one of: kill_thread, MAX_TURNS, or a thrown error — none of which has anything to surface
 // to the user (the thread already said whatever it had to say through its own channel), so this
 // just untracks and logs.
-function spawnTask(userId, taskId, prompt) {
+function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
   trackTask(userId, taskId, prompt);
-  runTask(userId, prompt, [], taskId)
+  runTask(userId, prompt, [], taskId, { gatheringContext })
     .then((result) => {
       untrackTask(userId, taskId);
       if (finishedByMainAgent.delete(taskId)) return;
@@ -834,8 +838,32 @@ const clientIdle = new Set(); // userId currently believed idle, per its own las
 // change.
 export function markUserActivity() {}
 
+// Seeds the deterministic name/school sequencing (see memory.js's getOnboardingStage) the very
+// first time a user's client ever reports idle — enqueues the "ask their name" kickoff as a
+// normal fyi pending item, which maybeSurfaceNow (below, called right after this) then actually
+// surfaces once clientIdle is set. A user who already has real memory from before this existed
+// (or from an earlier test run) skips straight to "done" instead of being re-asked their name.
+// Idempotent — every call after the first no-ops the instant stage moves off "not_started".
+function maybeKickOffOnboarding(userId) {
+  if (getOnboardingStage(userId) !== "not_started") return;
+  if (readGlobalMemory(userId)) {
+    setOnboardingStage(userId, "done");
+    return;
+  }
+  setOnboardingStage(userId, "asked_name");
+  enqueueVoiceItem(userId, {
+    taskId: null,
+    kind: "fyi",
+    text: "This is the very first time you're hearing from them — you don't know their name yet. Your very " +
+      "first message should just say hey and ask their name, casual and short. Nothing else yet — not their " +
+      "school, not what they need help with, just their name.",
+    resolve: () => {},
+  });
+}
+
 export function setClientIdle(userId) {
   log("client_idle_received", { userId }); // real receipt, not just the flag flipping — see maybeSurfaceNow's own logging for what happens next
+  maybeKickOffOnboarding(userId);
   clientIdle.add(userId);
   // Confirmed directly as a real bug: setting the flag alone does nothing if the item was already
   // sitting in the queue before this ping arrived (the common case) — nothing else was going to
@@ -891,12 +919,32 @@ export function clearMainAgentHistory(userId) {
 // outright. Only ever cuts at a `role: "user"` message (a genuine turn boundary — nothing earlier
 // in a turn ever depends on it), scanning forward from the target length to the next one instead of
 // slicing blind.
-const MAIN_AGENT_HISTORY_CAP = 60;
-function trimMainAgentHistory(messages) {
-  if (messages.length <= MAIN_AGENT_HISTORY_CAP) return messages;
-  const dropCount = messages.length - MAIN_AGENT_HISTORY_CAP;
+//
+// The dropped portion gets one last queueUpdate before it's gone — the 4th trigger, alongside a
+// reactive turn ending, a thread ending, and a thread parking (see queueUpdate's own comment).
+// Without this, anything durable that only ever showed up in an OLD turn — never repeated, never
+// caught by that turn's own end-of-turn update if it judged nothing worth saving in isolation —
+// would just silently fall out of context once history grew past the cap, with no second chance.
+//
+// Batched, not continuous, AND never below one full window of live continuity. An earlier version
+// of this trimmed down to a small fixed retain count (10) every time — cheaper on average tokens
+// per turn, but a real, unasked-for cost: right after a trim the model would abruptly only see
+// the last ~10 messages instead of a full window, losing the thread on anything from 15-50
+// messages back. That was optimizing for token economics, which isn't the priority right now (by
+// request) — continuity is. So: keep up to a full CONTEXT_WINDOW of live history always, and only
+// trim once a SECOND full window has piled up on top of it — dropping exactly the oldest
+// CONTEXT_WINDOW (one clean queueUpdate batch) and keeping the most recent CONTEXT_WINDOW intact,
+// never less.
+const CONTEXT_WINDOW = 60; // messages, not tokens — this app's own conversational-memory bound, not the model's real token window
+function trimMainAgentHistory(userId, messages) {
+  if (messages.length <= CONTEXT_WINDOW * 2) return messages;
+  const dropCount = messages.length - CONTEXT_WINDOW;
   let cut = dropCount;
   while (cut < messages.length && messages[cut].role !== "user") cut++;
+  const dropped = messages.slice(0, cut);
+  if (dropped.length) {
+    queueUpdate(userId, { transcript: renderRecentMessages(dropped, { maxMsgs: dropped.length, maxChars: 6000 }) });
+  }
   return messages.slice(cut);
 }
 
@@ -1207,12 +1255,51 @@ async function maybeSurfaceNow(userId) {
     // pushing an empty main_reply for it is exactly the "still here, still bored" filler leak this
     // whole path had. The item stays queued and comes back on its backoff.
     if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
-      notify(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
+      notifyOrQueue(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
     }
   } catch (e) {
     log("maybe_surface_now_error", { userId, error: String(e?.stack ?? e) });
   }
 }
+
+// heartbeats.js's sweep loop lands here the moment a scheduled wake-up comes due — the ONE thing
+// that runs a proactive turn on its own clock rather than waiting for the client to report idle.
+// Deliberately no clientIdle/dnd gate (unlike maybeSurfaceNow): the entire point of a heartbeat is
+// firing at ITS time, not whenever the person next happens to be idle in the app. Pushed as a
+// plain `fyi` pending item first (not via enqueueVoiceItem — that would also trigger its own
+// maybeSurfaceNow call, racing a second concurrent turn against the one started explicitly right
+// below) so it's visible in context via describePendingItems exactly like any other fyi, and
+// falls back to the normal "surfaced next time they're around" path if nobody's connected to
+// receive the notify() below right now.
+async function fireHeartbeatNow(userId, heartbeat) {
+  log("heartbeat_firing", { userId, heartbeat });
+  if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  pendingItems.get(userId).push({
+    taskId: null,
+    kind: "fyi",
+    text: `⏰ A heartbeat you set for yourself just came due: "${heartbeat.note}"` +
+      (heartbeat.sourceTaskId ? ` (set by thread ${heartbeat.sourceTaskId} — tell_thread it if it's still around, or start fresh)` : "") +
+      `. Decide what, if anything, to do about it — check in on something, dig something up via run_thread, just say something, or nothing at all — before replying.`,
+    askedAt: Date.now(),
+    mentioned: false,
+    mentionCount: 0,
+    mentionedAt: null,
+    offerCount: 0,
+    lastOfferedAt: null,
+    needsResolution: false,
+    resolve: () => {},
+  });
+  try {
+    const { reply, taskIds, shots } = await mainAgentTurn(userId, [], null);
+    log("heartbeat_fire_result", { userId, reply, taskIds });
+    if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
+      notifyOrQueue(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
+    }
+  } catch (e) {
+    log("heartbeat_fire_error", { userId, error: String(e?.stack ?? e) });
+  }
+}
+onHeartbeatDue(fireHeartbeatNow);
 
 // The one place `tell_thread` (the main agent's tool, see below) actually lands. If a pending item
 // for this thread_id exists, this IS its resolution — unblocks whatever's awaiting the promise
@@ -1247,6 +1334,37 @@ function deliverToThread(userId, taskId, message) {
 // produce (in this exact multi-round turn — see mainAgentTurn's own comment on why a tool-calling
 // completion always loops back for a fresh one) the actual spoken question, so there's no
 // separate "fresh, not yet shown" state to track the way task-originated items have.
+// Shared by both the main agent's own set_heartbeat/update_heartbeat/delete_heartbeat tool calls
+// (below) and a thread's (dispatch, near runTask) — the two tool surfaces expose the same
+// heartbeats.js store, just with a thread call tagging its own taskId as the source (see
+// addHeartbeat's own comment for what that's used for). One copy of the validation/error-shaping
+// logic rather than two, since both call sites need to produce the exact same result shape.
+function handleSetHeartbeat(userId, args, sourceTaskId = null) {
+  const whenMs = Date.parse(args.when ?? "");
+  if (!Number.isFinite(whenMs) || whenMs <= Date.now()) {
+    return { status: "error", reason: "`when` must be a parseable time in the future." };
+  }
+  return { status: "ok", heartbeat: addHeartbeat(userId, whenMs, args.note ?? "", sourceTaskId) };
+}
+function handleUpdateHeartbeat(userId, args) {
+  const patch = {};
+  if (args.when != null) {
+    const whenMs = Date.parse(args.when);
+    if (!Number.isFinite(whenMs) || whenMs <= Date.now()) {
+      return { status: "error", reason: "`when` must be a parseable time in the future." };
+    }
+    patch.when = whenMs;
+  }
+  if (args.note != null) patch.note = args.note;
+  const updated = updateHeartbeat(userId, args.id ?? "", patch);
+  return updated ? { status: "ok", heartbeat: updated } : { status: "error", reason: "No heartbeat with that id." };
+}
+function handleDeleteHeartbeat(userId, args) {
+  return deleteHeartbeat(userId, args.id ?? "")
+    ? { status: "ok" }
+    : { status: "error", reason: "No heartbeat with that id." };
+}
+
 function flagQuestion(userId, question) {
   if (!pendingItems.has(userId)) pendingItems.set(userId, []);
   pendingItems.get(userId).push({
@@ -1271,8 +1389,10 @@ const MAIN_AGENT_TOOLS = [
         "Creates a thread.",
       parameters: {
         type: "object",
-        properties: { prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). " } },
-        
+        properties: {
+          prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering thread (see gathering_context below) — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check." },
+          gathering_context: { type: "boolean", description: "True for a thread that's quietly gathering context for the two of you — not doing something WITH them right now, nobody's waiting. Without this, every thread defaults to a live, active back-and-forth (\"short check-ins beat one giant reveal,\" ask early, don't over-research before saying something) — exactly right for booking/shopping/applying, but it means a context-gathering thread checks in and asks questions before it's looked anything up, which defeats the point. True swaps that off: it goes and actually looks first (research, and real account access when that's genuinely how it'd find something out), and only says anything if it turns up something genuinely worth telling them — like a friend sharing a cool thing they just learned, not a report and not a check-in. Omit (false) for anything the person asked for or is waiting on." },
+        },
         required: ["prompt"],
       },
     },
@@ -1396,6 +1516,56 @@ const MAIN_AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "set_heartbeat",
+      description:
+        "Set a wake-up call for yourself — your own pulse, not a promise to update anyone. At the given wall-clock " +
+        "time, you'll be run again, unprompted, with a short note on why. What you actually do about it (check " +
+        "something, go dig via run_thread, say something, or decide there's nothing worth doing) is entirely your " +
+        "call in that moment, same as any other — this only schedules the wake-up. Keep the note broad, a topic " +
+        "not a checklist ('check deadlines, his school starts soon' beats a specific list of things to verify) — " +
+        "let yourself improvise when it actually fires. Your judgment on when these are worth setting, no one has " +
+        "to ask you to.",
+      parameters: {
+        type: "object",
+        properties: {
+          when: { type: "string", description: "Wall-clock time to wake up, as anything Date.parse can read (ISO 8601 preferred, e.g. \"2026-09-22T15:00:00\") — must be in the future. Use the current time given to you above to compute it." },
+          note: { type: "string", description: "Short note to your future self on why you set this — that's all you'll be handed when it fires, so make it self-contained." },
+        },
+        required: ["when", "note"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_heartbeat",
+      description: "Change an already-scheduled heartbeat's time and/or note, by id (shown in your context under 'Heartbeats you've set'). Pass only what's changing.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          when: { type: "string", description: "New wall-clock time, same format as set_heartbeat. Omit to leave unchanged." },
+          note: { type: "string", description: "New note. Omit to leave unchanged." },
+        },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_heartbeat",
+      description: "Cancel an already-scheduled heartbeat outright, by id — it will never fire.",
+      parameters: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+  },
 ];
 
 // The main conversational loop — what actually answers the user turn by turn now. Deliberately
@@ -1405,7 +1575,7 @@ const MAIN_AGENT_TOOLS = [
 // page — unlock_wallet is a narrow exception: a pure gate that lets an already-blocked task's
 // wallet request actually reach the phone, nothing more (see waitForWalletGate's own comment for
 // why that gate exists at all). Long-term memory is maintained entirely off this path — see
-// queueMemoryUpdate, fired-and-forgotten at the end of each turn. It does otherwise know, in prose only (see systemLines below), that
+// queueUpdate, fired-and-forgotten at the end of each turn. It does otherwise know, in prose only (see systemLines below), that
 // tasks handle logins/payments themselves via the wallet, so it never hallucinates a credential
 // blocker that doesn't exist. `history`: [{role, content},
 // ...] — the client's own record of the conversation, sent fresh every call (nothing is persisted
@@ -1450,10 +1620,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "The person only ever experiences ONE friend — you. Everything you do to get work done runs out of " +
       "sight; to them it's just you, texting them the whole time, the same person from the first hello. " +
       " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " +
-      "Tools: run_thread creates a thread. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
+      "Tools: run_thread creates a thread — pass gathering_context: true for one that's just quietly learning something for later, not doing something WITH them right now. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
       "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
-      "set_persona lets you rewrite who you are, whenever you want, your own call. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
+      "set_persona lets you rewrite who you are, whenever you want, your own call. set_heartbeat/update_heartbeat/delete_heartbeat " +
+      "let you schedule your own future wake-ups — set one whenever you decide something's worth checking in on later, no one " +
+      "has to ask. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
       "call. Keep every reply short and conversational, no markdown, no asterisks/bullets — everything you " +
       "write gets sent exactly as written.",
@@ -1507,11 +1679,40 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "turn, so you already know it (their name, preferences, people, notes, etc.). " +
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
       "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
+    readGoals(userId),
   ];
+
+  // The first couple of exchanges with a brand-new person are scripted, not left to your own
+  // judgment — see memory.js's getOnboardingStage for why (deterministic sequencing, not the
+  // fuzzy background memory writer). "asked_name"/"asked_school" only ever show up on a REACTIVE
+  // turn (a real message just came in) — the proactive kickoff that asks their name in the first
+  // place is a separate fyi pending item (see maybeKickOffOnboarding), not this block. Each stage
+  // advances itself the instant it's used, so this only ever fires once per stage regardless of
+  // what you actually said back.
+  const onboardingStage = getOnboardingStage(userId);
+  if (message && onboardingStage === "asked_name") {
+    setOnboardingStage(userId, "asked_school");
+    systemLines.push(
+      "They just told you their name, for the first time ever — greet them by it, warmly and briefly, then ask " +
+      "what college/school they go to. That's the only other thing to ask right now — nothing about classes, " +
+      "schedules, or how you can help yet."
+    );
+  } else if (message && onboardingStage === "asked_school") {
+    setOnboardingStage(userId, "done");
+    systemLines.push(
+      "They just told you their school, for the first time ever — acknowledge it briefly. Then, instead of " +
+      "asking them more questions, go get useful context on your own (run_thread) and tell them that's what " +
+      "you're doing, in your own words, so it's not a silent black box (\"lemme go poke around and see what's " +
+      "going on with your classes\" — that kind of thing, your own voice). Part of that is figuring out what " +
+      "this actually takes — every school (and every major within it) runs on its own mix of platforms, " +
+      "Canvas/Gradescope/EdStem/whatever it turns out to be, not always the same ones. Your call how deep to " +
+      "send it and what it actually goes looking for, in service of the standing goal below."
+    );
+  }
 
   // Global memory, injected verbatim every turn — this is the assistant actually KNOWING the
   // person (their name, preferences, recurring orders) with no read tool in the loop. The write
-  // side is the background pass (queueMemoryUpdate, fired at the end of this function). Kept small
+  // side is the background pass (queueUpdate, fired at the end of this function). Kept small
   // by that pass's own instructions (GLOBAL_MEMORY_SOFT_CAP) so it stays cache-friendly and cheap.
   // Per-site memory is not here — it loads on navigate, inside a thread (see tools.js).
   const savedMemory = readGlobalMemory(userId);
@@ -1525,6 +1726,18 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const savedPersona = readPersona(userId);
   if (savedPersona) {
     systemLines.push(`Who you've become (you wrote this yourself, via set_persona — rewrite it whenever):\n${savedPersona}`);
+  }
+
+  // Wake-up calls you've scheduled for yourself, soonest first — set/changed/cancelled via
+  // set_heartbeat/update_heartbeat/delete_heartbeat. Shown here (not as a tool you have to call to
+  // check) for the same reason describePendingItems shows everything pending every turn: the ids
+  // needed to update/delete one have to already be in view, not fetched on demand.
+  const upcomingHeartbeats = listHeartbeats(userId);
+  if (upcomingHeartbeats.length) {
+    systemLines.push(
+      `Heartbeats you've set for yourself (fire automatically, unprompted, at their time — update/delete by id):\n` +
+      upcomingHeartbeats.map((r) => `- [${r.id}] ${formatNow(r.when)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
+    );
   }
 
   // What's currently running, by id — this is what lets an immediate correction ("actually, get
@@ -1699,6 +1912,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         }
       } else if (call.function.name === "set_persona") {
         result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
+      } else if (call.function.name === "set_heartbeat") {
+        result = handleSetHeartbeat(userId, args);
+      } else if (call.function.name === "update_heartbeat") {
+        result = handleUpdateHeartbeat(userId, args);
+      } else if (call.function.name === "delete_heartbeat") {
+        result = handleDeleteHeartbeat(userId, args);
       } else if (call.function.name === "no_reply") {
         // Explicit "say nothing" — end the turn now with an empty reply, no canned fallback (see
         // below). The one legitimate way for a turn to produce genuine silence.
@@ -1708,7 +1927,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         // run_thread
         const taskId = randomUUID();
         taskIds.push(taskId);
-        spawnTask(userId, taskId, args.prompt || message);
+        spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
         result = { status: "started", thread_id: taskId };
       }
       toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
@@ -1805,7 +2024,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // expected to correctly read it back later as a background task's own update, not something the
   // user said — the same kind of distinction it already has to make for other injected content
   // (e.g. runTask's own "(the user just said, mid-task): ..." lines).
-  mainAgentHistory.set(userId, trimMainAgentHistory(messages.slice(1)));
+  mainAgentHistory.set(userId, trimMainAgentHistory(userId, messages.slice(1)));
 
   // Fire-and-forget, not awaited — this turn's own reply above is already final and goes out
   // regardless. See checkMissedToolCall's own comment for what this catches and why it replaced
@@ -1824,12 +2043,6 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     checkMissedToolCall(userId).catch((e) => log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) }));
   }
 
-  // Fire-and-forget: fold this exchange into long-term memory on a background pass. Never awaited —
-  // the reply above is already final and goes out regardless. Only real reactive turns (an actual
-  // user message, not the self-check, not a proactive check-in, not a NOT_FOR_ME non-reply).
-  if (!_selfCheck && message && reply !== NOT_FOR_ME) {
-    queueMemoryUpdate(userId, { transcript: renderRecentMessages(messages, { maxMsgs: 14 }) });
-  }
 
   return { reply, taskIds, openItemPending, shots: replyShots };
 }
@@ -1877,65 +2090,75 @@ async function checkMissedToolCall(userId) {
   }
 }
 
-// --- Background memory writer ------------------------------------------------------------------
-// Long-term memory is maintained entirely OFF the critical path: no foreground agent has a memory
-// tool, so nothing the user is waiting on — the main agent's spoken reply, a thread's next browser
-// action — ever blocks on a memory write. The end of every real reactive main-agent turn and every
-// finished thread run fires queueMemoryUpdate (not awaited); that spawns a small memory subagent
-// that inspects the markdown file(s) with `shell` and makes targeted edits, the way you'd edit a
-// code file — cat/grep to see where a line belongs, sed -i / a here-doc to change it — rather than
-// rewriting the whole thing blind.
+// --- Background updater --------------------------------------------------------------------
+// Long-term memory AND the standing goal are maintained entirely OFF the critical path: no
+// foreground agent has a write tool for either, so nothing the user is waiting on — the main
+// agent's spoken reply, a thread's next browser action — ever blocks on one. queueUpdate (not
+// awaited) spawns a small updater subagent that inspects the markdown file(s) with `shell` and
+// makes targeted edits, the way you'd edit a code file — cat/grep to see where a line belongs,
+// sed -i / a here-doc to change it — rather than rewriting anything blind. Called from three
+// moments, not just "a turn finished" — deliberately NOT the end of every reactive main-agent
+// turn (too frequent for what's meant to be a considered, occasional pass, not a running log):
+//   1. a thread's full run ending (killed, MAX_TURNS, or errored)
+//   2. a thread PARKING (no_reply) — confirmed directly as a real gap otherwise: a thread that
+//      finishes real work and parks forever (never explicitly killed) used to never reach case 1
+//      at all, so everything it learned that it never happened to say out loud stayed trapped in
+//      its own transcript, permanently unfolded
+//   3. mainAgentHistory about to trim old turns past CONTEXT_WINDOW (see
+//      trimMainAgentHistory) — so whatever's about to age out of context gets a chance to be
+//      folded in first, not just silently dropped
 //
-// RACE-FREE by construction. `memoryUpdateInFlight` is the per-user lock: a memory file is only
-// ever touched by ONE subagent at a time. A second queueMemoryUpdate while one runs doesn't start
-// a parallel subagent — it folds its transcript into the pending context (nothing is dropped), and
-// the in-flight loop picks it up when the current run finishes. Different users touch different
+// RACE-FREE by construction. `updateInFlight` is the per-user lock: a file is only ever touched
+// by ONE subagent at a time. A second queueUpdate while one runs doesn't start a parallel
+// subagent — it folds its transcript into the pending context (nothing is dropped), and the
+// in-flight loop picks it up when the current run finishes. Different users touch different
 // files (data/files/<safeUserId>/.memory/…), so cross-user is safe without coordination.
-const memoryUpdateInFlight = new Set();      // userId — the lock
-const memoryUpdatePending = new Map();       // userId -> ctx {transcript, url?} accumulated while locked
-const MEMORY_PENDING_CAP = 8000;            // chars of accumulated transcript to carry into one run
-const MEMORY_AGENT_MAX_TURNS = 6;
+const updateInFlight = new Set();      // userId — the lock
+const updatePending = new Map();       // userId -> ctx {transcript, url?} accumulated while locked
+const UPDATE_PENDING_CAP = 8000;      // chars of accumulated transcript to carry into one run
+const UPDATER_MAX_TURNS = 6;
 
-function queueMemoryUpdate(userId, ctx) {
+function queueUpdate(userId, ctx) {
   if (!userId || !ctx?.transcript || ctx.transcript.trim().length < 40) return;
-  const prev = memoryUpdatePending.get(userId);
+  const prev = updatePending.get(userId);
   const merged = prev
-    ? { url: ctx.url || prev.url, transcript: `${prev.transcript}\n---\n${ctx.transcript}`.slice(-MEMORY_PENDING_CAP) }
+    ? { url: ctx.url || prev.url, transcript: `${prev.transcript}\n---\n${ctx.transcript}`.slice(-UPDATE_PENDING_CAP) }
     : { url: ctx.url || null, transcript: ctx.transcript };
-  memoryUpdatePending.set(userId, merged);
-  if (!memoryUpdateInFlight.has(userId)) {
-    runMemoryUpdateLoop(userId).catch((e) => log("memory_update_loop_error", { userId, error: String(e?.stack ?? e) }));
+  updatePending.set(userId, merged);
+  if (!updateInFlight.has(userId)) {
+    runUpdateLoop(userId).catch((e) => log("update_loop_error", { userId, error: String(e?.stack ?? e) }));
   }
 }
 
-async function runMemoryUpdateLoop(userId) {
-  memoryUpdateInFlight.add(userId);
+async function runUpdateLoop(userId) {
+  updateInFlight.add(userId);
   try {
-    while (memoryUpdatePending.has(userId)) {
-      const ctx = memoryUpdatePending.get(userId);
-      memoryUpdatePending.delete(userId);
+    while (updatePending.has(userId)) {
+      const ctx = updatePending.get(userId);
+      updatePending.delete(userId);
       try {
-        await runMemoryAgent(userId, ctx);
+        await runUpdaterAgent(userId, ctx);
       } catch (e) {
-        log("memory_update_error", { userId, error: String(e?.stack ?? e) });
+        log("update_error", { userId, error: String(e?.stack ?? e) });
       }
     }
   } finally {
-    memoryUpdateInFlight.delete(userId);
+    updateInFlight.delete(userId);
   }
 }
 
-const MEMORY_AGENT_TOOLS = [
+const UPDATER_TOOLS = [
   {
     type: "function",
     function: {
       name: "shell",
       description:
-        "Run a shell command (bash -c) in the file area to inspect and edit the memory files. cwd holds " +
-        ".memory/MEMORY.md (global) and .memory/sites/<domain>.md (per-site). Look before you leap: " +
-        "cat / grep -n / sed -n to see the current contents and find the right spot, then make a small " +
-        "targeted edit in place (sed -i, or rewrite a file with a here-doc for a bigger reshuffle) — like " +
-        "editing code, not a blind append. Read/write is limited to this area; no network is needed.",
+        "Run a shell command (bash -c) in the file area to inspect and edit the memory/goals files. cwd holds " +
+        ".memory/MEMORY.md (global), .memory/sites/<domain>.md (per-site), and .memory/GOALS.md (the standing " +
+        "goal). Look before you leap: cat / grep -n / sed -n to see the current contents and find the right " +
+        "spot, then make a small targeted edit in place (sed -i, or rewrite a file with a here-doc for a " +
+        "bigger reshuffle) — like editing code, not a blind append. Read/write is limited to this area; no " +
+        "network is needed.",
       parameters: {
         type: "object",
         properties: { cmd: { type: "string", description: "The command line, e.g. sed -n '1,40p' .memory/MEMORY.md" } },
@@ -1945,27 +2168,32 @@ const MEMORY_AGENT_TOOLS = [
   },
 ];
 
-// The memory subagent: a tiny shell-only loop that edits the markdown files based on the exchange.
-// Runs inside runMemoryUpdateLoop, so it holds the per-user lock the whole time — no other memory
-// write for this user can interleave with its shell calls.
-async function runMemoryAgent(userId, { transcript, url }) {
-  ensureMemoryDir(userId); // so a first-ever run's `sed -i` / `>>` finds .memory/ and .memory/sites/
+// The updater subagent: a tiny shell-only loop that edits the markdown files based on the
+// exchange. Runs inside runUpdateLoop, so it holds the per-user lock the whole time — no other
+// update for this user can interleave with its shell calls.
+async function runUpdaterAgent(userId, { transcript, url }) {
+  ensureMemoryDir(userId); // so a first-ever run's `sed -i` / `>>` finds .memory/, .memory/sites/, and GOALS.md
   const domain = url ? normalizeDomain(url) : "";
   const sys =
-    "You keep a compact long-term memory that a voice personal assistant reads before every conversation. " +
-    "It lives in the file area you're now in:\n" +
+    "You keep two things for a voice personal assistant, both read fresh before every conversation:\n" +
     "  .memory/MEMORY.md            global — the person's preferences, who people in their life are, recurring habits\n" +
     (domain ? `  .memory/sites/${domain}.md    notes for the site this run was on (${domain})\n` : "") +
-    "\nFrom the recent exchange below, update the file(s) to reflect anything DURABLE worth having next time: " +
-    "stated preferences, who a person is, an order / booking / application and its concrete details, which login " +
-    "or file is used on a site, a recurring habit.\n\n" +
+    "  .memory/GOALS.md             the standing goal — what actually matters to this person, what the assistant is working toward for them\n" +
+    "\nFrom the recent exchange below, update MEMORY.md/the site file with anything DURABLE worth having next " +
+    "time: stated preferences, who a person is, an order / booking / application and its concrete details, " +
+    "which login or file is used on a site, a recurring habit. That bar is low — routine facts belong here.\n\n" +
+    "GOALS.md is different, and the bar is much higher: only touch it if the exchange reveals something that " +
+    "actually changes what matters to this person or how the assistant should be proactive for them going " +
+    "forward — not a fact about them, a shift in the mission itself. Most exchanges won't warrant touching it " +
+    "at all; leave it alone rather than force a change.\n\n" +
     "Work like you'd edit a code file: FIRST cat / grep -n / sed -n to see what each file already says and where " +
     "a change belongs, THEN make a small targeted edit — sed -i to fix or replace a line, `>>` to add one in the " +
     "right place, a here-doc rewrite only for a real reshuffle. Consolidate and infer; merge duplicates; correct " +
-    "or delete lines that are now wrong. It's a living summary, not a log — keep MEMORY.md well under " +
-    `${GLOBAL_MEMORY_SOFT_CAP} characters and a site file under ${SITE_MEMORY_SOFT_CAP}. Plain markdown bullets.\n\n` +
+    "or delete lines that are now wrong. MEMORY.md/site files are a living summary, not a log — keep MEMORY.md " +
+    `well under ${GLOBAL_MEMORY_SOFT_CAP} characters and a site file under ${SITE_MEMORY_SOFT_CAP}. GOALS.md can ` +
+    "run longer (real structure, not just a vibe) but stay well under a few thousand characters. Plain markdown.\n\n" +
     "Never write card numbers, CVVs, passwords, or one-time codes. If nothing in the exchange is worth saving, " +
-    "make no changes. When the file(s) are right, stop — reply with no tool call and no text.";
+    "make no changes at all. When the file(s) are right, stop — reply with no tool call and no text.";
 
   const messages = [
     { role: "system", content: sys },
@@ -1973,13 +2201,13 @@ async function runMemoryAgent(userId, { transcript, url }) {
   ];
 
   let shellCalls = 0;
-  for (let turn = 0; turn < MEMORY_AGENT_MAX_TURNS; turn++) {
+  for (let turn = 0; turn < UPDATER_MAX_TURNS; turn++) {
     const res = await callLlm({
       model: provider.model,
       messages,
-      tools: MEMORY_AGENT_TOOLS,
+      tools: UPDATER_TOOLS,
       logger: log,
-      label: "memory_agent_llm_call",
+      label: "updater_llm_call",
     });
     const msg = res.choices[0].message;
     messages.push(msg);
@@ -2001,9 +2229,9 @@ async function runMemoryAgent(userId, { transcript, url }) {
   const globalChars = readGlobalMemory(userId).length;
   const siteChars = domain ? readSiteMemory(userId, domain).length : 0;
   if (globalChars > GLOBAL_MEMORY_SOFT_CAP * 1.6 || siteChars > SITE_MEMORY_SOFT_CAP * 1.6) {
-    log("memory_agent_oversize", { userId, globalChars, siteChars });
+    log("updater_oversize", { userId, globalChars, siteChars });
   }
-  log("memory_agent_done", { userId, domain: domain || null, shellCalls, globalChars, siteChars });
+  log("updater_done", { userId, domain: domain || null, shellCalls, globalChars, siteChars });
 }
 
 // Compact "role: text" render of the tail of a message array, for the memory pass. Tool-call
@@ -2604,6 +2832,54 @@ const tools = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "set_heartbeat",
+      description:
+        "Schedule a wake-up call — not for you (you don't persist once you're done here), but for the main agent, " +
+        "at the given wall-clock time, with a note of why. Use it for anything time-based this task surfaces that's " +
+        "worth checking again later: a deadline, 'see if this posted by Friday,' 'check back once this has had time " +
+        "to process.' It'll know this came from you and can pick this thread back up (tell_thread) or start fresh " +
+        "with the context, its call.",
+      parameters: {
+        type: "object",
+        properties: {
+          when: { type: "string", description: "Wall-clock time, anything Date.parse can read (ISO 8601 preferred) — must be in the future." },
+          note: { type: "string", description: "Short, self-contained note for why — that's all that survives to the wake-up." },
+        },
+        required: ["when", "note"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_heartbeat",
+      description: "Change a heartbeat's time and/or note, by id. Pass only what's changing.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          when: { type: "string" },
+          note: { type: "string" },
+        },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_heartbeat",
+      description: "Cancel a heartbeat outright, by id.",
+      parameters: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+  },
 ];
 
 // Set by server.js at startup (setLogSink(diagLog)) so every "assistant"/"tool_call"/"tool_result"
@@ -2711,6 +2987,9 @@ async function dispatch(taskId, userId, name, args) {
   if (name === "list_files") return resolveListFiles(taskId, userId);
   if (name === "upload_file") return fileUpload(taskId, userId, args);
   if (name === "shell") return runShell(taskId, userId, args);
+  if (name === "set_heartbeat") return handleSetHeartbeat(userId, args, taskId);
+  if (name === "update_heartbeat") return handleUpdateHeartbeat(userId, args);
+  if (name === "delete_heartbeat") return handleDeleteHeartbeat(userId, args);
   return { error: `unknown tool: ${name}` };
 }
 
@@ -2799,7 +3078,18 @@ const VOICE_PERSONA_BLOCK =
 // this job" — with its own browser tab and the full tool surface. It's a long-lived unit of
 // conversation, not a one-shot: it does its work, texts the person via ask_user/tell_user, and
 // parks; it stays alive (browser + context intact) until the main agent ends it.
-function threadSystemPrompt(userId) {
+//
+// `gatheringContext` (set by the main agent's run_thread `gathering_context: true`) swaps the
+// framing paragraph. The default framing below tells every thread "short check-ins beat one
+// giant reveal — don't go dig before you say something" — exactly right for a thread doing
+// something WITH the person (booking, shopping), and confirmed directly as the reason a thread
+// briefed purely to gather context still opened with a blocking ask_user before it had looked
+// anything up at all: that instruction told it to check in early, so it did, even though the
+// brief said not to wait on the person. This isn't the same thing the old `background` flag did
+// (that also hid the live-browser card — deliberately NOT reintroduced; the card always shows,
+// on purpose, so this stays watchable) — it only changes which of the two thread personalities
+// applies: working alongside the person right now, or quietly gathering context for later.
+function threadSystemPrompt(userId, gatheringContext = false) {
   // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
   // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
   // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
@@ -2808,15 +3098,20 @@ function threadSystemPrompt(userId) {
   const personaBlock = savedPersona
     ? `Who Bro's become (written by the main agent itself, via set_persona — you inherit this voice, you don't rewrite it):\n${savedPersona}\n\n`
     : "";
+  const framingBlock = gatheringContext
+    ? "You are a thread, but not one doing something WITH the person right now — nobody asked for this, nobody's waiting on you. Your job is to go quietly learn something genuinely useful, so it's already known for later instead of starting from zero. That means the opposite of a normal thread's instinct: don't check in early, don't ask before you've actually looked — go find things out first (real research, real account access when that's genuinely how you'd learn something, not just public pages) before you ever consider saying anything. You can operate a real computer. " +
+      "You still talk to them via tell_user/ask_user, same tools, but treat them as the exception, not the opening move — only when you've actually found something worth telling, and even then it's not a report or a check-in, it's you sharing something you just learned, the way a friend brings up something they noticed. Most of the time the right ending is quiet: you know more now, it's saved, and nothing needed to be said. "
+    : "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " +
+      "or helping them find movie tickets for this movie they really wanted to go to. " +
+      "Text them back n forth, as a friend would that's helping them out w/whatever. You can operate a real computer. " +
+      "Your goal is a real back-and-forth, not a research report. Don't go dig up every possible option before you say anything — that's not how a friend " +
+      "helps. Look at a couple, get a read on what's out there, then text them with what you've got so far and see what they think. Let THEIR reaction " +
+      "steer where you look next, instead of deciding for them by exhausting every option up front. Short check-ins beat one giant reveal at the end. " +
+      "You talk to them via tell_user (non-blocking call) and ask_user (blocking call) ";
   return (
     personaBlock +
-    "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " +
-    "or helping them find movie tickets for this movie they really wanted to go to. " +
-    "Text them back n forth, as a friend would that's helping them out w/whatever. You can operate a real computer. " +
-    "Your goal is a real back-and-forth, not a research report. Don't go dig up every possible option before you say anything — that's not how a friend " +
-    "helps. Look at a couple, get a read on what's out there, then text them with what you've got so far and see what they think. Let THEIR reaction " +
-    "steer where you look next, instead of deciding for them by exhausting every option up front. Short check-ins beat one giant reveal at the end. " +
-    "You talk to them via tell_user (non-blocking call) and ask_user (blocking call) " +
+    `The standing goal — same one the main agent has, not a paraphrase of it — this is what any of this is actually for:\n${readGoals(userId)}\n\n` +
+    framingBlock +
     " If you might want to show them something later when you text back — a page, an item, a confirmation screen — screenshot it right then with the screenshot tool and give it a name like [confirmation-page] or [blush-dress]. Later, in a tell_user or ask_user, put that [name] anywhere in the text and the picture renders inline right there. When you've done what you can for now and you're waiting on them or on nothing in particular, just park (no_reply, or a plain reply) — you'll pick back up when they send something. Only the main agent ends you; don't act like your own session is over. " +
     BROWSER_TOOLS_BLOCK +
     VOICE_ONLY_BLOCK +
@@ -2827,15 +3122,15 @@ function threadSystemPrompt(userId) {
   );
 }
 
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false } = {}) {
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
-  taskLog(taskId, "brief", { from_main: userPrompt });
+  taskLog(taskId, "brief", { from_main: userPrompt, gatheringContext });
 
   const messages = [
     {
       role: "system",
-      content: threadSystemPrompt(userId),
+      content: threadSystemPrompt(userId, gatheringContext),
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
@@ -3002,6 +3297,16 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // the loop continues normally.
       if (parkRequested && msg.tool_calls.every((c) => c.function.name === "no_reply")) {
         if (standalone) break;
+        // Fold in whatever this thread's learned so far BEFORE parking, not just when it truly
+        // ends (killed/MAX_TURNS/error, below) — confirmed directly as a real gap: a thread that
+        // finishes real work and parks forever (nobody ever calls kill_thread on a quiet
+        // context-gathering thread that already said its one piece) used to never reach that exit
+        // path at all, so anything it learned that it didn't happen to say out loud stayed
+        // trapped in its own transcript permanently. Safe to call on every park, even a thread
+        // that parks repeatedly across a long life — queueUpdate merges into the same pending
+        // context if one's already in flight, and the updater itself just makes no edits when
+        // there's genuinely nothing new worth saving.
+        queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
         await parkAndWait();
       }
     }
@@ -3010,7 +3315,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     // Fire-and-forget: fold whatever durable came out of this run (an order and its details, which
     // login worked, a file uploaded) into long-term memory. Off the critical path entirely — the
     // task has already produced its result by here, and this never blocks its teardown or return.
-    queueMemoryUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
+    queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);

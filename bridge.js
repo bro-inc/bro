@@ -20,8 +20,27 @@ import { randomUUID } from "node:crypto";
 const sockets = new Map(); // userId -> ws
 const pending = new Map(); // id -> { resolve, reject, type, userId, taskId }
 
+// Queued `notifyOrQueue` payloads that missed a live socket — see notifyOrQueue's own comment for
+// why this exists and why it's opt-in per call site rather than built into every notify().
+const pendingNotifies = new Map(); // userId -> array of already-JSON.stringify-able payloads
+
 export function setSocket(userId, ws) {
   sockets.set(userId, ws);
+  // Flush anything a proactive push (maybeSurfaceNow, a heartbeat firing) queued while nobody was
+  // connected — confirmed directly as a real, reproducible loss: a reply generated in the ~3s
+  // window between a disconnect and this reconnect used to just vanish (notify() is fire-and-
+  // forget), and worse, mainAgentTurn had already spliced the underlying pending item out and
+  // folded the reply into its own history — so the model believed it had told them, permanently,
+  // even though nothing ever reached the phone. Independent of server.js's own pendingReplies
+  // (that one covers reactive user_message replies, this one covers proactive pushes) — two
+  // separate queues, same reconnect moment, no reason to unify them.
+  const queued = pendingNotifies.get(userId);
+  if (queued?.length) {
+    for (const payload of queued) {
+      try { ws.send(JSON.stringify(payload)); } catch {}
+    }
+    pendingNotifies.delete(userId);
+  }
   ws.on("message", (raw) => {
     let msg;
     try {
@@ -64,6 +83,30 @@ export function notify(userId, type, payload = {}) {
   try {
     getSocket(userId)?.send(JSON.stringify({ type, ...payload }));
   } catch {}
+}
+
+// Same as notify(), except a payload that misses a live socket is queued and flushed the instant
+// this user's next connection sets up (see setSocket above), instead of silently vanishing.
+// Deliberately NOT what plain notify() does by default — task_working/browser_view/react are all
+// transient status pushes where a stale one re-delivered after reconnect would be actively wrong
+// (a "paused" card flip for a browser that's long since moved on). Use this only for something
+// that's genuinely content, not a status — right now that's just agent.js's proactive main_reply
+// pushes (maybeSurfaceNow, a heartbeat firing), where losing the message is a real, silent loss
+// (confirmed directly: a reply generated ~3s after a disconnect vanished, but the model's own
+// history had already recorded itself as having said it).
+export function notifyOrQueue(userId, type, payload = {}) {
+  const ws = getSocket(userId);
+  const message = { type, ...payload };
+  if (ws) {
+    try {
+      ws.send(JSON.stringify(message));
+      return;
+    } catch {
+      // fall through to queuing below — the send itself failed, so treat it the same as no socket
+    }
+  }
+  if (!pendingNotifies.has(userId)) pendingNotifies.set(userId, []);
+  pendingNotifies.get(userId).push(message);
 }
 
 // Live browser-view push — the client renders these as a card with an embedded stream so someone

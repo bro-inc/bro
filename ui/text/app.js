@@ -116,30 +116,34 @@ function enterApp(token) {
 // justification (and its own, scarier permission prompt) this doesn't have; a person's timezone
 // essentially never changes mid-session, and if they do fly somewhere, the next app launch fixes it.
 async function syncTimezone() {
-  if (!Geolocation) { logToServer("[timezone] no Geolocation plugin present"); return; }
+  if (!Geolocation) return;
   try {
-    const perm = await Geolocation.requestPermissions();
-    logToServer(`[timezone] permission result: ${JSON.stringify(perm)}`);
-    const granted = perm?.location === "granted" || perm?.coarseLocation === "granted";
-    if (!granted) { logToServer("[timezone] permission not granted, stopping"); return; }
+    // Explicitly the coarseLocation alias only — its default (no `permissions` filter) requests
+    // BOTH the location alias (needs ACCESS_COARSE_LOCATION *and* ACCESS_FINE_LOCATION) and
+    // coarseLocation, and Capacitor throws synchronously if any permission string in ANY
+    // requested alias isn't declared in AndroidManifest.xml. This app only declares
+    // ACCESS_COARSE_LOCATION on purpose (coarse is all a timezone lookup needs) — confirmed
+    // directly as a real bug, by request: the unfiltered call failed outright with "Missing the
+    // following permissions in AndroidManifest.xml" before ever showing a prompt. Harmless on iOS,
+    // which ignores the alias split.
+    const perm = await Geolocation.requestPermissions({ permissions: ["coarseLocation"] });
+    const granted = perm?.coarseLocation === "granted" || perm?.location === "granted";
+    if (!granted) return;
     const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 15000 });
-    logToServer(`[timezone] got position: ${pos.coords.latitude}, ${pos.coords.longitude}`);
-    const res = await fetch(`${API_BASE}/account/location`, {
+    await fetch(`${API_BASE}/account/location`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: currentSessionToken, lat: pos.coords.latitude, lng: pos.coords.longitude }),
     });
-    logToServer(`[timezone] /account/location responded ${res.status}`);
   } catch (e) {
-    console.error("[timezone] location fix failed", e);
-    logToServer(`[timezone] location fix failed: ${e?.message ?? e} ${JSON.stringify(e)}`);
+    logToServer(`[timezone] location fix failed: ${e?.message ?? e}`);
   }
 }
 
-// TEMP DEBUG helper — same reasoning as the native BroBackgroundPlugin.log() on iOS: WKWebView/
-// WebView console.log doesn't reliably surface anywhere easy to read without the phone physically
-// plugged in and remote-debugged, so this posts straight to server.js's /log instead, landing in
-// diag.log next to every other server-side line. Fire-and-forget, never throws.
+// WKWebView/WebView console.log doesn't reliably surface anywhere easy to read without the phone
+// physically plugged in and remote-debugged, so a real failure here posts straight to server.js's
+// /log instead, landing in diag.log next to every other server-side line — same reasoning as the
+// native BroBackgroundPlugin.log() on iOS. Fire-and-forget, never throws.
 function logToServer(message) {
   fetch(`${API_BASE}/log`, {
     method: "POST",

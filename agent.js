@@ -30,7 +30,7 @@ import {
   listReusableIdentities,
   findIdentitiesByTitleAndId,
 } from "./wallet.js";
-import { collectIdentity, pickCard, collectCard, saveCardOnDevice, notify, notifyOrQueue, browserView } from "./bridge.js";
+import { collectIdentity, pickCard, collectCard, saveCardOnDevice, sendToUser, browserView } from "./bridge.js";
 
 // Card fields resolvable via type_saved once a card is active — see loadSavedCard/activeCard
 // below. Kept as one map from field name -> which property of the active card it reads,
@@ -1268,7 +1268,7 @@ async function maybeSurfaceNow(userId) {
     // pushing an empty main_reply for it is exactly the "still here, still bored" filler leak this
     // whole path had. The item stays queued and comes back on its backoff.
     if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
-      notifyOrQueue(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
+      sendToUser(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
     }
   } catch (e) {
     log("maybe_surface_now_error", { userId, error: String(e?.stack ?? e) });
@@ -1283,7 +1283,7 @@ async function maybeSurfaceNow(userId) {
 // maybeSurfaceNow call, racing a second concurrent turn against the one started explicitly right
 // below) so it's visible in context via describePendingItems exactly like any other fyi, and
 // falls back to the normal "surfaced next time they're around" path if nobody's connected to
-// receive the notify() below right now.
+// receive the sendToUser() below right now (queued, not lost — see bridge.js).
 async function fireHeartbeatNow(userId, heartbeat) {
   log("heartbeat_firing", { userId, heartbeat });
   if (!pendingItems.has(userId)) pendingItems.set(userId, []);
@@ -1306,7 +1306,7 @@ async function fireHeartbeatNow(userId, heartbeat) {
     const { reply, taskIds, shots } = await mainAgentTurn(userId, [], null);
     log("heartbeat_fire_result", { userId, reply, taskIds });
     if (reply && reply.trim() && reply.trim() !== NOT_FOR_ME) {
-      notifyOrQueue(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
+      sendToUser(userId, "main_reply", { reply, taskIds, proactive: true, ...(shots ? { shots } : {}) });
     }
   } catch (e) {
     log("heartbeat_fire_error", { userId, error: String(e?.stack ?? e) });
@@ -1929,7 +1929,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         result = flagQuestion(userId, args.question ?? "");
       } else if (call.function.name === "react_to_message") {
         if (incomingMessageId) {
-          notify(userId, "react", { targetId: incomingMessageId, emoji: args.emoji ?? "❤️" });
+          sendToUser(userId, "react", { targetId: incomingMessageId, emoji: args.emoji ?? "❤️" });
           result = { status: "ok" };
         } else {
           result = { status: "no_target", reason: "No live message to react to right now." };
@@ -2108,11 +2108,11 @@ const MISSED_TOOL_CALL_CHECK_PROMPT =
 // mainAgentTurn already persisted this turn's real messages into mainAgentHistory before calling
 // this, so the check sees the exact same conversation the model just had, including whatever
 // answer it may have just gotten and failed to act on.
-// Never speaks — `reply` is logged for diagnostics only, never passed to notify(). Confirmed
+// Never speaks — `reply` is logged for diagnostics only, never passed to sendToUser(). Confirmed
 // directly as a real, live bug, by request: the prompt above already tells the model to "reply
 // with nothing" when there's genuinely nothing to fix, but nothing actually enforced that — a
 // confused completion could (and once did) produce real spoken-sounding content anyway, which
-// then went out over notify() as a genuine proactive reply, talking out loud about internal
+// then went out over sendToUser() as a genuine proactive reply, talking out loud about internal
 // bookkeeping that was never meant to reach dialogue at all. This check's only legitimate output
 // is a tool call (tell_thread/kill_thread/unlock_wallet) it forgot to make; anything it says in text
 // is never something the user is supposed to hear, so nothing here ever can be, regardless of
@@ -3283,7 +3283,9 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
 
       if (!notifiedWorking) {
         notifiedWorking = true;
-        notify(userId, "task_working");
+        // Keyed like browser_view — if this misses a live socket, a reconnect should still learn
+        // the thread is (or was) working, not silently never find out.
+        sendToUser(userId, "task_working", { taskId }, { key: `task_working:${taskId}` });
       }
 
       let doneSummary = null;

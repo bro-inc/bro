@@ -20,26 +20,35 @@ import { randomUUID } from "node:crypto";
 const sockets = new Map(); // userId -> ws
 const pending = new Map(); // id -> { resolve, reject, type, userId, taskId }
 
-// Queued `notifyOrQueue` payloads that missed a live socket — see notifyOrQueue's own comment for
-// why this exists and why it's opt-in per call site rather than built into every notify().
-const pendingNotifies = new Map(); // userId -> array of already-JSON.stringify-able payloads
+// Single outbound queue per user for everything that isn't a request()/reply round trip (those
+// already survive a reconnect structurally — see request()'s own comment). Replaces what used to
+// be TWO separate, near-identical queue-and-flush-on-reconnect mechanisms — this file's own
+// pendingNotifies (proactive main_reply pushes) and server.js's own pendingReplies (reactive
+// user_message replies) — that duplicated the same logic in two files for no real reason.
+// Confirmed directly as a real, reproducible loss before either existed: a reply generated in the
+// ~3s window between a disconnect and reconnect used to just vanish (a plain fire-and-forget send
+// with no fallback), and worse, mainAgentTurn had already folded the reply into its own history —
+// so the model believed it had told them, permanently, even though nothing ever reached the phone.
+//
+// `key`, when given to sendToUser below, makes an entry a LATEST-STATE slot instead of a plain
+// event: pushing a new message for the same key overwrites whatever was still queued for it,
+// rather than appending. That's what browser_view/task_working need — only the CURRENT state of a
+// thread's card matters; a stale "paused" replayed after it's since moved to "running" (or a
+// stale "open" replayed after the thread's long since closed) would be actively wrong, which is
+// exactly why the old notify()/notifyOrQueue split existed in the first place (see git history) —
+// this keeps that same judgment, just as one mechanism instead of an opt-in/opt-out pair. A reply
+// or a proactive push has no such key: every one of those matters and order matters, so they
+// always append.
+const outbound = new Map(); // userId -> Array<{ key?: string, message: object }>
 
 export function setSocket(userId, ws) {
   sockets.set(userId, ws);
-  // Flush anything a proactive push (maybeSurfaceNow, a heartbeat firing) queued while nobody was
-  // connected — confirmed directly as a real, reproducible loss: a reply generated in the ~3s
-  // window between a disconnect and this reconnect used to just vanish (notify() is fire-and-
-  // forget), and worse, mainAgentTurn had already spliced the underlying pending item out and
-  // folded the reply into its own history — so the model believed it had told them, permanently,
-  // even though nothing ever reached the phone. Independent of server.js's own pendingReplies
-  // (that one covers reactive user_message replies, this one covers proactive pushes) — two
-  // separate queues, same reconnect moment, no reason to unify them.
-  const queued = pendingNotifies.get(userId);
+  const queued = outbound.get(userId);
   if (queued?.length) {
-    for (const payload of queued) {
-      try { ws.send(JSON.stringify(payload)); } catch {}
+    for (const { message } of queued) {
+      try { ws.send(JSON.stringify(message)); } catch {}
     }
-    pendingNotifies.delete(userId);
+    outbound.delete(userId);
   }
   ws.on("message", (raw) => {
     let msg;
@@ -73,30 +82,18 @@ export function getSocket(userId) {
   return sockets.get(userId);
 }
 
-// One-way, no reply expected — for status pushes mid-task that aren't a request/response round
-// trip (see `request()` below for those). Currently just `task_working` (agent.js's runTask, the
-// first time a turn actually calls a real browser tool) — lets a client tell "this turn is just
-// talking" apart from "this turn is now doing real browser work" without waiting for the whole
-// task to finish to find out. Silently a no-op if nobody's connected right now; this is a status
-// hint, not something worth failing a task over.
-export function notify(userId, type, payload = {}) {
-  try {
-    getSocket(userId)?.send(JSON.stringify({ type, ...payload }));
-  } catch {}
-}
-
-// Same as notify(), except a payload that misses a live socket is queued and flushed the instant
-// this user's next connection sets up (see setSocket above), instead of silently vanishing.
-// Deliberately NOT what plain notify() does by default — task_working/browser_view/react are all
-// transient status pushes where a stale one re-delivered after reconnect would be actively wrong
-// (a "paused" card flip for a browser that's long since moved on). Use this only for something
-// that's genuinely content, not a status — right now that's just agent.js's proactive main_reply
-// pushes (maybeSurfaceNow, a heartbeat firing), where losing the message is a real, silent loss
-// (confirmed directly: a reply generated ~3s after a disconnect vanished, but the model's own
-// history had already recorded itself as having said it).
-export function notifyOrQueue(userId, type, payload = {}) {
-  const ws = getSocket(userId);
+// The one send path for everything that isn't a request()/reply round trip — replaces the old
+// notify()/notifyOrQueue() pair. Always tries the live socket first; if that fails or nobody's
+// connected, queues into `outbound` (see its own comment above) instead of silently dropping.
+//
+// Pass `key` for a status that only ever has ONE current value per something (browser_view,
+// task_working — both keyed by taskId): a later call for the same key overwrites the queued one,
+// so a client that reconnects gets the truth as of right now, never a stale replay. Omit `key` for
+// a genuine one-off event where every message matters and order matters (a reply, a proactive
+// push, a reaction) — those always append and all get delivered, in order, on reconnect.
+export function sendToUser(userId, type, payload = {}, { key } = {}) {
   const message = { type, ...payload };
+  const ws = getSocket(userId);
   if (ws) {
     try {
       ws.send(JSON.stringify(message));
@@ -105,19 +102,28 @@ export function notifyOrQueue(userId, type, payload = {}) {
       // fall through to queuing below — the send itself failed, so treat it the same as no socket
     }
   }
-  if (!pendingNotifies.has(userId)) pendingNotifies.set(userId, []);
-  pendingNotifies.get(userId).push(message);
+  if (!outbound.has(userId)) outbound.set(userId, []);
+  const list = outbound.get(userId);
+  if (key) {
+    const idx = list.findIndex((e) => e.key === key);
+    if (idx !== -1) { list[idx] = { key, message }; return; }
+  }
+  list.push({ key, message });
 }
 
 // Live browser-view push — the client renders these as a card with an embedded stream so someone
 // testing on their phone can watch what a thread's browser is actually doing behind the scenes.
-// Keyed by taskId so the client updates the right card. `state`: "open" (carries `liveUrl`),
-// "paused" (thread parked — browser idle, not closed), "running" (resumed), "closed" (torn down,
-// card blanks). The Browser Use liveUrl embeds the per-session subdomain, which IS the session
-// credential — same trust boundary as everything else on this authenticated socket, but like
-// cdpUrl it must never be logged.
+// Keyed by taskId (sendToUser's `key`) so a missed "open" isn't just lost the way it used to be —
+// confirmed directly as a real, reproducible bug: a thread's very first browser_view landed while
+// the client's socket happened to be down (reconnecting), and since it was plain fire-and-forget,
+// that card simply never appeared, even after the client reconnected moments later. Keying by
+// taskId means whatever's queued for this thread when it reconnects is always this card's CURRENT
+// state, not a stale one — `state`: "open" (carries `liveUrl`), "paused" (thread parked — browser
+// idle, not closed), "running" (resumed), "closed" (torn down, card blanks). The Browser Use
+// liveUrl embeds the per-session subdomain, which IS the session credential — same trust boundary
+// as everything else on this authenticated socket, but like cdpUrl it must never be logged.
 export function browserView(userId, taskId, state, extra = {}) {
-  notify(userId, "browser_view", { taskId, state, ...extra });
+  sendToUser(userId, "browser_view", { taskId, state, ...extra }, { key: `browser_view:${taskId}` });
 }
 
 

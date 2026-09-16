@@ -37,7 +37,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
-import { setSocket, getSocket } from "./bridge.js";
+import { setSocket, sendToUser } from "./bridge.js";
 import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks } from "./agent.js";
 import { rmSync } from "node:fs";
 import path from "node:path";
@@ -634,37 +634,17 @@ httpServer.on("upgrade", (req, socket, head) => {
 // "main_reply"/"main_reply_error"; any tasks it started report their own completion independently,
 // whenever they're actually done, via bridge.js's taskFinished (task_done/task_error, tagged by
 // taskId) — not from here.
-// user_message replies (main_reply/main_reply_error) that couldn't be delivered because no socket
-// was open for this user at the exact moment mainAgentTurn resolved — confirmed directly as a
-// real, reproducible bug: the old code just dropped the reply silently (current?.readyState ===
-// OPEN gated the send with no fallback, no log), even though bridge.js's OWN request()/pending
-// mechanism already documents surviving exactly this — "any request already in flight when the
-// old socket dropped stays pending until a new one for that same userId answers it." The
-// user_message/main_reply path was reimplemented separately here and never got that guarantee.
-// Flushed the instant a fresh connection sets up for this userId, below.
-const pendingReplies = new Map(); // userId -> array of already-JSON.stringify'd reply payloads
-
-function sendOrQueueReply(userId, payload) {
-  const current = getSocket(userId);
-  if (current?.readyState === WebSocket.OPEN) {
-    current.send(JSON.stringify(payload));
-    return;
-  }
-  diagLog(`[server] no live socket for ${userId} — queuing ${payload.type} (id=${payload.id}) for delivery on reconnect`);
-  if (!pendingReplies.has(userId)) pendingReplies.set(userId, []);
-  pendingReplies.get(userId).push(payload);
-}
+// user_message replies (main_reply/main_reply_error) go through bridge.js's sendToUser — same
+// queue-and-flush-on-reconnect every other non-request/reply push now shares (see that file's own
+// comment on `outbound`). Used to be a second, separate queue reimplemented here that never
+// actually shared logic with bridge.js's own — confirmed directly as a real, reproducible bug
+// before EITHER queue existed: the original code just dropped a reply silently
+// (current?.readyState === OPEN gated the send with no fallback, no log) the instant it missed a
+// live socket.
 
 bridgeWss.on("connection", (ws, userId) => {
   diagLog(`[server] app connected (${userId})`);
-  setSocket(userId, ws); // installs bridge.js's own message listener, filtered to its pending request ids
-
-  const queued = pendingReplies.get(userId);
-  if (queued?.length) {
-    diagLog(`[server] delivering ${queued.length} queued repl${queued.length === 1 ? "y" : "ies"} to ${userId} now that it's reconnected`);
-    for (const payload of queued) ws.send(JSON.stringify(payload));
-    pendingReplies.delete(userId);
-  }
+  setSocket(userId, ws); // installs bridge.js's own message listener AND flushes anything queued for this user while it was disconnected
 
   // One AbortController per in-flight "user_message" call, keyed by the client-generated id —
   // ui/conversation keeps listening speculatively through mainAgentTurn (same trick /chat-test's
@@ -724,21 +704,21 @@ bridgeWss.on("connection", (ws, userId) => {
     const controller = new AbortController();
     if (msg.id) inFlight.set(msg.id, controller);
 
-    // Deliberately NOT closing over `ws` for the reply below — same reasoning as
-    // taskFinished/notify's own use of getSocket() (see bridge.js): whichever connection is
-    // actually current by the time mainAgentTurn resolves (almost immediately — it never blocks on
-    // a spawned task) is the one that should get the reply, not necessarily the one that sent this.
+    // Deliberately NOT closing over `ws` for the reply below — same reasoning as sendToUser's own
+    // use of getSocket() (see bridge.js): whichever connection is actually current by the time
+    // mainAgentTurn resolves (almost immediately — it never blocks on a spawned task) is the one
+    // that should get the reply, not necessarily the one that sent this.
     // `directednessCheckNeeded` — true only for an answer-window turn with no fresh wake word; a
     // wake-word command never needs to be second-guessed. See ui/conversation/main.js.
     mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal, false, msg.id, msg.imageDataUrl || null, msg.mode === "voice" ? "voice" : "text")
       .then(({ reply, taskIds, openItemPending, shots }) => {
         inFlight.delete(msg.id);
-        sendOrQueueReply(userId, { type: "main_reply", id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });
+        sendToUser(userId, "main_reply", { id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });
       })
       .catch((e) => {
         inFlight.delete(msg.id);
         if (controller.signal.aborted) return; // cancelled — superseded by more speech, not a real error, nothing to reply to
-        sendOrQueueReply(userId, { type: "main_reply_error", id: msg.id, error: String(e.message ?? e) });
+        sendToUser(userId, "main_reply_error", { id: msg.id, error: String(e.message ?? e) });
       });
   });
 

@@ -58,4 +58,7 @@
     <!-- Android 13+ requires this to show the persistent "Bro is listening" notification a
          foreground service must display while running. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- One-time location fix (text/app.js, @capacitor/geolocation) to set the real timezone Bro
+         reasons about — coarse is enough for that, no need to ask for fine-grained GPS. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 </manifest>

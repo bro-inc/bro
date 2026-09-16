@@ -1,7 +1,18 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 
 buildscript {
-    
+    // Exposed as rootProject.ext.kotlin_version so any Capacitor plugin's own build.gradle that
+    // checks `project.hasProperty("kotlin_version")` (e.g. @capacitor/geolocation's) picks this
+    // up instead of silently pinning its own, different Kotlin Gradle plugin version — confirmed
+    // directly as a real build break, by request: without this, geolocation's build.gradle fell
+    // back to its own default (2.2.20) while this file applied 1.9.24 directly, and the two
+    // conflicting Kotlin Gradle plugin versions in one build corrupted the stdlib enough that
+    // even a plain `.let { it }` failed to resolve, deep inside the geolocation plugin's own
+    // otherwise-unmodified source. One version, declared once, used everywhere fixes it.
+    ext {
+        kotlin_version = '2.2.20'
+    }
+
     repositories {
         google()
         mavenCentral()
@@ -11,7 +22,7 @@ buildscript {
         classpath 'com.google.gms:google-services:4.4.4'
         // Added for BroBackgroundService (TTS + mic capture + OkHttp websocket) — the app was
         // Java-only until then, this is the only Kotlin-specific piece.
-        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
 
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files

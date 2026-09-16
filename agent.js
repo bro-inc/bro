@@ -7,6 +7,7 @@ import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue } from "./heartbeats.js";
 import { loadHistory, saveHistory, deleteHistory } from "./conversationHistoryStore.js";
+import { getUserTimezone } from "./userSettings.js";
 import {
   readGlobalMemory,
   readSiteMemory,
@@ -1113,10 +1114,12 @@ function agoText(ts, now = Date.now()) {
 // pending item, but the main agent has no notion of the actual time of day/week at all otherwise
 // (is it late, is it a weekday, has it been hours since the last real exchange). Called fresh at
 // render time everywhere it's used, never cached, so a proactive turn firing at 2am reads as 2am
-// even if the process has been up for days. Server's own local timezone — fine for a single-user
-// dev setup, would need a real per-user timezone once this isn't just one person's phone.
-function formatNow(ts = Date.now()) {
-  return new Date(ts).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+// even if the process has been up for days. `tz` is this user's real IANA timezone (userSettings.js,
+// set from a device location fix — see server.js's /account/location) when they have one on file;
+// omitted (or a user who's never granted location) falls back to the server's own local time, the
+// only behavior this ever had before per-user timezones existed.
+function formatNow(ts = Date.now(), tz = undefined) {
+  return new Date(ts).toLocaleString("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
 // Just appends — no promotion, no single-slot gate, no batching. Every pending item is always
@@ -1610,6 +1613,9 @@ const MAIN_AGENT_TOOLS = [
 // self-check turn can never chain into re-checking itself.
 export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false, incomingMessageId = null, imageDataUrl = null, mode = "text") {
   const isVoice = mode === "voice";
+  // Resolved once per turn, not per formatNow call — see getUserTimezone's/formatNow's own
+  // comments. undefined (not set yet) falls back to the server's own local time everywhere below.
+  const tz = getUserTimezone(userId) ?? undefined;
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -1683,7 +1689,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
         "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
         "the sentence it belongs to) They render as inline pictures in the person's chat. ",
-    `Right now it's ${formatNow()} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
+    `Right now it's ${formatNow(undefined, tz)} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
       "never stale. You know how long it's actually been since anything (a message, a check-in, the " +
       "last time a thread reported back), not just the order things happened in — use that: a 2am " +
       "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
@@ -1749,7 +1755,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   if (upcomingHeartbeats.length) {
     systemLines.push(
       `Heartbeats you've set for yourself (fire automatically, unprompted, at their time — update/delete by id):\n` +
-      upcomingHeartbeats.map((r) => `- [${r.id}] ${formatNow(r.when)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
+      upcomingHeartbeats.map((r) => `- [${r.id}] ${formatNow(r.when, tz)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
     );
   }
 
@@ -1859,7 +1865,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // moment THIS message arrived, permanently baked into mainAgentHistory. That's what lets a later
   // turn look back over the conversation and see real gaps ("they said that at 11pm, this is 6am"),
   // not just a same-instant snapshot that goes stale the moment the turn ends.
-  const turnStamp = `[${formatNow()}] `;
+  const turnStamp = `[${formatNow(undefined, tz)}] `;
   const turnText = turnStamp + (message
     ? (offeredItem ? reactiveOfferNudge : message)
     : (offeredItem

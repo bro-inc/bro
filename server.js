@@ -43,6 +43,8 @@ import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
+import { setUserTimezone } from "./userSettings.js";
+import tzlookup from "tz-lookup";
 import { formatThreadLine } from "./thread-log-format.js";
 import { getShotById, saveShot } from "./media.js";
 
@@ -252,6 +254,45 @@ httpServer.on("request", (req, res) => {
     setCorsHeaders(res);
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  // One-time-ish location fix from the app (text/app.js's Geolocation.getCurrentPosition, gated
+  // behind the OS's own permission prompt) — sets this account's real timezone, resolved from
+  // lat/lng entirely offline via tz-lookup (no API key, no outbound call). Silently a no-op on
+  // anything malformed (missing/denied permission means this is just never called) rather than a
+  // hard error the client has to handle specially — it's a nice-to-have, not load-bearing.
+  if (pathname === "/account/location" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/account/location" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token, lat, lng }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (typeof lat === "number" && typeof lng === "number") {
+          try {
+            setUserTimezone(userId, tzlookup(lat, lng));
+          } catch (e) {
+            diagLog(`[server] tz-lookup failed for (${lat}, ${lng}): ${String(e.message ?? e)}`);
+          }
+        }
+        res.writeHead(204);
+        res.end();
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
     return;
   }
 

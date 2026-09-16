@@ -24,6 +24,10 @@ const CardVault = Cap?.Plugins?.CardVault;
 // button — see applyMode/startNativeVoice below); on plain web, voice mode falls back to the
 // press-to-talk /stt+/bridge+/tts engine further down this file.
 const BroBackground = Cap?.Plugins?.BroBackground;
+// One-time location fix (@capacitor/geolocation) so agent.js's formatNow knows the person's real
+// timezone, not the server's — undefined on plain web (no native permission system to ask
+// through), where the backend just keeps falling back to server-local time as it always has.
+const Geolocation = Cap?.Plugins?.Geolocation;
 
 function randomId() {
   return crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -102,6 +106,30 @@ function enterApp(token) {
   applyMode(mode, { persist: false });
   replayChatLog();
   connectBridge();
+  syncTimezone();
+}
+
+// Best-effort, fire-and-forget — permission denied, no native Geolocation plugin (plain web), or
+// a failed fix all just mean this silently does nothing; the backend already falls back to
+// server-local time for any account it's never heard a location from (see userSettings.js). Runs
+// once per app launch rather than continuously — a real ongoing location watch would need its own
+// justification (and its own, scarier permission prompt) this doesn't have; a person's timezone
+// essentially never changes mid-session, and if they do fly somewhere, the next app launch fixes it.
+async function syncTimezone() {
+  if (!Geolocation) return;
+  try {
+    const perm = await Geolocation.requestPermissions();
+    const granted = perm?.location === "granted" || perm?.coarseLocation === "granted";
+    if (!granted) return;
+    const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 15000 });
+    await fetch(`${API_BASE}/account/location`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, lat: pos.coords.latitude, lng: pos.coords.longitude }),
+    });
+  } catch (e) {
+    console.error("[timezone] location fix failed", e);
+  }
 }
 
 async function completeLogin(sessionToken) {

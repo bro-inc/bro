@@ -38,6 +38,10 @@
 	     card — required or the biometric prompt silently fails. -->
 	<key>NSFaceIDUsageDescription</key>
 	<string>Bro uses Face ID to unlock a saved card before filling it in.</string>
+	<!-- One-time location fix (text/app.js, @capacitor/geolocation) to set the real timezone Bro
+	     reasons about — required or the prompt silently fails. -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Bro uses your location once to figure out your timezone, so it knows what time it actually is for you.</string>
 	<!-- Lets Bro keep an active audio session (speaking + listening) running while a task is in
 	     progress and the app isn't in the foreground — the same mechanism Maps uses to keep
 	     announcing turns with the screen off. Only justified while a task is actively running;

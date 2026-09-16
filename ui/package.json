@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@capacitor/core": "^8",
+    "@capacitor/geolocation": "^8.2.2",
     "@capacitor/preferences": "^8.0.1",
     "@capawesome/capacitor-google-sign-in": "^0.1"
   },

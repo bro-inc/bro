@@ -627,21 +627,19 @@ const llm = new OpenAI({
 // progressing completion can legitimately take, so that bound was false-killing live work, not
 // just catching hangs.
 //
-// LLM_CALL_TIMEOUT_MS below reinstates a bound, but a much wider one and NO retry — reinstated
-// after a genuine, confirmed (not guessed) hang: a task's turn produced a real "target closed"
-// tool-call error, then never logged another task_llm_call_attempt again, ever — the exact class
-// the removal comment above asked for before trying this again. 100s clears any observed
-// legitimately-slow completion here by a wide margin (the old false-kill happened at 15s), so this
-// should never touch real, still-progressing work — only a call that's truly never coming back.
-// No retry, on purpose: retrying a request that just timed out against a provider having a real
-// problem likely just hangs again, doubling the stuck time before anything downstream ever finds
-// out. Letting it throw is what actually fixes the reported symptom — runTask's own try/finally
-// (see there) turns that throw into a clean, logged thread_exited and a closed browser instead of
-// the task silently freezing forever with nothing marking it as dead. maxRetries: 0 makes that
-// real — the SDK's own default (2, applied per request unless overridden) would otherwise retry a
-// timed-out call automatically, each attempt getting its own fresh LLM_CALL_TIMEOUT_MS window, so
-// the actual worst case before anything throws could run to 3x this bound with nothing to show
-// for it in the meantime — not the hard ceiling this is supposed to be.
+// LLM_CALL_TIMEOUT_MS below reinstates a bound, per attempt, with LLM_CALL_MAX_RETRIES retries on
+// top — reinstated after a genuine, confirmed (not guessed) hang: a task's turn produced a real
+// "target closed" tool-call error, then never logged another task_llm_call_attempt again, ever —
+// the exact class the removal comment above asked for before trying this again. 60s clears any
+// observed legitimately-slow completion here by a wide margin (the old false-kill happened at
+// 15s), so no single attempt's timeout should ever touch real, still-progressing work. Retries ARE
+// kept on this time, deliberately — the SDK's own retry logic also covers genuine transient blips
+// (a 429, a 5xx) that used to get smoothed over invisibly; going to maxRetries: 0 to guarantee a
+// single hard ceiling would have killed that resilience along with fixing the hang, a bigger
+// tradeoff than asked for. Worst case before this finally throws is now bounded but wider —
+// (1 + LLM_CALL_MAX_RETRIES) attempts × LLM_CALL_TIMEOUT_MS — still a real, finite ceiling
+// (something a hung call could never clear before) instead of the previous either/or between "no
+// bound at all" and "no retries at all."
 //
 // This ONLY bounds the model call itself, not anything a tool call does — exec_js/navigate/shell/
 // etc. each already have their own separate, appropriate timeouts and are untouched by this.
@@ -649,14 +647,15 @@ const llm = new OpenAI({
 // `logger`/`label` still let the caller route each call's timing into the right log stream
 // (diag.log vs tasks.log) with the right tag. `signal` is unrelated to any of this — a real,
 // deliberate external cancellation (e.g. mainAgentTurn's own call superseded by new speech),
-// passed straight through; the SDK races it against LLM_CALL_TIMEOUT_MS internally, whichever
-// fires first wins.
-const LLM_CALL_TIMEOUT_MS = 100_000;
+// passed straight through; the SDK races it against each attempt's own timeout internally,
+// whichever fires first wins.
+const LLM_CALL_TIMEOUT_MS = 60_000;
+const LLM_CALL_MAX_RETRIES = 3;
 async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
   const startedAt = Date.now();
   const res = await llm.chat.completions.create(
     { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
-    { signal, timeout: LLM_CALL_TIMEOUT_MS, maxRetries: 0 },
+    { signal, timeout: LLM_CALL_TIMEOUT_MS, maxRetries: LLM_CALL_MAX_RETRIES },
   );
   logger?.(`${label}_attempt`, { attempt: 1, ms: Date.now() - startedAt });
   return res;

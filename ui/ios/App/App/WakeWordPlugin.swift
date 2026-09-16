@@ -1,17 +1,17 @@
 import Foundation
 import Capacitor
 
-/// JS-facing wrapper around WakeWordDetector — mirrors BroBackgroundPlugin's shape (auto-discovered
-/// by Capacitor's plugin scan via CAPBridgedPlugin conformance, no manual registration needed).
-///
-/// On trigger, the whole "Hey Bro" -> speak -> listen -> start_task handoff runs natively via
-/// BroBackgroundService.startFromWake() — not by notifying JS and waiting for app.js to react.
-/// That's deliberate: this needs to work with the screen off / app backgrounded, and a WKWebView
-/// in that state can't be relied on to run a JS listener promptly (or ever, before iOS decides to
-/// suspend it). token/apiBase are passed in at start() and captured for reuse on every future
-/// trigger — WakeWordDetector.shared.onTrigger is a single long-lived closure, not called with
-/// fresh args each time. The "wake" event still fires afterwards, best-effort, purely so a
-/// foregrounded app can update its UI; nothing about the actual task depends on it.
+/// JS-facing entry point that arms the whole session — direct Swift counterpart of
+/// WakeWordPlugin.kt (Android). The name is legacy (app.js's call site, `WakeWord.start()`, is
+/// unchanged from when this really did just arm wake-word detection) but the semantics moved: mic
+/// capture and the one /stt connection now run continuously for the whole app session (see
+/// BroBackgroundService.startIdle/startContinuousListening) — real-time proximity gating off
+/// SharedMicInput's stereo feed is what actually decides whether a chunk's audio is real speech or
+/// silence sent to Deepgram, not a wake word. WakeWordDetector.shared.onTrigger is still wired up
+/// below (kept callable, exactly like Android keeps WakeWordDetector.get(context) reachable) as a
+/// one-line swap back to wake-word-as-a-trigger if that's ever wanted again — but nothing ever
+/// routes real audio to it right now (SharedMicInput's mode goes straight to .capture, never
+/// .wakeWord), so in practice this closure never fires.
 @objc(WakeWordPlugin)
 public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
   public let identifier = "WakeWordPlugin"
@@ -26,21 +26,16 @@ public class WakeWordPlugin: CAPPlugin, CAPBridgedPlugin {
       call.reject("token and apiBase are both required")
       return
     }
+    BroBackgroundService.shared.startIdle(token: token, apiBase: apiBase)
     WakeWordDetector.shared.onTrigger = { [weak self] score in
-      NSLog("[WakeWord] triggered (score=\(score))")
-      BroBackgroundService.shared.startFromWake(token: token, apiBase: apiBase)
+      NSLog("[WakeWord] triggered (score=\(score)) — currently unreachable, see this file's header")
       self?.notifyListeners("wake", data: ["score": score])
     }
-    do {
-      try WakeWordDetector.shared.start()
-      call.resolve()
-    } catch {
-      call.reject("Failed to start wake-word detection: \(error.localizedDescription)")
-    }
+    call.resolve() // the detector's own start() is never called — listening is already continuous
   }
 
   @objc func stop(_ call: CAPPluginCall) {
-    WakeWordDetector.shared.stop()
+    BroBackgroundService.shared.shutdown()
     call.resolve()
   }
 }

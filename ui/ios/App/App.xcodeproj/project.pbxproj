@@ -23,6 +23,10 @@
 		B0344D63357E45852D2DB674 /* BroBackgroundPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B76DA4D97CF330CD1B3262BB /* BroBackgroundPlugin.swift */; };
 		C588034EDAF0F579E1957DC9 /* onnxruntime in Frameworks */ = {isa = PBXBuildFile; productRef = 4006A191A2F4C8CA087DBDFC /* onnxruntime */; };
 		CE2B9502D6E6A0B09B7287EB /* WakeWordPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6D661237C46B1CB5819F93C /* WakeWordPlugin.swift */; };
+		0D2D03A2D302423B972995D3 /* SpatialVoiceMask.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B5FCAEA360E4E8CA226B9E4 /* SpatialVoiceMask.swift */; };
+		7878836ABF364DE1A15B7980 /* SharedMicInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74853ADEE06544FEB8EB60A8 /* SharedMicInput.swift */; };
+		BB66A08C19A64EA39849C808 /* CardVaultPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B3780E540C048269E4BC0E0 /* CardVaultPlugin.swift */; };
+		7340EBD179AE4D71BA96571A /* TtsStreamingLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFE223F0B7A346749EA2B013 /* TtsStreamingLoader.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -43,6 +47,10 @@
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
 		B76DA4D97CF330CD1B3262BB /* BroBackgroundPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BroBackgroundPlugin.swift; sourceTree = "<group>"; };
 		D6D661237C46B1CB5819F93C /* WakeWordPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WakeWordPlugin.swift; sourceTree = "<group>"; };
+		5B5FCAEA360E4E8CA226B9E4 /* SpatialVoiceMask.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SpatialVoiceMask.swift; sourceTree = "<group>"; };
+		74853ADEE06544FEB8EB60A8 /* SharedMicInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SharedMicInput.swift; sourceTree = "<group>"; };
+		1B3780E540C048269E4BC0E0 /* CardVaultPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CardVaultPlugin.swift; sourceTree = "<group>"; };
+		AFE223F0B7A346749EA2B013 /* TtsStreamingLoader.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TtsStreamingLoader.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -93,6 +101,10 @@
 				B76DA4D97CF330CD1B3262BB /* BroBackgroundPlugin.swift */,
 				566E334E59927BBAC6A6AE66 /* BroBackgroundService.swift */,
 				9423A7FF7B2E523A7AF4AE6C /* MainViewController.swift */,
+				5B5FCAEA360E4E8CA226B9E4 /* SpatialVoiceMask.swift */,
+				74853ADEE06544FEB8EB60A8 /* SharedMicInput.swift */,
+				1B3780E540C048269E4BC0E0 /* CardVaultPlugin.swift */,
+				AFE223F0B7A346749EA2B013 /* TtsStreamingLoader.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -188,6 +200,10 @@
 				B0344D63357E45852D2DB674 /* BroBackgroundPlugin.swift in Sources */,
 				56BB096B6A99252857EBECA3 /* BroBackgroundService.swift in Sources */,
 				30C13AE2D393A719BFE4F7DD /* MainViewController.swift in Sources */,
+				0D2D03A2D302423B972995D3 /* SpatialVoiceMask.swift in Sources */,
+				7878836ABF364DE1A15B7980 /* SharedMicInput.swift in Sources */,
+				BB66A08C19A64EA39849C808 /* CardVaultPlugin.swift in Sources */,
+				7340EBD179AE4D71BA96571A /* TtsStreamingLoader.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -14,15 +14,15 @@ const AVATAR = "assets/bro-avatar.png";
 const Cap = window.Capacitor;
 const Preferences = Cap?.Plugins?.Preferences;
 const GoogleSignIn = Cap?.Plugins?.GoogleSignIn;
-// On-device card vault (Android only for now — see CardVaultPlugin.kt): cards are generated,
-// stored, AND decrypted entirely on the phone, gated by a real biometric prompt for every
-// decrypt. Same runtime-injection pattern as the other two — undefined on iOS/plain web, where
-// handlePickCard/handleSaveCard below fall back to "no saved cards yet."
+// On-device card vault (both native platforms — see CardVaultPlugin.kt/CardVaultPlugin.swift):
+// cards are generated, stored, AND decrypted entirely on the phone, gated by a real biometric
+// prompt for every decrypt. Same runtime-injection pattern as the other two — undefined on plain
+// web, where handlePickCard/handleSaveCard below fall back to "no saved cards yet."
 const CardVault = Cap?.Plugins?.CardVault;
 // The real proximity-gated, always-listening voice pipeline (BroBackgroundService — see
-// project.md), Android-only for now. When present, voice mode hands off to it entirely (no mic
-// button — see applyMode/startNativeVoice below); everywhere else (plain web, iOS) voice mode
-// falls back to the press-to-talk /stt+/bridge+/tts engine further down this file.
+// project.md), both native platforms. When present, voice mode hands off to it entirely (no mic
+// button — see applyMode/startNativeVoice below); on plain web, voice mode falls back to the
+// press-to-talk /stt+/bridge+/tts engine further down this file.
 const BroBackground = Cap?.Plugins?.BroBackground;
 
 function randomId() {
@@ -854,11 +854,11 @@ function handleCollectIdentity({ label, identityFields, secretFields, previousVa
 }
 
 // --- wallet_pick_card ---
-// When CardVault is present (Android, for now — see CardVaultPlugin.kt), this device is the only
-// source of truth for what's saved: the list comes from CardVault.listCards() (metadata only, no
-// decrypt), and picking a row triggers CardVault.useCard(label), which fires a real biometric
-// prompt and only on success returns the actual decrypted card — one tap, one native round trip.
-// Without it (iOS/plain web — no vault built there yet), falls back to "add card" only.
+// When CardVault is present (both native platforms — see CardVaultPlugin.kt/.swift), this device
+// is the only source of truth for what's saved: the list comes from CardVault.listCards()
+// (metadata only, no decrypt), and picking a row triggers CardVault.useCard(label), which fires a
+// real biometric prompt and only on success returns the actual decrypted card — one tap, one
+// native round trip. Without it (plain web — no vault built there), falls back to "add card" only.
 async function handlePickCard() {
   const cards = CardVault ? (await CardVault.listCards()).cards : [];
   return new Promise((resolve) => {
@@ -1054,8 +1054,8 @@ function handleCollectCard() {
 }
 
 // --- wallet_save_card --- persists a just-verified card on-device via CardVault.addCard (real
-// public-key encrypt, no biometric needed for a write — same as CardVaultPlugin.kt's own
-// reasoning). Where CardVault isn't available (iOS/plain web), this stays a best-effort no-op —
+// public-key encrypt, no biometric needed for a write — same as CardVaultPlugin.kt/.swift's own
+// reasoning). Where CardVault isn't available (plain web), this stays a best-effort no-op —
 // bridge.js already treats a timeout here the same as success, so that's honest, not a shortcut.
 async function handleSaveCard({ label, card }) {
   if (!CardVault) return {};

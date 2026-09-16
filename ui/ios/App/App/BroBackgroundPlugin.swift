@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Capacitor
 
 /// JS-facing half of BroBackgroundService — see that file for the actual TTS/mic/websocket
@@ -11,6 +12,13 @@ import Capacitor
 /// lifecycle) reaches back into JS — set while this plugin is loaded, nil once it isn't. That's
 /// the signal the service uses to decide between "forward this wallet request live" (app open)
 /// and "cache it + notify" (it isn't).
+///
+/// `foregrounded` is the real "is the user looking at it" signal BroBackgroundService's speak()
+/// needs to decide speech vs. a text bubble — tracked here via UIApplication's own
+/// active/resign-active notifications (this plugin's `current` staying non-nil only means the
+/// process hasn't been destroyed, which stays true while merely backgrounded; direct Swift
+/// counterpart of Android's handleOnStart/handleOnStop on the Activity-bound Capacitor Plugin
+/// base class).
 @objc(BroBackgroundPlugin)
 public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
   public let identifier = "BroBackgroundPlugin"
@@ -20,14 +28,26 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
     CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "reply", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "consumePendingRequest", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "sendUserMessage", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "typing", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "stopThread", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "setTextMode", returnType: CAPPluginReturnPromise),
+    CAPPluginMethod(name: "setHandsOff", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "log", returnType: CAPPluginReturnPromise),
   ]
 
   private static weak var current: BroBackgroundPlugin?
+  @objc private static var foregrounded = false
+  static func isForegrounded() -> Bool { foregrounded }
 
   override public func load() {
     Self.current = self
+    NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
   }
+
+  @objc private func appDidBecomeActive() { Self.foregrounded = true }
+  @objc private func appWillResignActive() { Self.foregrounded = false }
 
   /// Raw passthrough (e.g. task_done/task_error) — no id/type/payload envelope needed.
   static func forwardRaw(event: String, jsonText: String) -> Bool {
@@ -50,12 +70,48 @@ public class BroBackgroundPlugin: CAPPlugin, CAPBridgedPlugin {
       call.reject("token and apiBase are both required")
       return
     }
-    BroBackgroundService.shared.start(token: token, apiBase: apiBase)
+    BroBackgroundService.shared.startIdle(token: token, apiBase: apiBase)
     call.resolve()
   }
 
   @objc func stop(_ call: CAPPluginCall) {
-    BroBackgroundService.shared.stop()
+    BroBackgroundService.shared.shutdown()
+    call.resolve()
+  }
+
+  /// Chat-bar send — forwards a typed message into the exact same pipeline a spoken utterance
+  /// goes through. Fire-and-forget: the reply isn't returned here — in voice mode the service
+  /// SPEAKS it, in text mode it forwards it back as an 'agentText' event.
+  @objc func sendUserMessage(_ call: CAPPluginCall) {
+    guard let text = call.getString("text") else { call.reject("text is required"); return }
+    BroBackgroundService.shared.sendUserMessageFromJs(text)
+    call.resolve()
+  }
+
+  /// Chat-bar "still typing" ping — see BroBackgroundPlugin.kt's own comment for why this exists.
+  @objc func typing(_ call: CAPPluginCall) {
+    BroBackgroundService.shared.sendTypingFromJs()
+    call.resolve()
+  }
+
+  /// Stop button on a browser-view card — ends that thread server-side.
+  @objc func stopThread(_ call: CAPPluginCall) {
+    guard let taskId = call.getString("taskId") else { call.reject("taskId is required"); return }
+    BroBackgroundService.shared.stopThreadFromJs(taskId)
+    call.resolve()
+  }
+
+  /// Text-mode toggle — OUTPUT only. On: the service renders the agent's reply as an 'agentText'
+  /// chat message instead of speaking it. Off (default): spoken. Doesn't touch the mic.
+  @objc func setTextMode(_ call: CAPPluginCall) {
+    BroBackgroundService.shared.setTextMode(call.getBool("on") ?? false)
+    call.resolve()
+  }
+
+  /// Hands-off toggle — INPUT. On (default): the mic is live. Off: the mic path is fully inert and
+  /// nothing is spoken while the app isn't foregrounded.
+  @objc func setHandsOff(_ call: CAPPluginCall) {
+    BroBackgroundService.shared.setHandsOff(call.getBool("on") ?? true)
     call.resolve()
   }
 

@@ -2,23 +2,28 @@ import Foundation
 import AVFoundation
 import UserNotifications
 
-/// The single, always-alive owner of the /bridge websocket for the whole duration of one running
-/// task (see ui/src/app.js's startTask()/onTaskDone() — that's what starts/stops this). Speaks
-/// ask_user/request_confirmation questions aloud (AVSpeechSynthesizer) and answers them by
-/// recording a reply (AVAudioEngine mic tap -> server.js's /stt Deepgram proxy) completely
-/// hands-free, screen off or on — same "active session" justification Maps uses for turn-by-turn
-/// audio: legitimate the whole time a task the user started is actively running, via
-/// UIBackgroundModes "audio" + an active AVAudioSession, not a permanent always-on listener.
+/// The single, always-alive owner of the /bridge websocket for the WHOLE app session — started
+/// once at app launch (see WakeWordPlugin.start()) and never fully torn down again until listening
+/// is explicitly disarmed (shutdown()). Direct Swift counterpart of BroBackgroundService.kt
+/// (Android) — see that file for the fuller design notes; this mirrors it function-for-function.
+/// This service spends most of its life idle (SharedMicInput + ProximityGate own the mic, the
+/// server knows via client_idle it's safe to speak up unprompted — see enterIdle()) and only
+/// actively listens for the duration of one real conversation, returning to idle afterward rather
+/// than stopping. `history`/pending callbacks persist across the whole session.
 ///
-/// This is the direct Swift counterpart of BroBackgroundService.kt (Android) — same protocol,
-/// same split of responsibilities. See that file for the fuller design notes.
+/// No wake word anymore — mic capture and the one /stt connection run continuously for the whole
+/// app session (see startContinuousListening); ProximityGate's near/far verdict, computed live off
+/// SharedMicInput's real stereo feed, is what actually gates whether a chunk's audio reaches
+/// Deepgram at all. WakeWordDetector/WakeWordPlugin stay in the tree (their JS call sites are
+/// unchanged — WakeWord.start() is still what arms this service) but nothing routes real audio
+/// through the detector anymore; see WakeWordPlugin's own comment.
 ///
-/// Anything wallet-related (wallet_pick_card, wallet_collect_identity, unlock_phone, etc.) is
-/// deliberately NOT handled here — that always needs the real app open. If the app is in the
-/// foreground when one arrives, it's forwarded live to BroBackgroundPlugin, which hands it to
-/// app.js's existing sheet UI exactly as before. If the app isn't open, this speaks a short "open
-/// the app" prompt, posts a local notification, and caches the request (UserDefaults, survives
-/// the app being killed) so app.js can pick it back up the moment it opens.
+/// Anything wallet-related (wallet_pick_card, wallet_collect_identity, etc.) is deliberately NOT
+/// handled hands-free here — that always needs the real app open. If the app is in the foreground
+/// when one arrives, it's forwarded live to BroBackgroundPlugin, which hands it to app.js's
+/// existing sheet UI exactly as before. If the app isn't open, this speaks a short "open the app"
+/// prompt, posts a local notification, and caches the request (UserDefaults, survives the app
+/// being killed) so app.js can pick it back up the moment it opens.
 final class BroBackgroundService: NSObject {
 
   static let shared = BroBackgroundService()
@@ -27,145 +32,78 @@ final class BroBackgroundService: NSObject {
   private static let pendingTypeKey = "bro_pending_type"
   private static let pendingPayloadKey = "bro_pending_payload"
 
+  // Same literal as agent.js's exported NOT_FOR_ME — kept as a plain string constant, same
+  // tradeoff the Android/web clients already accept (no shared import across this language
+  // boundary; has to be kept in sync by hand).
+  private static let notForMe = "NOT_FOR_ME"
+  private static let prerollChunks = 8 // 640ms of pre-roll (8 * 80ms chunks) — see prerollBuffer's own comment.
+
   private var apiBase = ""
   private var token = ""
   private var urlSession = URLSession(configuration: .default)
   private var bridgeTask: URLSessionWebSocketTask?
   private var shuttingDown = false
-  // Set while speaking the task's final result/error aloud, cleared once that utterance actually
-  // finishes. Guards stop() below against the JS-triggered call that arrives almost immediately
-  // after handleBridgeMessage forwards task_done/task_error to JS (see onTaskDone/onTaskError ->
-  // resumeDirectSocket() -> BroBackground.stop() in app.js) — without this, that call would race
-  // ahead of the native completion-triggered stop() and deactivate the audio session mid-utterance,
-  // cutting the result off before you hear it.
-  private var pendingFinalSpeech = false
 
-  private let synthesizer = AVSpeechSynthesizer()
-  private var pendingSpeechCompletion: (() -> Void)?
+  // Two independent switches, both set from JS (BroBackground.setTextMode/setHandsOff) — mirrors
+  // BroBackgroundService.kt's own textMode/handsOff exactly (see that file's header for the
+  // OUTPUT/INPUT split). Touched from a handful of call sites across this file's mixed queues
+  // (bridge/stt websocket callbacks, the main queue, AVFoundation's own tap/notification queues) —
+  // same @Volatile-for-visibility-not-atomicity guarantee the Kotlin original relies on, not
+  // stricter; nothing here needs a lock, only for a write to become visible to the next read.
+  private var textMode = true
+  private var handsOff = false
+  func setTextMode(_ on: Bool) { textMode = on; remoteLog("textMode = \(on)") }
+  func setHandsOff(_ on: Bool) { handsOff = on; remoteLog("handsOff = \(on)") }
 
-  private var audioEngine: AVAudioEngine?
-  private var sttTask: URLSessionWebSocketTask?
+  private var isIdle = true
+  private var assistantSpeaking = false
+  private var pendingProactive: [String: Any]?
+  private var pendingReplyShots: [String: Any]?
+
+  private var history: [[String: Any]] = []
+  private var pendingMainAgentCallbacks: [String: ([String: Any]) -> Void] = [:]
 
   override init() {
     super.init()
     synthesizer.delegate = self
   }
 
-  // MARK: - Lifecycle (called by BroBackgroundPlugin)
+  // MARK: - Lifecycle (called by WakeWordPlugin/BroBackgroundPlugin)
 
-  func start(token: String, apiBase: String) {
-    NSLog("[BroBackground] start() — apiBase=\(apiBase)")
+  /// Called once from WakeWordPlugin.start() (app launch) — starts this service as a session-long
+  /// presence, exactly like the browser client's own always-open bridge socket. Idempotent — a
+  /// second call while already connected is a no-op, same as Android re-delivering onStartCommand
+  /// to an already-running instance.
+  func startIdle(token: String, apiBase: String) {
+    let alreadyConnected = bridgeTask != nil
     self.token = token
     self.apiBase = apiBase
     shuttingDown = false
-
-    // Only one AVAudioEngine can own the mic at a time — release WakeWordDetector's tap before
-    // grabbing the session ourselves. Harmless no-op if it wasn't running (e.g. a task started
-    // from the mic button, not a wake word).
-    WakeWordDetector.shared.stop()
+    if alreadyConnected { return }
 
     do {
       let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+      try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
       try session.setActive(true)
+      try SharedMicInput.shared.startIfNeeded()
     } catch {
-      NSLog("[BroBackground] failed to activate audio session: \(error)")
+      remoteLog("startIdle: failed to start mic/audio session", error)
     }
-
+    startContinuousListening()
     connectBridge()
   }
 
-  func stop() {
-    // Idempotency guard — this fires from two independent places for the same task-done event:
-    // handleBridgeMessage() calls it directly the instant this service's own bridge socket sees
-    // task_done/task_error, AND separately forwards that same event to JS (taskFinished), whose
-    // onTaskDone/onTaskError -> resumeDirectSocket() calls BroBackground.stop() through the plugin
-    // bridge right after. Without this guard both calls ran the full teardown+restart sequence,
-    // spawning two parallel restartWakeWordDetector chains that fought each other for the same
-    // AVAudioEngine — confirmed directly: duplicated "stop()"/retry log lines, and the restart
-    // failing on every attempt regardless of delay, because it was never really a solo restart.
-    guard !shuttingDown else {
-      NSLog("[BroBackground] stop() — already stopping/stopped, ignoring duplicate call")
-      return
-    }
-    guard !pendingFinalSpeech else {
-      // The JS-triggered call above winning the race against our own completion-triggered one —
-      // swallow it. The legitimate stop() still comes, once speak(...) below's completion fires.
-      NSLog("[BroBackground] stop() — still speaking the final result, deferring")
-      return
-    }
-    NSLog("[BroBackground] stop() — task ending, handing mic back to wake-word detector")
+  /// Called from WakeWordPlugin.stop() — a real, final shutdown (signed out, listening disarmed
+  /// entirely), as opposed to just going idle between conversations.
+  func shutdown() {
     shuttingDown = true
     bridgeTask?.cancel(with: .normalClosure, reason: nil)
     bridgeTask = nil
-    stopListening()
+    SharedMicInput.shared.stopCapture()
+    sttWs?.cancel(with: .normalClosure, reason: nil)
+    sttWs = nil
+    pendingMainAgentCallbacks.removeAll()
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    // Hand the mic back for the next "Hey Bro" — whether this task started from the wake word or
-    // the mic button, listening for the next one resumes the moment this one's done. Not
-    // synchronously, though: setActive(false) above returns immediately in Swift, but Core Audio's
-    // hardware I/O teardown for the session we were just running (.playAndRecord/.voiceChat) isn't
-    // instant — starting WakeWordDetector's engine (its own setCategory/.record + setActive(true))
-    // too soon loses the race, failing with AUIOClient_StartIO error 'what' (2003329396). See
-    // restartWakeWordDetector's backoff schedule for how much margin this actually needs.
-    restartWakeWordDetector(attempt: 1)
-  }
-
-  // See stop() above for why this is delayed/retried rather than called inline. Guarded on
-  // shuttingDown still being true when the delay fires — if a new task started in the meantime
-  // (mic button, or another wake word), start() already reclaimed the mic for it, and firing here
-  // would yank it back out from under that task instead of the wake-word detector's own next-run.
-  //
-  // Backoff, not a flat retry: confirmed directly (real device logs) that a fixed 300ms x 3
-  // (under 1s total) fails on every single attempt after the task ends by speaking its result —
-  // AVSpeechSynthesizer's didFinish delegate firing doesn't mean the audio hardware it was using
-  // is actually free yet, and that handoff gap runs noticeably longer than the plain-mic-capture
-  // case this was first tuned against. Growing the delay (0.5/1/2/3.5s) gives real margin instead
-  // of just hammering the same too-short wait harder.
-  private static let restartDelays: [TimeInterval] = [0.5, 1.0, 2.0, 3.5]
-
-  private func restartWakeWordDetector(attempt: Int) {
-    let delay = Self.restartDelays[min(attempt - 1, Self.restartDelays.count - 1)]
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, self.shuttingDown else { return }
-      do {
-        try WakeWordDetector.shared.start()
-      } catch {
-        NSLog("[BroBackground] failed to restart wake-word detector after stop() (attempt \(attempt), delay \(delay)s): \(error)")
-        if attempt < Self.restartDelays.count {
-          self.restartWakeWordDetector(attempt: attempt + 1)
-        } else {
-          NSLog("[BroBackground] giving up on wake-word restart after \(attempt) attempts")
-        }
-      }
-    }
-  }
-
-  // MARK: - Wake-word handoff
-
-  /// Called by WakeWordPlugin the instant WakeWordDetector fires — entirely native, no JS round
-  /// trip, so it works with the app backgrounded/screen off, not just foregrounded (a WKWebView
-  /// that's actually suspended can't be relied on to run a JS listener promptly, or at all). Opens
-  /// the bridge socket via the normal start(), asks what's up, and sends whatever's heard as a
-  /// fresh start_task over that same socket — from there it's a completely normal task, so every
-  /// ask_questions/confirm_action/task_done handler above already applies unchanged.
-  func startFromWake(token: String, apiBase: String) {
-    NSLog("[BroBackground] startFromWake() — wake word fired, handing off from WakeWordDetector")
-    start(token: token, apiBase: apiBase)
-    speakThenListen("Yeah?") { [weak self] transcript in
-      guard let self else { return }
-      let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else {
-        self.speak("Didn't catch that.") { self.stop() }
-        return
-      }
-      self.sendStartTask(trimmed)
-    }
-  }
-
-  private func sendStartTask(_ prompt: String) {
-    guard let data = try? JSONSerialization.data(withJSONObject: ["type": "start_task", "prompt": prompt]),
-          let text = String(data: data, encoding: .utf8) else { return }
-    bridgeTask?.send(.string(text)) { _ in }
   }
 
   // MARK: - Bridge websocket
@@ -173,10 +111,9 @@ final class BroBackgroundService: NSObject {
   private func connectBridge() {
     let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
     guard let url = URL(string: "\(wsBase)/bridge?token=\(token)") else {
-      NSLog("[BroBackground] connectBridge() — could not build a valid /bridge URL from apiBase=\(apiBase)")
+      remoteLog("connectBridge() — could not build a valid /bridge URL from apiBase=\(apiBase)")
       return
     }
-    NSLog("[BroBackground] connecting bridge socket to \(url)")
     let task = urlSession.webSocketTask(with: url)
     bridgeTask = task
     task.resume()
@@ -191,20 +128,322 @@ final class BroBackgroundService: NSObject {
       case .success(let message):
         if case .string(let text) = message { self.handleBridgeMessage(text) }
         self.receiveBridgeMessage()
-      case .failure(let error):
-        // Mirrors app.js's own reconnect-on-close logic, just native. shuttingDown guards
-        // against reconnecting after an intentional stop() from the plugin.
+      case .failure:
         if self.shuttingDown {
-          NSLog("[BroBackground] bridge socket closed (shutting down, no reconnect)")
+          self.remoteLog("bridge socket closed (shutting down, no reconnect)")
         } else {
-          NSLog("[BroBackground] bridge socket dropped (\(error)) — reconnecting in 2s")
+          self.remoteLog("bridge socket dropped — reconnecting in 2s")
           DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             if !self.shuttingDown { self.connectBridge() }
           }
         }
       }
+      // Only re-enter idle on a fresh connect if nothing's actively happening — a reconnect
+      // landing mid-conversation shouldn't yank state out from under a live listen.
+      if self.isIdle { self.enterIdle() }
     }
   }
+
+  // MARK: - Idle <-> active conversation state
+
+  /// Enter (or re-enter) idle — nothing is actively being processed right now. Listening itself
+  /// never stops (see startContinuousListening) — this is purely state/server-side bookkeeping.
+  /// The server knows via client_idle that it's safe to speak up unprompted the moment something
+  /// needs the user — same gate agent.js's maybeSurfaceNow checks. Safe to call repeatedly.
+  private func enterIdle() {
+    isIdle = true
+    guard let data = try? JSONSerialization.data(withJSONObject: ["type": "client_idle"]),
+          let text = String(data: data, encoding: .utf8) else { return }
+    bridgeTask?.send(.string(text)) { _ in }
+  }
+
+  private func enterActive() {
+    isIdle = false
+  }
+
+  private func handleBridgeMessage(_ text: String) {
+    guard let data = text.data(using: .utf8),
+          let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    let type = msg["type"] as? String ?? ""
+
+    if type == "task_working" { return } // purely informational status ping; nothing to do natively
+
+    // Live browser-view — a thread's cloud browser opened/paused/resumed/closed. Forwarded
+    // straight to JS to render (or update) an embedded stream card. Never spoken.
+    if type == "browser_view" {
+      _ = BroBackgroundPlugin.forwardRaw(event: "browserView", jsonText: text)
+      return
+    }
+
+    guard let id = msg["id"] as? String else {
+      // No id -> a proactive main_reply/main_reply_error (a background task checking in
+      // unprompted). Defer it if the user is actively mid-turn or the assistant is still
+      // speaking; otherwise handle it right now.
+      if type == "main_reply" || type == "main_reply_error" {
+        if !pendingMainAgentCallbacks.isEmpty || assistantSpeaking {
+          pendingProactive = msg
+          remoteLog("deferring proactive push — holding until the current turn ends")
+        } else {
+          enterActive()
+          handleProactivePush(msg)
+        }
+      }
+      return
+    }
+
+    if type == "main_reply" || type == "main_reply_error" {
+      // A reply to a user_message THIS service sent — route to whichever handler is waiting on
+      // this exact id.
+      let callback = pendingMainAgentCallbacks.removeValue(forKey: id)
+      callback?(msg)
+      return
+    }
+
+    // Anything else with an id (wallet_pick_card, wallet_collect_identity, etc.) is an unprompted
+    // request from bridge.js's own request() — always needs the real app open.
+    let payload = msg["payload"] as? [String: Any] ?? [:]
+    handleWalletMessage(id: id, type: type, payload: payload)
+  }
+
+  // MARK: - The conversation loop: always-on mic, proximity as a send-time gate ------------------
+  // Direct counterpart of BroBackgroundService.kt's own conversation loop — see that file for the
+  // fuller design reasoning (why proximity gates the audio Deepgram RECEIVES, at capture time,
+  // rather than filtering its output after the fact; why a checkpoint fires immediately on
+  // is_final without pausing the mic; why cancellation happens on interim, not just on a new
+  // dispatch).
+
+  private var sttWs: URLSessionWebSocketTask?
+  private var transcript = ""
+  private var consideredStart = 0 // String.Index offset tracked as a UTF-16 count, see transcriptSuffix()
+  private var lastCheckpointedText = ""
+  private var checkpointGen = 0
+  private var inFlightCheckpointId: String?
+  private var ttsMuted = false
+  private var checkpointLocked = false
+  private var prerollBuffer: [Data] = []
+  private var wasSendingRealAudio = false
+
+  /// Called once at service startup — opens the one /stt connection this whole app session uses
+  /// and points SharedMicInput's already-running mic at it. Never reopened, never torn down
+  /// (short of the connection itself failing).
+  private func startContinuousListening() {
+    let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
+    guard let url = URL(string: "\(wsBase)/stt?token=\(token)&encoding=linear16&sample_rate=16000") else { return }
+    let task = urlSession.webSocketTask(with: url)
+    sttWs = task
+    task.resume()
+    receiveSttMessage()
+
+    // ALWAYS send something, every chunk — see BroBackgroundService.kt's own comment for the two
+    // confirmed reasons (Deepgram's own no-data timeout, and a post-hoc near/far filter's real
+    // race with finalization lag). Real audio when near+handsOff+not TTS-muted; silence otherwise.
+    SharedMicInput.shared.startCapture { [weak self] samples in
+      guard let self else { return }
+      let sendReal = !self.ttsMuted && self.handsOff && ProximityGate.shared.isNearOrRecent
+      let pcm = Self.toPcm16(samples)
+      if sendReal {
+        if !self.wasSendingRealAudio {
+          // Gate just opened — flush the real audio buffered during the ramp-up before NEAR
+          // caught up, so the actual lead-in words aren't lost to detection lag.
+          for chunk in self.prerollBuffer { task.send(.data(chunk)) { _ in } }
+          self.prerollBuffer.removeAll()
+        }
+        task.send(.data(pcm)) { _ in }
+      } else {
+        if !self.ttsMuted {
+          self.prerollBuffer.append(pcm)
+          while self.prerollBuffer.count > Self.prerollChunks { self.prerollBuffer.removeFirst() }
+        } else {
+          self.prerollBuffer.removeAll()
+        }
+        task.send(.data(Data(count: samples.count * 2))) { _ in } // silence, same byte length
+      }
+      self.wasSendingRealAudio = sendReal
+    }
+  }
+
+  private func receiveSttMessage() {
+    guard let task = sttWs else { return }
+    task.receive { [weak self] result in
+      guard let self else { return }
+      switch result {
+      case .success(let message):
+        if case .string(let text) = message { self.handleSttMessage(text) }
+        self.receiveSttMessage()
+      case .failure(let error):
+        self.remoteLog("stt connection failed — retrying in 2s", error)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+          if !self.shuttingDown { self.startContinuousListening() }
+        }
+      }
+    }
+  }
+
+  private static func toPcm16(_ samples: [Int16]) -> Data {
+    var data = Data(capacity: samples.count * 2)
+    for s in samples {
+      data.append(UInt8(truncatingIfNeeded: s))
+      data.append(UInt8(truncatingIfNeeded: Int(s) >> 8))
+    }
+    return data
+  }
+
+  private func handleSttMessage(_ text: String) {
+    guard handsOff else { return } // hands-off is disabled — the mic path is inert
+    guard let data = text.data(using: .utf8),
+          let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let channel = msg["channel"] as? [String: Any],
+          let alternatives = channel["alternatives"] as? [[String: Any]],
+          let piece = alternatives.first?["transcript"] as? String else { return }
+    let isFinal = msg["is_final"] as? Bool ?? false
+
+    if !piece.isEmpty {
+      if transcript.isEmpty { transcript = piece } else if isFinal { transcript += " \(piece)" }
+      pushTranscriptUi(active: true, text: transcriptSuffix())
+    }
+
+    // The instant ANY new speech arrives — interim or final — while a checkpoint is still just
+    // awaiting its reply, kill it right there. See BroBackgroundService.kt's own comment for the
+    // exact bug this prevents.
+    if !piece.isEmpty { cancelInFlightCheckpoint() }
+
+    if isFinal {
+      let candidateText = transcriptSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
+      if candidateText.isEmpty || candidateText == lastCheckpointedText { return }
+      _ = BroBackgroundPlugin.forwardRaw(event: "userText", jsonText: "{\"text\":\(jsonString(candidateText))}")
+      dispatchCheckpoint(candidateText)
+    }
+  }
+
+  private func transcriptSuffix() -> String {
+    let idx = transcript.index(transcript.startIndex, offsetBy: min(consideredStart, transcript.count))
+    return String(transcript[idx...])
+  }
+
+  private func jsonString(_ s: String) -> String {
+    (try? String(data: JSONSerialization.data(withJSONObject: [s]), encoding: .utf8).map { String($0.dropFirst().dropLast()) }) ?? "\"\""
+  }
+
+  private func cancelInFlightCheckpoint() {
+    guard !checkpointLocked else { return }
+    guard let staleId = inFlightCheckpointId else { return }
+    checkpointGen += 1
+    if let data = try? JSONSerialization.data(withJSONObject: ["type": "cancel_user_message", "id": staleId]),
+       let text = String(data: data, encoding: .utf8) {
+      bridgeTask?.send(.string(text)) { _ in }
+    }
+    pendingMainAgentCallbacks.removeValue(forKey: staleId)
+    inFlightCheckpointId = nil
+  }
+
+  private func dispatchCheckpoint(_ candidateText: String) {
+    guard !checkpointLocked else { return } // a reply is already committed and being spoken
+    guard !candidateText.isEmpty, candidateText != lastCheckpointedText else { return }
+    remoteLog("checkpoint dispatched: \"\(candidateText)\"")
+    lastCheckpointedText = candidateText
+    cancelInFlightCheckpoint() // supersede whatever's still awaiting a reply, if anything
+    checkpointGen += 1
+    let myGen = checkpointGen
+
+    if isIdle { enterActive() }
+    let id = UUID().uuidString
+    inFlightCheckpointId = id
+    pendingMainAgentCallbacks[id] = { [weak self] reply in self?.handleCheckpointReply(myGen: myGen, userText: candidateText, msg: reply) }
+    let msg: [String: Any] = ["type": "user_message", "id": id, "text": candidateText, "history": history, "directednessCheckNeeded": false]
+    if let data = try? JSONSerialization.data(withJSONObject: msg), let text = String(data: data, encoding: .utf8) {
+      bridgeTask?.send(.string(text)) { _ in }
+    }
+  }
+
+  /// `myGen` is checked against the CURRENT checkpointGen — if a newer checkpoint has been
+  /// dispatched since, this reply is moot and gets silently discarded.
+  private func handleCheckpointReply(myGen: Int, userText: String, msg: [String: Any]) {
+    guard myGen == checkpointGen else {
+      remoteLog("checkpoint superseded — you kept talking, discarding this reply")
+      return
+    }
+    inFlightCheckpointId = nil
+
+    if (msg["type"] as? String) == "main_reply_error" {
+      let err = msg["error"] as? String ?? "something went wrong"
+      consideredStart = transcript.count
+      checkpointLocked = true
+      speak("Something went wrong: \(err)") { [weak self] in self?.finishTurn() }
+      return
+    }
+
+    let replyText = msg["reply"] as? String ?? ""
+    if replyText.trimmingCharacters(in: .whitespacesAndNewlines) == Self.notForMe {
+      remoteLog("main agent judged this wasn't directed at it — staying silent, still listening")
+      consideredStart = transcript.count
+      pushTranscriptUi(active: true, text: "")
+      finishTurn()
+      return
+    }
+
+    consideredStart = transcript.count
+    if replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      history.append(["role": "user", "content": userText])
+      finishTurn()
+      return
+    }
+    checkpointLocked = true
+    pendingReplyShots = msg["shots"] as? [String: Any]
+    speak(replyText) { [weak self] in
+      guard let self else { return }
+      self.history.append(["role": "user", "content": userText])
+      self.history.append(["role": "assistant", "content": replyText])
+      self.finishTurn()
+    }
+  }
+
+  /// A background task's own question/result, arriving with nothing said to prompt it.
+  private func handleProactivePush(_ msg: [String: Any]) {
+    if (msg["type"] as? String) == "main_reply_error" {
+      let err = msg["error"] as? String ?? "something went wrong"
+      checkpointLocked = true
+      speak("Something went wrong: \(err)") { [weak self] in self?.finishTurn() }
+      return
+    }
+    let replyText = msg["reply"] as? String ?? ""
+    if replyText.trimmingCharacters(in: .whitespacesAndNewlines) == Self.notForMe { finishTurn(); return }
+    if replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { finishTurn(); return }
+    checkpointLocked = true
+    pendingReplyShots = msg["shots"] as? [String: Any]
+    speak(replyText) { [weak self] in
+      guard let self else { return }
+      self.history.append(["role": "assistant", "content": replyText])
+      self.finishTurn()
+    }
+  }
+
+  private func finishTurn() {
+    transcript = ""
+    consideredStart = 0
+    checkpointLocked = false
+    goIdleOrDeliverPending()
+  }
+
+  private func pushTranscriptUi(active: Bool, text: String) {
+    let payload: [String: Any] = ["active": active, "text": text]
+    if let data = try? JSONSerialization.data(withJSONObject: payload), let json = String(data: data, encoding: .utf8) {
+      _ = BroBackgroundPlugin.forwardRaw(event: "transcript", jsonText: json)
+    }
+  }
+
+  private func goIdleOrDeliverPending() {
+    if let next = pendingProactive {
+      pendingProactive = nil
+      remoteLog("turn ended — delivering held proactive push")
+      enterActive()
+      handleProactivePush(next)
+      return
+    }
+    pushTranscriptUi(active: false, text: "")
+    enterIdle()
+  }
+
+  // MARK: - JS entry points (BroBackgroundPlugin)
 
   private func sendReply(id: String, payload: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "payload": payload]),
@@ -212,91 +451,42 @@ final class BroBackgroundService: NSObject {
     bridgeTask?.send(.string(text)) { _ in }
   }
 
-  /// Called by BroBackgroundPlugin when JS resolves a wallet-type request it rendered itself.
   func replyFromPlugin(id: String, payload: [String: Any]) {
     sendReply(id: id, payload: payload)
   }
 
-  private func handleBridgeMessage(_ text: String) {
-    guard let data = text.data(using: .utf8),
-          let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+  /// Chat-bar entry point — a typed message is really just another way of producing a
+  /// candidateText for dispatchCheckpoint. Posted onto the main queue, same reasoning as Android's
+  /// own Handler(mainLooper).post: dispatchCheckpoint's mutable state has no locking of its own.
+  func sendUserMessageFromJs(_ text: String) {
+    DispatchQueue.main.async { [weak self] in self?.dispatchCheckpoint(text) }
+  }
 
-    guard let id = msg["id"] as? String else {
-      let type = msg["type"] as? String
-      NSLog("[BroBackground] bridge message: type=\(type ?? "?") (no id)")
-      if type == "task_done" || type == "task_error" {
-        BroBackgroundPlugin.forwardRaw(event: "taskFinished", jsonText: text)
-        // result can occasionally be a non-string shape (agent.js's stop_task tool returns an
-        // object) — same as app.js's own display path, fall back to something generic rather
-        // than speaking nothing. Spoken before stop() (see pendingFinalSpeech above) so the
-        // audio session doesn't get torn down mid-utterance.
-        let spokenText = (msg["result"] as? String) ?? (msg["error"] as? String) ?? "Done."
-        pendingFinalSpeech = true
-        speak(spokenText) { [weak self] in
-          self?.pendingFinalSpeech = false
-          self?.stop()
-        }
-      }
-      return
-    }
-
-    let type = msg["type"] as? String ?? ""
-    let payload = msg["payload"] as? [String: Any] ?? [:]
-    NSLog("[BroBackground] bridge message: type=\(type) id=\(id)")
-
-    switch type {
-    case "ask_questions": handleAskQuestions(id: id, payload: payload)
-    case "confirm_action": handleConfirmAction(id: id, payload: payload)
-    default: handleWalletMessage(id: id, type: type, payload: payload) // wallet_*, unlock_phone
+  func sendTypingFromJs() {
+    if let data = try? JSONSerialization.data(withJSONObject: ["type": "typing"]), let text = String(data: data, encoding: .utf8) {
+      bridgeTask?.send(.string(text)) { _ in }
     }
   }
 
-  // MARK: - Voice loop: ask_user / request_confirmation
-
-  private func handleAskQuestions(id: String, payload: [String: Any]) {
-    let questions = (payload["questions"] as? [String]) ?? []
-    let spoken = questions.joined(separator: ". ")
-    speakThenListen(spoken.isEmpty ? "I have a question for you." : spoken) { transcript in
-      // Simplification: a hands-free reply is one utterance. If the agent batched multiple
-      // questions in one call (rare — see agent.js's system prompt, it asks one at a time in
-      // practice) the same transcript is used for every slot rather than trying to split it.
-      let answers = questions.isEmpty ? [transcript] : Array(repeating: transcript, count: questions.count)
-      self.sendReply(id: id, payload: ["answers": answers])
-    }
-  }
-
-  private func handleConfirmAction(id: String, payload: [String: Any]) {
-    let summary = (payload["summary"] as? String) ?? ""
-    speakThenListen("\(summary). Say yes or no.") { transcript in
-      let normalized = transcript.lowercased()
-      let yes = normalized.range(of: #"\b(yes|yeah|yep|sure|confirm|go ahead|do it|okay)\b"#, options: .regularExpression) != nil
-      let no = normalized.range(of: #"\b(no|nope|cancel|don't|stop)\b"#, options: .regularExpression) != nil
-      self.sendReply(id: id, payload: ["value": yes && !no])
+  func stopThreadFromJs(_ taskId: String) {
+    if let data = try? JSONSerialization.data(withJSONObject: ["type": "stop_thread", "taskId": taskId]), let text = String(data: data, encoding: .utf8) {
+      bridgeTask?.send(.string(text)) { _ in }
     }
   }
 
   // MARK: - Wallet handoff: always needs the real app
 
-  // No longer speaks unconditionally — confirmed directly as a real, live bug, by request (same
-  // one hit on Android — see BroBackgroundService.kt's own comment): this fired on every wallet
-  // message regardless of whether the app was even open, so when it was (the normal case), the
-  // user heard two separate voice lines land within milliseconds of each other — the main
-  // agent's own spoken reply and this hardcoded prompt, talking over each other. The main agent
-  // already says something natural about it in the same turn it releases a wallet request (see
-  // unlock_wallet's own description in agent.js) — nothing left for this to add there. Only
-  // genuinely useful when the app isn't open to receive the delivered message at all, which
-  // `delivered` already distinguishes — so `speak` moved into that branch.
   private func handleWalletMessage(id: String, type: String, payload: [String: Any]) {
+    // wallet_save_card is the one wallet_* message that's genuinely silent — CardVaultPlugin's
+    // addCard needs no biometric/UI at all, it's just persisting a card that already, definitely
+    // worked a moment ago. Best effort only, no cache-and-notify fallback.
+    if type == "wallet_save_card" {
+      _ = BroBackgroundPlugin.forwardBridgeMessage(id: id, type: type, payload: payload)
+      return
+    }
     let prompt = walletPrompt(for: type)
     let delivered = BroBackgroundPlugin.forwardBridgeMessage(id: id, type: type, payload: payload)
-    if delivered {
-      NSLog("[BroBackground] wallet message (\(type)) delivered live to foregrounded app")
-    } else {
-      // No JS listener attached (app not open) — cache it so app.js's consumePendingRequest()
-      // picks it back up the moment the app opens, and let the notification (+ this fallback
-      // voice line, since there's no conversational reply to have already covered it) carry the
-      // rest.
-      NSLog("[BroBackground] wallet message (\(type)) — app not open, caching + notifying")
+    if !delivered {
       cachePendingRequest(id: id, type: type, payload: payload)
       speak(prompt)
       showNeedsAttentionNotification(prompt)
@@ -309,8 +499,6 @@ final class BroBackgroundService: NSObject {
       return "I need you to pick a card from your wallet. Open the Bro app."
     case "wallet_pick_login", "wallet_confirm_default_login", "wallet_collect_identity":
       return "I need you to pick your login in the app. Open Bro."
-    case "unlock_phone":
-      return "I need you to unlock your phone in the Bro app."
     default:
       return "I need you in the Bro app for a second."
     }
@@ -324,9 +512,6 @@ final class BroBackgroundService: NSObject {
     defaults.set(payloadText, forKey: Self.pendingPayloadKey)
   }
 
-  /// Reads back (and clears) a cached wallet request — called from BroBackgroundPlugin's
-  /// consumePendingRequest(), which works even if this service instance isn't the one that
-  /// originally cached it (UserDefaults persists across process restarts).
   static func consumePendingRequest() -> (id: String, type: String, payload: [String: Any])? {
     let defaults = UserDefaults.standard
     guard let id = defaults.string(forKey: pendingIdKey), let type = defaults.string(forKey: pendingTypeKey) else { return nil }
@@ -334,147 +519,112 @@ final class BroBackgroundService: NSObject {
     defaults.removeObject(forKey: pendingIdKey)
     defaults.removeObject(forKey: pendingTypeKey)
     defaults.removeObject(forKey: pendingPayloadKey)
-    let payload = (payloadText.data(using: .utf8)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    let payload = payloadText.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     return (id, type, payload)
   }
 
-  // MARK: - Speak (TTS) + listen (AVAudioEngine -> /stt)
+  // MARK: - Speak (TTS): Fish Audio streamed via AVPlayer, on-device fallback -------------------
 
-  /// `then` (if given) fires via the delegate once speech actually finishes, not immediately —
-  /// deactivating the audio session (e.g. in stop()) while an utterance is still mid-playback
-  /// would cut it off.
+  private let synthesizer = AVSpeechSynthesizer()
+  private var pendingSpeechCompletion: (() -> Void)?
+  private var ttsPlayer: AVPlayer?
+  private var ttsLoader: TtsStreamingLoader?
+  private var ttsEndObserver: NSObjectProtocol?
+  private var ttsFailObserver: NSObjectProtocol?
+  private var ttsStatusObservation: NSKeyValueObservation?
+
   private func speak(_ text: String, then completion: (() -> Void)? = nil) {
-    if let completion { pendingSpeechCompletion = completion }
+    let agentTextPayload: [String: Any] = pendingReplyShots.map { ["text": text, "shots": $0] } ?? ["text": text]
+    pendingReplyShots = nil
+    if let data = try? JSONSerialization.data(withJSONObject: agentTextPayload), let json = String(data: data, encoding: .utf8) {
+      _ = BroBackgroundPlugin.forwardRaw(event: "agentText", jsonText: json)
+    }
+
+    let foregrounded = BroBackgroundPlugin.isForegrounded()
+    let shouldSpeak = (!textMode || !foregrounded) && (handsOff || foregrounded)
+    guard shouldSpeak else { completion?(); return }
+
+    ttsMuted = true
+    fetchAndPlayFishTts(text) { [weak self] in
+      self?.ttsMuted = false
+      completion?()
+    }
+  }
+
+  /// POSTs to server.js's /tts (Fish Audio proxy) and plays the reply as bytes ARRIVE via
+  /// TtsStreamingLoader — see that file for why this needs a custom AVAssetResourceLoaderDelegate
+  /// at all (AVPlayer has no first-class "POST with a JSON body" concept).
+  private func fetchAndPlayFishTts(_ text: String, onDone: (() -> Void)?) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      guard let ttsURL = URL(string: "\(self.apiBase)/tts"),
+            var components = URLComponents(url: ttsURL, resolvingAgainstBaseURL: false) else {
+        self.speakSystemTts(text, onDone)
+        return
+      }
+      var req = URLRequest(url: ttsURL)
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try? JSONSerialization.data(withJSONObject: ["token": self.token, "text": text])
+
+      let loader = TtsStreamingLoader(request: req)
+      self.ttsLoader = loader
+      components.scheme = TtsStreamingLoader.scheme
+      guard let loaderURL = components.url else { self.speakSystemTts(text, onDone); return }
+      let asset = AVURLAsset(url: loaderURL)
+      asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "com.akshat.bro.tts-loader"))
+      let item = AVPlayerItem(asset: asset)
+      let player = AVPlayer(playerItem: item)
+      self.ttsPlayer = player
+
+      func cleanup() {
+        guard self.ttsPlayer === player else { return } // a newer utterance already replaced/cleaned this one up
+        self.assistantSpeaking = false
+        self.ttsPlayer = nil
+        self.ttsLoader?.invalidate()
+        self.ttsLoader = nil
+        if let o = self.ttsEndObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = self.ttsFailObserver { NotificationCenter.default.removeObserver(o) }
+        self.ttsEndObserver = nil
+        self.ttsFailObserver = nil
+        self.ttsStatusObservation = nil
+      }
+      func finish() { cleanup(); onDone?() }
+      func fallback() { cleanup(); self.speakSystemTts(text, onDone) }
+
+      self.ttsEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { _ in finish() }
+      self.ttsFailObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { _ in fallback() }
+      self.ttsStatusObservation = item.observe(\.status, options: [.new]) { item, _ in
+        if item.status == .failed {
+          self.remoteLog("AVPlayerItem failed: \(item.error?.localizedDescription ?? "?")")
+          fallback()
+        }
+      }
+
+      self.assistantSpeaking = true
+      player.play()
+    }
+  }
+
+  private func speakSystemTts(_ text: String, _ onDone: (() -> Void)?) {
+    pendingSpeechCompletion = onDone
+    assistantSpeaking = true
     synthesizer.speak(AVSpeechUtterance(string: text))
   }
 
-  private func speakThenListen(_ text: String, onResult: @escaping (String) -> Void) {
-    speak(text) { [weak self] in self?.startListening(onResult: onResult) }
-  }
+  // MARK: - Logging
 
-  private func startListening(onResult: @escaping (String) -> Void) {
-    let engine = AVAudioEngine()
-    audioEngine = engine
-    let inputNode = engine.inputNode
-    let inputFormat = inputNode.inputFormat(forBus: 0)
-    guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-          let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      onResult("")
-      return
-    }
-
-    let wsBase = apiBase.replacingOccurrences(of: "^http", with: "ws", options: .regularExpression)
-    guard let sttUrl = URL(string: "\(wsBase)/stt?token=\(token)&encoding=linear16&sample_rate=16000") else {
-      onResult("")
-      return
-    }
-    let task = urlSession.webSocketTask(with: sttUrl)
-    sttTask = task
-    task.resume()
-
-    var finalTranscript = ""
-    let finishLock = NSLock()
-    var finished = false
-
-    func stopAndReport() {
-      finishLock.lock()
-      if finished { finishLock.unlock(); return }
-      finished = true
-      finishLock.unlock()
-      engine.stop()
-      inputNode.removeTap(onBus: 0)
-      self.audioEngine = nil
-      task.cancel(with: .normalClosure, reason: nil)
-      self.sttTask = nil
-      DispatchQueue.main.async { onResult(finalTranscript) }
-    }
-
-    func receiveLoop() {
-      task.receive { result in
-        switch result {
-        case .success(let message):
-          if case .string(let text) = message,
-             let data = text.data(using: .utf8),
-             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-             let channel = json["channel"] as? [String: Any],
-             let alternatives = channel["alternatives"] as? [[String: Any]],
-             let transcript = alternatives.first?["transcript"] as? String {
-            let isFinal = json["is_final"] as? Bool ?? false
-            let speechFinal = json["speech_final"] as? Bool ?? false
-            if isFinal && !transcript.isEmpty {
-              finalTranscript = finalTranscript.isEmpty ? transcript : "\(finalTranscript) \(transcript)"
-            }
-            if speechFinal { stopAndReport(); return }
-          }
-          receiveLoop()
-        case .failure:
-          stopAndReport()
-        }
-      }
-    }
-    receiveLoop()
-
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
-      let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-      let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
-      guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-      var convError: NSError?
-      // Same fix as WakeWordDetector's tap converter: without this guard, AVAudioConverter can
-      // pull this block more than once per convert() call and get the identical buffer back
-      // each time, duplicating audio into the output instead of erroring or stopping cleanly.
-      var suppliedBuffer = false
-      converter.convert(to: converted, error: &convError) { _, outStatus in
-        if suppliedBuffer {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        suppliedBuffer = true
-        outStatus.pointee = .haveData
-        return buffer
-      }
-      guard convError == nil, let channelData = converted.int16ChannelData else { return }
-      let frameLength = Int(converted.frameLength)
-      let data = Data(bytes: channelData[0], count: frameLength * MemoryLayout<Int16>.size)
-      task.send(.data(data)) { _ in }
-    }
-
-    // Starting right after speak() finishes routinely fails with AUIOClient_StartIO error 'what'
-    // (2003329396) — confirmed directly on-device, including on a first attempt with a totally
-    // fresh engine (so not just an orphaned-resource issue — see WakeWordDetector.start()'s own
-    // fix for that separate case). engine.reset() clears any stale internal node/format state
-    // left over from the session's last configuration before asking it to claim the hardware
-    // again; retrying with backoff on the SAME already-set-up engine/tap/websocket (rather than
-    // tearing down and redoing that setup) covers the rest. Only truly gives up — reporting an
-    // empty transcript via stopAndReport() — after exhausting every delay below.
-    func attemptStart(remainingDelays: [TimeInterval]) {
-      engine.reset()
-      do {
-        try engine.start()
-      } catch {
-        NSLog("[BroBackground] failed to start audio engine: \(error)")
-        guard let delay = remainingDelays.first else {
-          stopAndReport()
-          return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-          attemptStart(remainingDelays: Array(remainingDelays.dropFirst()))
-        }
-        return
-      }
-      // Safety net — never listen forever if endpointing never fires (e.g. total silence). Must
-      // clear server.js's 10s endpointing wait with real room left for actual speech before it,
-      // not just barely exceed the pause itself. Only armed once the engine is actually running.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 30) { stopAndReport() }
-    }
-    attemptStart(remainingDelays: [0.5, 1.0, 2.0])
-  }
-
-  private func stopListening() {
-    audioEngine?.stop()
-    audioEngine?.inputNode.removeTap(onBus: 0)
-    audioEngine = nil
-    sttTask?.cancel(with: .normalClosure, reason: nil)
-    sttTask = nil
+  /// Native-side counterpart of ui/text/app.js's own remoteLog — POSTs to server.js's /log so this
+  /// service's events land in diag.log too, not just Xcode's console.
+  func remoteLog(_ message: String, _ error: Error? = nil) {
+    if let error { NSLog("[BroBackground] \(message) — \(error)") } else { NSLog("[BroBackground] \(message)") }
+    guard !apiBase.isEmpty, let url = URL(string: "\(apiBase)/log") else { return }
+    let full = error != nil ? "\(message) — \(error!)" : message
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["message": "[native] \(full)"])
+    urlSession.dataTask(with: req).resume()
   }
 
   // MARK: - Notifications
@@ -491,12 +641,14 @@ final class BroBackgroundService: NSObject {
 
 extension BroBackgroundService: AVSpeechSynthesizerDelegate {
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    assistantSpeaking = false
     let completion = pendingSpeechCompletion
     pendingSpeechCompletion = nil
     completion?()
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    assistantSpeaking = false
     let completion = pendingSpeechCompletion
     pendingSpeechCompletion = nil
     completion?()

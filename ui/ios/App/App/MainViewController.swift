@@ -18,5 +18,6 @@ class MainViewController: CAPBridgeViewController {
   override func capacitorDidLoad() {
     bridge?.registerPluginInstance(BroBackgroundPlugin())
     bridge?.registerPluginInstance(WakeWordPlugin())
+    bridge?.registerPluginInstance(CardVaultPlugin())
   }
 }

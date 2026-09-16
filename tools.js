@@ -8,6 +8,7 @@ import { workspaceDir, workspaceTmpDir, registerFile, getFilePath, guessMime } f
 import { siteMemoryForUrl } from "./memory.js";
 import { browserView } from "./bridge.js";
 import { saveShot, clearShots } from "./media.js";
+import { resolveBrowserForUser } from "./browserAssignments.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -377,6 +378,14 @@ async function resolvePage(taskId, userId) {
   //
   // The local path is inherently single-user (this machine's own Chrome/profile), so userId isn't
   // used there — it only matters for picking which cloud profile to attach to.
+  //
+  // remoteCdp resolves to THIS user's own dedicated cloud-browser box (browserAssignments.js) if
+  // one was assigned to them at login, else falls back to the one shared REMOTE_CDP_URL/TOKEN
+  // every other user attaches to — see that file's own header for why (and how) a specific person
+  // gets carved out of the "single container = single browser" tradeoff below without needing a
+  // second backend deployment.
+  const remoteCdp = resolveBrowserForUser(userId) ??
+    (process.env.REMOTE_CDP_URL ? { url: process.env.REMOTE_CDP_URL, token: process.env.REMOTE_CDP_TOKEN } : null);
   let context;
   if (process.env.LOCAL_CDP_URL) {
     // connectOverCDP attaches to an already-running browser rather than launching a new one, so
@@ -385,19 +394,21 @@ async function resolvePage(taskId, userId) {
     const browser = await chromium.connectOverCDP(process.env.LOCAL_CDP_URL);
     context = browser.contexts()[0];
     cleanups.set(taskId, async () => { await browser.close().catch(() => {}); });
-  } else if (process.env.REMOTE_CDP_URL) {
+  } else if (remoteCdp) {
     // Our own cloud-browser box (see cloud-browser/): one long-lived headful Chrome in a
     // container, its DevTools port fronted by a token-checked proxy, profile dir on a persistent
     // volume so cookies/localStorage/IndexedDB survive restarts — the self-hosted equivalent of
     // the Browser Use Cloud profile below. Same attach-only shape as LOCAL_CDP_URL: connect,
-    // reuse the one persistent context, open a fresh tab. REMOTE_CDP_TOKEN rides in the
-    // Authorization header (Playwright sends it on both the /json/version probe and the websocket
-    // upgrade) rather than the URL, so it can't land in a log line the way a query param would.
+    // reuse the one persistent context, open a fresh tab. The token rides in the Authorization
+    // header (Playwright sends it on both the /json/version probe and the websocket upgrade)
+    // rather than the URL, so it can't land in a log line the way a query param would.
     // Single container = single browser = single context: concurrent tasks share it as separate
-    // tabs, not isolated sessions — fine for one user iterating, not a multi-tenant story.
-    const browser = await chromium.connectOverCDP(process.env.REMOTE_CDP_URL, {
-      headers: process.env.REMOTE_CDP_TOKEN
-        ? { Authorization: `Bearer ${process.env.REMOTE_CDP_TOKEN}` }
+    // tabs, not isolated sessions — fine for one user iterating, not a multi-tenant story, which
+    // is exactly what remoteCdp's per-user resolution above exists to carve a specific person out
+    // of, rather than everyone landing in the same shared container.
+    const browser = await chromium.connectOverCDP(remoteCdp.url, {
+      headers: remoteCdp.token
+        ? { Authorization: `Bearer ${remoteCdp.token}` }
         : undefined,
     });
     context = browser.contexts()[0];
@@ -456,22 +467,22 @@ async function resolvePage(taskId, userId) {
   // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
   // tab). Browser Use Cloud sessions start from a single blank page already, so pages()[0] there
   // is unambiguous and left as-is.
-  const page = (process.env.LOCAL_CDP_URL || process.env.REMOTE_CDP_URL)
+  const page = (process.env.LOCAL_CDP_URL || remoteCdp)
     ? await context.newPage()
     : context.pages()[0] ?? (await context.newPage());
   trackPage(taskId, userId, page);
 
-  // REMOTE_CDP_URL has no hosted liveUrl the way Browser Use Cloud does — cloud-browser's own
-  // proxy serves one instead. Its /view/<targetId> page opens a CDP screencast over a second
-  // websocket and redraws each JPEG frame, so it can be embedded exactly like Browser Use's
-  // liveUrl (see the existing browser-card iframe in ui/text/app.js — unchanged). LOCAL_CDP_URL
-  // is left out on purpose: that's a visible Chrome on the dev machine, nothing to stream.
-  if (process.env.REMOTE_CDP_URL) {
+  // remoteCdp has no hosted liveUrl the way Browser Use Cloud does — cloud-browser's own proxy
+  // serves one instead. Its /view/<targetId> page opens a CDP screencast over a second websocket
+  // and redraws each JPEG frame, so it can be embedded exactly like Browser Use's liveUrl (see the
+  // existing browser-card iframe in ui/text/app.js — unchanged). LOCAL_CDP_URL is left out on
+  // purpose: that's a visible Chrome on the dev machine, nothing to stream.
+  if (remoteCdp) {
     try {
       const cdp = await context.newCDPSession(page);
       const { targetInfo } = await cdp.send("Target.getTargetInfo");
-      const liveUrl = `${process.env.REMOTE_CDP_URL.replace(/\/+$/, "")}/view/${targetInfo.targetId}` +
-        (process.env.REMOTE_CDP_TOKEN ? `?token=${encodeURIComponent(process.env.REMOTE_CDP_TOKEN)}` : "");
+      const liveUrl = `${remoteCdp.url.replace(/\/+$/, "")}/view/${targetInfo.targetId}` +
+        (remoteCdp.token ? `?token=${encodeURIComponent(remoteCdp.token)}` : "");
       taskOwner.set(taskId, userId);
       liveViewUrls.set(taskId, liveUrl);
       browserView(userId, taskId, "open", { liveUrl });

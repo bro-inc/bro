@@ -42,6 +42,7 @@ import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDn
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { formatThreadLine } from "./thread-log-format.js";
 import { getShotById, saveShot } from "./media.js";
 
@@ -183,6 +184,7 @@ httpServer.on("request", (req, res) => {
       .then(async ({ idToken }) => {
         if (!idToken) throw new Error("Missing idToken");
         const { userId, email, name } = await verifyGoogleIdToken(idToken);
+        rememberAssignmentIfAny(userId, email); // no-op unless this email has a dedicated cloud-browser box — see browserAssignments.js
         const sessionToken = createSessionToken(userId);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ sessionToken, userId, email, name }));

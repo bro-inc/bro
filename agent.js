@@ -623,22 +623,40 @@ const llm = new OpenAI({
 // 15s timeout + one retry, added after a task sat stuck in total silence for 6+ minutes with no
 // error, no log line, nothing. Removed again — by request — after that same timeout killed a
 // genuinely-still-working task (fighting a broken Python env + a big pip-install/PDF-parse tool
-// result, not actually hung) out from under itself. The real lesson: we never confirmed the
-// original silent-hang was actually an unbounded LLM call in the first place — that was a guess,
-// not a diagnosis — and neither the task loop nor the voice/main-agent loop has shown a real
-// unbounded hang since. A speculative fix for an unconfirmed cause isn't worth false-killing real,
-// slow-but-progressing work. If a genuine hang shows up again, diagnose that specific instance
-// first (this file's own logging — task_llm_call_attempt, main_agent_llm_call_attempt — makes a
-// real one easy to spot now) rather than reintroducing a blanket timeout on a guess.
+// result, not actually hung) out from under itself: 15s is well within how long a real, still-
+// progressing completion can legitimately take, so that bound was false-killing live work, not
+// just catching hangs.
+//
+// LLM_CALL_TIMEOUT_MS below reinstates a bound, but a much wider one and NO retry — reinstated
+// after a genuine, confirmed (not guessed) hang: a task's turn produced a real "target closed"
+// tool-call error, then never logged another task_llm_call_attempt again, ever — the exact class
+// the removal comment above asked for before trying this again. 100s clears any observed
+// legitimately-slow completion here by a wide margin (the old false-kill happened at 15s), so this
+// should never touch real, still-progressing work — only a call that's truly never coming back.
+// No retry, on purpose: retrying a request that just timed out against a provider having a real
+// problem likely just hangs again, doubling the stuck time before anything downstream ever finds
+// out. Letting it throw is what actually fixes the reported symptom — runTask's own try/finally
+// (see there) turns that throw into a clean, logged thread_exited and a closed browser instead of
+// the task silently freezing forever with nothing marking it as dead. maxRetries: 0 makes that
+// real — the SDK's own default (2, applied per request unless overridden) would otherwise retry a
+// timed-out call automatically, each attempt getting its own fresh LLM_CALL_TIMEOUT_MS window, so
+// the actual worst case before anything throws could run to 3x this bound with nothing to show
+// for it in the meantime — not the hard ceiling this is supposed to be.
+//
+// This ONLY bounds the model call itself, not anything a tool call does — exec_js/navigate/shell/
+// etc. each already have their own separate, appropriate timeouts and are untouched by this.
+//
 // `logger`/`label` still let the caller route each call's timing into the right log stream
-// (diag.log vs tasks.log) with the right tag — that visibility stays, only the timeout/retry
-// wrapping is gone. `signal` is unrelated to any of this — a real, deliberate external
-// cancellation (e.g. mainAgentTurn's own call superseded by new speech), passed straight through.
+// (diag.log vs tasks.log) with the right tag. `signal` is unrelated to any of this — a real,
+// deliberate external cancellation (e.g. mainAgentTurn's own call superseded by new speech),
+// passed straight through; the SDK races it against LLM_CALL_TIMEOUT_MS internally, whichever
+// fires first wins.
+const LLM_CALL_TIMEOUT_MS = 100_000;
 async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
   const startedAt = Date.now();
   const res = await llm.chat.completions.create(
     { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
-    { signal },
+    { signal, timeout: LLM_CALL_TIMEOUT_MS, maxRetries: 0 },
   );
   logger?.(`${label}_attempt`, { attempt: 1, ms: Date.now() - startedAt });
   return res;

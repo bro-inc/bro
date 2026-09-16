@@ -6,6 +6,7 @@ import { listFiles } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue } from "./heartbeats.js";
+import { loadHistory, saveHistory, deleteHistory } from "./conversationHistoryStore.js";
 import {
   readGlobalMemory,
   readSiteMemory,
@@ -920,6 +921,7 @@ const mainAgentHistory = new Map(); // userId -> [ {role, content, tool_calls?},
 // this only forgets what was SAID, not what's still IN PROGRESS.
 export function clearMainAgentHistory(userId) {
   mainAgentHistory.delete(userId);
+  deleteHistory(userId);
 }
 
 // Keeps mainAgentHistory bounded without ever leaving a `role: "tool"` message whose matching
@@ -1827,12 +1829,17 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     );
   }
 
-  // mainAgentHistory (see its own comment) is the real source of truth — the `history` param
-  // (the client's plain-text log) is only a one-time seed when this map has genuinely nothing yet
-  // for this userId (fresh process, before this user's first turn since the last restart).
-  const priorMessages = mainAgentHistory.has(userId)
-    ? mainAgentHistory.get(userId)
-    : (Array.isArray(history) ? history : []);
+  // mainAgentHistory (see its own comment) is the real source of truth. On a genuine cache miss
+  // (fresh process, before this user's first turn since the last restart) it's rehydrated from
+  // disk (conversationHistoryStore.js) first — real prior turns, tool_calls and all — and only
+  // falls back to the client's plain-text `history` param as a last resort, for a user who's
+  // never had a turn persisted at all. Either way the result is cached back into the map so this
+  // disk read only ever happens once per user per process lifetime.
+  let priorMessages = mainAgentHistory.get(userId);
+  if (!priorMessages) {
+    priorMessages = loadHistory(userId) ?? (Array.isArray(history) ? history : []);
+    mainAgentHistory.set(userId, priorMessages);
+  }
 
   const messages = [
     { role: "system", content: systemLines.join("\n\n") },
@@ -2046,7 +2053,9 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // expected to correctly read it back later as a background task's own update, not something the
   // user said — the same kind of distinction it already has to make for other injected content
   // (e.g. runTask's own "(the user just said, mid-task): ..." lines).
-  mainAgentHistory.set(userId, trimMainAgentHistory(userId, messages.slice(1)));
+  const newHistory = trimMainAgentHistory(userId, messages.slice(1));
+  mainAgentHistory.set(userId, newHistory);
+  saveHistory(userId, newHistory);
 
   // Fire-and-forget, not awaited — this turn's own reply above is already final and goes out
   // regardless. See checkMissedToolCall's own comment for what this catches and why it replaced

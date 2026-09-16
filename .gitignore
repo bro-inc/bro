@@ -12,6 +12,7 @@ data/browser-use/
 data/phone-keystore/
 data/files/
 data/heartbeats/
+data/main-agent-history/
 data/local-storage-state.json
 server.out
 thread-logs/

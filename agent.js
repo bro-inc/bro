@@ -713,6 +713,14 @@ export async function plainChat(history, message, signal, pendingQuestion) {
 // internal state; exporting them doesn't change how they're used here.
 export const runningTasks = new Map(); // userId -> Map(taskId -> { prompt, startedAt }) — bookkeeping only, nothing currently reads it back; kept for future "what's still running" queries
 
+// Threads never end themselves — they park (see spawnTask's own comment) until kill_thread, so
+// left unchecked they only accumulate: each one is a real live browser tab, and the main agent has
+// no natural pressure to ever clean one up. This is the scrappy cap on that: run_thread refuses
+// past MAX_RUNNING_THREADS (see the run_thread dispatch, below) rather than spawning a 7th, and
+// hands the model the running list back so it decides — kill one that's actually done, ask the
+// user, or just wait — instead of quietly piling up browser sessions forever.
+const MAX_RUNNING_THREADS = 6;
+
 function trackTask(userId, taskId, prompt) {
   if (!runningTasks.has(userId)) runningTasks.set(userId, new Map());
   runningTasks.get(userId).set(taskId, { prompt, startedAt: Date.now() });
@@ -1386,7 +1394,10 @@ const MAIN_AGENT_TOOLS = [
     function: {
       name: "run_thread",
       description:
-        "Creates a thread.",
+        `Creates a thread. Capped at ${MAX_RUNNING_THREADS} running at once (threads never end themselves — only ` +
+        "kill_thread does, so they pile up if you let them). Past the cap this returns status \"at_capacity\" " +
+        "instead of starting anything, with the current running list — kill one that's actually done or no " +
+        "longer useful, ask the user which to drop, or just hold off, then decide from there.",
       parameters: {
         type: "object",
         properties: {
@@ -1925,10 +1936,21 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         result = { status: "ok" };
       } else {
         // run_thread
-        const taskId = randomUUID();
-        taskIds.push(taskId);
-        spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
-        result = { status: "started", thread_id: taskId };
+        const runningNow = [...(runningTasks.get(userId)?.entries() ?? [])];
+        if (runningNow.length >= MAX_RUNNING_THREADS) {
+          result = {
+            status: "at_capacity",
+            reason: `Already at the max of ${MAX_RUNNING_THREADS} running threads — didn't start this one. ` +
+              `Decide what to do: kill_thread one that's actually done or no longer useful, ask the user which ` +
+              `to drop (or whether this new thing can wait), or just hold off for now.`,
+            running: runningNow.map(([id, t]) => ({ thread_id: id, prompt: t.prompt })),
+          };
+        } else {
+          const taskId = randomUUID();
+          taskIds.push(taskId);
+          spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
+          result = { status: "started", thread_id: taskId };
+        }
       }
       toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
       messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });

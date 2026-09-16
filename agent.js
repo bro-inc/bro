@@ -771,12 +771,13 @@ function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
 }
 
 // A thread's loop parks (no LLM call, no nudge) once it's said its piece and isn't blocked on
-// anything — see runTask's bare-reply / no_reply handling. It stays parked, browser tab and full
-// context intact, indefinitely, until something real happens: a message arrives from the main
-// agent (sendToTaskInbox, i.e. tell_thread) or the thread is killed (killThread). This replaced
-// the old "bare reply gets nudged 'don't go quiet'" loop, which forced the model to manufacture
-// something-to-say every turn and burned threads to MAX_TURNS. Only ever one waiter per taskId —
-// a thread has exactly one loop.
+// anything — see runTask's bare-reply / no_reply handling. Its full context stays intact
+// indefinitely — only the browser tab has a lifespan while parked (see PARK_IDLE_TIMEOUT_MS in
+// runTask) — until something real happens: a message arrives from the main agent
+// (sendToTaskInbox, i.e. tell_thread), the thread is killed (killThread), or its own idle timer
+// fires. This replaced the old "bare reply gets nudged 'don't go quiet'" loop, which forced the
+// model to manufacture something-to-say every turn and burned threads to MAX_TURNS. Only ever
+// one waiter per taskId — a thread has exactly one loop.
 const taskWaiters = new Map();
 function waitForTaskWake(taskId) {
   return new Promise((resolve) => { taskWaiters.set(taskId, resolve); });
@@ -784,6 +785,24 @@ function waitForTaskWake(taskId) {
 function wakeTask(taskId) {
   const r = taskWaiters.get(taskId);
   if (r) { taskWaiters.delete(taskId); r(); }
+}
+// Same as waitForTaskWake, but also resolves on its own after `ms` of nobody calling wakeTask —
+// resolves to "timeout" so parkAndWait (runTask) can tell the difference from a real wake and
+// close the idle browser tab instead of just leaving it billing for nothing. The timeout firing
+// IS this waiter's resolution, same as a real wakeTask call would be — either way exactly one of
+// them fires and the taskWaiters entry is gone afterward, so a genuine wakeTask arriving a beat
+// after the timeout just finds nothing there (harmless) rather than double-resolving.
+function waitForTaskWakeOrIdleTimeout(taskId, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      taskWaiters.delete(taskId);
+      resolve("timeout");
+    }, ms);
+    taskWaiters.set(taskId, () => {
+      clearTimeout(timer);
+      resolve("woken");
+    });
+  });
 }
 
 // Flagged by killThread; checked at the top of runTask's loop and used to break a parked wait.
@@ -3192,6 +3211,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   ];
 
   const MAX_TURNS = 200;
+  // A browser tab (real container RAM, or a billed cloud session) sitting open for a thread
+  // nobody's actively driving is pure waste — confirmed directly via a live benchmark (see
+  // cloud-browser RAM investigation) that a loaded tab costs real, non-trivial memory just by
+  // existing. Used both for a fully parked thread (parkAndWait, below) and for a thread stuck on
+  // a BLOCKING_TOOLS wait (a human hasn't answered ask_user/ask_user_login/load_saved_card yet) —
+  // either way the THREAD stays alive exactly as before, same messages, same turn count, same
+  // everything except the tab.
+  const PARK_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
   let turn = 0;
   // Set the moment this run has a real, final answer — kill_task from whoever's above it, or MAX_TURNS/a
   // thrown error. Single-task-flow, no pause/registry/continuation machinery (that whole layer —
@@ -3209,13 +3236,28 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   let notifiedWorking = false;
   let lastUrl = null; // last URL navigate landed on — handed to the post-run memory pass
 
-  // Park this thread's loop until the main agent sends it something or ends it. If it has a
-  // watchable cloud browser, flip its phone card to "paused" going in and back to "running" on
-  // wake (unless the wake was a kill — the finally then pushes "closed").
+  // Park this thread's loop until the main agent sends it something, it's killed, or it's been
+  // idle long enough to release its browser tab. If it has a watchable cloud browser, flip its
+  // phone card to "paused" going in and back to "running" on a real wake (unless the wake was a
+  // kill — the finally then pushes "closed"). On an idle timeout there's no tab left to flip back
+  // to "running" — instead the thread gets a plain nudge in its own transcript (last URL + "still
+  // need to do something here?") on its next turn, the same way a person leaning back in mid-task
+  // would get a heads-up rather than just finding the work silently undone. If it really is done,
+  // it says so and parks again — no browser cost either way until it actually decides to act.
   const parkAndWait = async () => {
     taskLog(taskId, "parked", {});
     if (hasLiveBrowser(taskId)) browserView(userId, taskId, "paused");
-    await waitForTaskWake(taskId);
+    const outcome = await waitForTaskWakeOrIdleTimeout(taskId, PARK_IDLE_TIMEOUT_MS);
+    if (outcome === "timeout" && !killedTasks.has(taskId)) {
+      taskLog(taskId, "idle_timeout_closed_browser", { lastUrl });
+      await closePage(taskId).catch(() => {});
+      messages.push({
+        role: "user",
+        content: `(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
+          (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
+          ` If you still have something to finish there (submitting a form, completing a checkout), reopen it and pick up where you left off. If there's genuinely nothing left to do, just park again (no_reply).`,
+      });
+    }
     if (hasLiveBrowser(taskId) && !killedTasks.has(taskId)) browserView(userId, taskId, "running");
   };
 
@@ -3328,11 +3370,34 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         }
         let result;
         const toolStartedAt = Date.now();
+        // A BLOCKING_TOOLS wait can sit for however long a human takes to look at their phone —
+        // same idle-browser cost as a fully parked thread (see PARK_IDLE_TIMEOUT_MS above), except
+        // here the wait itself must NOT resolve early (that would fabricate an answer nobody gave).
+        // So: a side-effect-only timer that just closes the tab at the same 15-minute mark, and a
+        // flag consulted once the real answer eventually comes in, so the model finds out its tab
+        // is gone at the same moment it gets the reply — not by trying to act on the answer and
+        // hitting a dead page. Cleared the instant dispatch resolves either way; a fast answer
+        // never triggers it.
+        let idleClosedBrowser = false;
+        const idleCloseTimer = BLOCKING_TOOLS.has(call.function.name)
+          ? setTimeout(() => {
+              idleClosedBrowser = true;
+              taskLog(taskId, "idle_timeout_closed_browser_while_blocked", { name: call.function.name, lastUrl });
+              closePage(taskId).catch(() => {});
+            }, PARK_IDLE_TIMEOUT_MS)
+          : null;
         try {
           const args = JSON.parse(call.function.arguments);
           result = await dispatch(taskId, userId, call.function.name, args);
         } catch (e) {
           result = { error: String(e.message ?? e) };
+        } finally {
+          if (idleCloseTimer) clearTimeout(idleCloseTimer);
+        }
+        if (idleClosedBrowser && result && typeof result === "object") {
+          result.note = `Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes of waiting for this reply, to free resources — nothing about your progress or context is lost.` +
+            (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
+            ` Reopen it before acting on this answer if you still need the page (e.g. to finish submitting something).`;
         }
         benchRecordTool(call.function.name, Date.now() - toolStartedAt);
 

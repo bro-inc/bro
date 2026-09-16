@@ -207,6 +207,48 @@ function redactCardValues(taskId, text) {
 // keeps hitting the original, now-stale page, and the popup (where the actual login UI lives)
 // is invisible to the model — confirmed directly: a live Google sign-in click opened a new
 // window, and every following snapshot/click kept silently targeting the empty original tab.
+// Ad/tracker sync-pixel domains confirmed live on real commercial sites (Fandango, Etsy,
+// Indeed) during a RAM benchmark: each one loads as its own cross-origin iframe, and Chrome's
+// default site-per-process isolation gives every single one a dedicated renderer process —
+// a plain e-commerce/ticketing page can easily carry a dozen of these, each costing real
+// resident memory for content the agent never looks at or needs. Aborting the request before
+// the network layer even opens a connection means that iframe's renderer never gets a document
+// to render, so (combined with site-isolation being off for cross-origin iframes below) it
+// doesn't spin up as a separate process at all. Short, low-maintenance list of the categories
+// actually observed, not a full EasyList import — extend here if a new offender shows up in a
+// future benchmark rather than trying to be exhaustive up front.
+const AD_TRACKER_HOSTS = [
+  "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+  "criteo.com", "criteo.net",
+  "pubmatic.com",
+  "openx.net",
+  "adnxs.com",
+  "demdex.net",
+  "3lift.com",
+  "adsrvr.org",
+  "rubiconproject.com",
+  "casalemedia.com",
+  "amazon-adsystem.com",
+  "bidswitch.net",
+  "taboola.com",
+  "outbrain.com",
+];
+
+function blockAdsAndTrackers(page) {
+  page.route("**/*", (route) => {
+    let host;
+    try {
+      host = new URL(route.request().url()).hostname;
+    } catch {
+      return route.continue();
+    }
+    if (AD_TRACKER_HOSTS.some((d) => host === d || host.endsWith(`.${d}`))) {
+      return route.abort();
+    }
+    return route.continue();
+  }).catch(() => {}); // best-effort — a task's browsing still works if route registration fails
+}
+
 // `page.on("popup", ...)` is page-scoped (fires only for popups spawned FROM that specific
 // page's own actions), unlike a context-level "page" event, which matters specifically for
 // LOCAL_CDP_URL — that context is the user's real shared browser profile, and listening at
@@ -219,6 +261,7 @@ function redactCardValues(taskId, text) {
 // actually still alive and now signed in.
 function trackPage(taskId, userId, page, parent) {
   pages.set(taskId, page);
+  blockAdsAndTrackers(page);
   page.on("popup", (popup) => trackPage(taskId, userId, popup, page));
   // A "click Download" on a résumé / job-portal page fires a real browser download. Save it
   // straight into this user's file workspace under its suggested name (so `list_files` sees it
@@ -521,6 +564,14 @@ export async function closePage(taskId) {
   // real browser, which used to leave every task's (and every spawn_tabs child's) tab sitting
   // open forever. Harmless on the other paths: the launched-Chrome cleanup closes the whole
   // context/process anyway, and the cloud session gets stopped right after.
+  //
+  // Closing the literal last tab on cloud-browser's shared box makes its whole Chrome process
+  // quit — that USED to mean bricking the box (nothing relaunched it, every other task's next
+  // resolvePage just 502'd until someone restarted the container by hand). Now it's the intended
+  // behavior: cloud-browser's own proxy (see cloud-browser/proxy.mjs's ensureChrome) launches
+  // Chrome lazily on the next real request and relaunches it fresh if it's not there — so an idle
+  // box costs ~0, not Chrome's fixed ~400MB floor, and the next task to need it just pays a
+  // one-time few-hundred-ms cold start instead of the crash we used to leave behind.
   await page?.close().catch(() => {});
   // Each browser path registered its own teardown closure in resolvePage (the Browser Use Cloud
   // one stops the session before disconnecting; the launched-Chrome ones close the

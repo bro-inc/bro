@@ -116,20 +116,36 @@ function enterApp(token) {
 // justification (and its own, scarier permission prompt) this doesn't have; a person's timezone
 // essentially never changes mid-session, and if they do fly somewhere, the next app launch fixes it.
 async function syncTimezone() {
-  if (!Geolocation) return;
+  if (!Geolocation) { logToServer("[timezone] no Geolocation plugin present"); return; }
   try {
     const perm = await Geolocation.requestPermissions();
+    logToServer(`[timezone] permission result: ${JSON.stringify(perm)}`);
     const granted = perm?.location === "granted" || perm?.coarseLocation === "granted";
-    if (!granted) return;
+    if (!granted) { logToServer("[timezone] permission not granted, stopping"); return; }
     const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 15000 });
-    await fetch(`${API_BASE}/account/location`, {
+    logToServer(`[timezone] got position: ${pos.coords.latitude}, ${pos.coords.longitude}`);
+    const res = await fetch(`${API_BASE}/account/location`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: currentSessionToken, lat: pos.coords.latitude, lng: pos.coords.longitude }),
     });
+    logToServer(`[timezone] /account/location responded ${res.status}`);
   } catch (e) {
     console.error("[timezone] location fix failed", e);
+    logToServer(`[timezone] location fix failed: ${e?.message ?? e} ${JSON.stringify(e)}`);
   }
+}
+
+// TEMP DEBUG helper — same reasoning as the native BroBackgroundPlugin.log() on iOS: WKWebView/
+// WebView console.log doesn't reliably surface anywhere easy to read without the phone physically
+// plugged in and remote-debugged, so this posts straight to server.js's /log instead, landing in
+// diag.log next to every other server-side line. Fire-and-forget, never throws.
+function logToServer(message) {
+  fetch(`${API_BASE}/log`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message }),
+  }).catch(() => {});
 }
 
 async function completeLogin(sessionToken) {

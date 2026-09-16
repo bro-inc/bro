@@ -274,6 +274,7 @@ httpServer.on("request", (req, res) => {
     readJsonBody(req)
       .then(({ token, lat, lng }) => {
         const userId = verifySessionToken(token);
+        diagLog(`[server] /account/location hit — userId=${userId ?? "(invalid token)"} lat=${lat} lng=${lng}`);
         if (!userId) {
           res.writeHead(401);
           res.end();
@@ -281,7 +282,9 @@ httpServer.on("request", (req, res) => {
         }
         if (typeof lat === "number" && typeof lng === "number") {
           try {
-            setUserTimezone(userId, tzlookup(lat, lng));
+            const tz = tzlookup(lat, lng);
+            setUserTimezone(userId, tz);
+            diagLog(`[server] /account/location — set timezone for ${userId} to ${tz}`);
           } catch (e) {
             diagLog(`[server] tz-lookup failed for (${lat}, ${lng}): ${String(e.message ?? e)}`);
           }
@@ -289,7 +292,8 @@ httpServer.on("request", (req, res) => {
         res.writeHead(204);
         res.end();
       })
-      .catch(() => {
+      .catch((e) => {
+        diagLog(`[server] /account/location — bad request: ${String(e.message ?? e)}`);
         res.writeHead(400);
         res.end();
       });

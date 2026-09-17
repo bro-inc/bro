@@ -40,7 +40,6 @@ function escapeHtml(s) {
 
 // ==== DOM refs =================================================================================
 const loginScreen = document.getElementById("loginScreen");
-const loginLoading = document.getElementById("loginLoading");
 const chatScreen = document.getElementById("chatScreen");
 const googleBtn = document.getElementById("googleBtn");
 const devLoginBtn = document.getElementById("devLoginBtn");
@@ -233,26 +232,15 @@ googleBtn.addEventListener("click", async () => {
     await GoogleSignIn.initialize({ clientId: GOOGLE_WEB_CLIENT_ID });
     const result = await GoogleSignIn.signIn();
     const idToken = result?.authentication?.idToken ?? result?.idToken;
-    // Google's own picker is done by here — this fetch is specifically where server.js eagerly
-    // provisions a brand-new account's cloud computer (see its /auth/google handler), so it's the
-    // one leg of sign-in that can genuinely take a few seconds rather than feel instant. Swap in
-    // the loading screen only for this stretch: a returning account (an idempotent no-op there)
-    // will barely show it, a brand-new one gets an honest "setting up" moment instead of a login
-    // screen that looks stuck.
     loginScreen.classList.add("hidden");
-    loginLoading.classList.remove("hidden");
-    try {
-      const res = await fetch(`${API_BASE}/auth/google`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idToken }),
-      });
-      if (!res.ok) throw new Error(`auth failed (${res.status})`);
-      const body = await res.json();
-      await completeLogin(body.sessionToken);
-    } finally {
-      loginLoading.classList.add("hidden");
-    }
+    const res = await fetch(`${API_BASE}/auth/google`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+    });
+    if (!res.ok) throw new Error(`auth failed (${res.status})`);
+    const body = await res.json();
+    await completeLogin(body.sessionToken);
   } catch (e) {
     console.error("[auth] google sign-in failed", e);
     loginScreen.classList.remove("hidden"); // back to the login screen, not stuck on the spinner

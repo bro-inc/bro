@@ -20,9 +20,20 @@ without `Authorization: Bearer $CDP_TOKEN`.
 ## Deployed instance (Railway)
 
 - Project `cloud-browser` → service `browser`, `/data` volume, domain
-  `https://browser-production-7175.up.railway.app`.
+  `https://browser-production-7175.up.railway.app`. A second, identically-built box
+  (`cloud-browser-friend` project) is assigned to one specific user via
+  `CLOUD_BROWSER_ASSIGNMENTS` (see `browserAssignments.js`).
 - Vars: `CDP_TOKEN`, `PUBLIC_WS_ORIGIN=wss://…`, `PORT=9223`, `PROFILE_DIR=/data/profile`.
-- Deploy a change: `railway up` from this dir, or the Railway MCP `deploy` tool pointed here.
+- Both boxes' Railway services are git-connected (repo `bro-inc/bro`, branch `main`,
+  **root directory set to `cloud-browser`**) with `watchPatterns: ["cloud-browser/**"]`, so a
+  push touching this directory auto-deploys both. That root-directory setting is load-bearing —
+  without it, Railway's Railpack builder falls back to the repo root's own `package.json`
+  (`"start": "node --env-file=.env agent.js"`) and crash-loops on a missing `.env`, which is
+  a real outage that happened on both boxes for ~20 minutes on 2026-09-17. If a box ever
+  needs a one-off manual deploy instead of a git push, `railway up` from this directory still
+  works, but only once the service's root directory is confirmed set correctly — an `up`
+  from here while root directory is unset uploads this folder as the build root directly,
+  which is a different (also valid) shape but leaves the git-triggered path's config alone.
 
 ## Use it
 

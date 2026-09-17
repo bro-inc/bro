@@ -182,6 +182,9 @@ async function completeLogin(sessionToken) {
 async function signOut() {
   try { ws?.close(); } catch {}
   ws = null;
+  pendingOutbound = null; // never carry one account's in-flight message into the next account's session
+  disarmSendWatchdog();
+  awaitingReply = false;
   currentSessionToken = null;
   currentUserId = null;
   if (Preferences) await Preferences.remove({ key: "sessionToken" });
@@ -477,6 +480,46 @@ function hideTyping() {
 // ==== Sending + receiving =======================================================================
 let awaitingReply = false;
 
+// A user_message sent while the bridge is mid-reconnect (ws null/CONNECTING/CLOSED — the exact
+// window right after a server redeploy drops the socket) used to just vanish: `ws?.send(...)`
+// either throws (CONNECTING) or silently no-ops (CLOSED), the server never sees it, no reply ever
+// comes back, and awaitingReply/the typing indicator were stuck true forever — worse, sendMessage
+// early-returns while awaitingReply is true, so the person couldn't send anything else either,
+// confirmed directly as a real, reproducible bug by request (typed "hi" mid-redeploy, stuck on
+// "..." with no way to retype). pendingOutbound holds the one message that couldn't go out yet;
+// connectBridge's own "open" handler flushes it the instant the socket's back — same
+// queue-and-flush-on-reconnect shape bridge.js's notifyOrQueue already uses for server->client
+// pushes, just the client->server direction of the same problem.
+let pendingOutbound = null;
+// Backstop for the genuinely-lost case (the reconnect itself never happens in time, or the server
+// silently drops it) — without this, a failed send still hangs on "..." forever with no way out.
+let sendWatchdog = null;
+const SEND_WATCHDOG_MS = 20000;
+
+function armSendWatchdog() {
+  clearTimeout(sendWatchdog);
+  sendWatchdog = setTimeout(() => {
+    pendingOutbound = null;
+    hideTyping();
+    awaitingReply = false;
+    voicePendingId = null;
+    addTextRow({ id: randomId(), kind: "text", from: "bot", text: "that didn't seem to send — try again?", at: Date.now(), isError: true });
+  }, SEND_WATCHDOG_MS);
+}
+function disarmSendWatchdog() {
+  clearTimeout(sendWatchdog);
+  sendWatchdog = null;
+}
+
+// Sends now if the bridge is actually open, otherwise queues the one outbound message for
+// connectBridge's "open" handler to flush — either way arms the watchdog, since "queued" is just
+// as capable of getting stuck as "sent into a socket that silently drops it."
+function sendOrQueue(payload) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+  else pendingOutbound = payload;
+  armSendWatchdog();
+}
+
 function buildHistory() {
   return chatLog
     .filter((e) => e.kind === "text" || e.kind === "img")
@@ -495,13 +538,14 @@ function sendUserMessage(text) {
   addTextRow({ id, kind: "text", from: "me", text, at: Date.now() });
   awaitingReply = true;
   showTyping();
-  ws?.send(JSON.stringify({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false }));
+  sendOrQueue({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false });
 }
 
 // Splits a reply on blank lines into separate bubbles and reveals them one at a time with a
 // typing pause in between — real double/triple-texting, not one big paragraph. See agent.js's
 // system prompt for the matching instruction to the model.
 async function revealReply(text, shots) {
+  disarmSendWatchdog();
   hideTyping();
   const chunks = (text || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
   if (!chunks.length) { awaitingReply = false; sendClientIdle(); return; }
@@ -644,7 +688,15 @@ function connectBridge() {
   if (!currentSessionToken) return;
   clearTimeout(reconnectTimer);
   ws = new WebSocket(`${WS_BASE}/bridge?token=${encodeURIComponent(currentSessionToken)}`);
-  ws.addEventListener("open", () => { setHeaderStatus("Online"); sendClientIdle(); });
+  ws.addEventListener("open", () => {
+    setHeaderStatus("Online");
+    sendClientIdle();
+    if (pendingOutbound) {
+      const payload = pendingOutbound;
+      pendingOutbound = null;
+      ws.send(JSON.stringify(payload));
+    }
+  });
   ws.addEventListener("close", () => {
     setHeaderStatus("Reconnecting…");
     reconnectTimer = setTimeout(connectBridge, 2000);
@@ -680,6 +732,7 @@ async function handleBridgeMessage(msg) {
   }
   if (msg.type === "main_reply_error" && msg.id) {
     if (msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReplyError(msg); return; }
+    disarmSendWatchdog();
     hideTyping();
     awaitingReply = false;
     sendClientIdle();
@@ -1395,10 +1448,11 @@ function sendVoiceMessage(text) {
   setVoiceState("thinking");
   voiceStatus.textContent = "Thinking…";
   voiceCaption.textContent = "";
-  ws?.send(JSON.stringify({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false, mode: "voice" }));
+  sendOrQueue({ type: "user_message", id, text, history: buildHistory(), directednessCheckNeeded: false, mode: "voice" });
 }
 
 async function handleVoiceReply(msg) {
+  disarmSendWatchdog();
   const chunks = (msg.reply || "").split(/\n\s*\n+/).map((s) => s.trim()).filter(Boolean);
   chunks.forEach((c) => renderAgentChunk(c, msg.shots));
   const spoken = chunks.join(" ");
@@ -1411,6 +1465,7 @@ async function handleVoiceReply(msg) {
 }
 
 async function handleVoiceReplyError(msg) {
+  disarmSendWatchdog();
   const text = "hm, something glitched on my end — say that again?";
   addTextRow({ id: randomId(), kind: "text", from: "bot", text, at: Date.now(), isError: true });
   setVoiceState("speaking");

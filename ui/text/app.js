@@ -40,6 +40,7 @@ function escapeHtml(s) {
 
 // ==== DOM refs =================================================================================
 const loginScreen = document.getElementById("loginScreen");
+const loginLoading = document.getElementById("loginLoading");
 const chatScreen = document.getElementById("chatScreen");
 const googleBtn = document.getElementById("googleBtn");
 const devLoginBtn = document.getElementById("devLoginBtn");
@@ -81,6 +82,20 @@ const proximityR = document.getElementById("proximityR");
 
 // ==== Session / auth ===========================================================================
 let currentSessionToken = null;
+let currentUserId = null;
+
+// Session tokens are signed, not encrypted (see auth.js) — the userId is plain base64url JSON in
+// the token body, safe to read client-side without the server's secret. Used only to scope the
+// local chat-log cache per account, never sent anywhere or trusted for auth.
+function decodeUserId(token) {
+  try {
+    const body = String(token).split(".")[0];
+    const padded = body.replace(/-/g, "+").replace(/_/g, "/").padEnd(body.length + ((4 - (body.length % 4)) % 4), "=");
+    return JSON.parse(atob(padded)).userId || null;
+  } catch {
+    return null;
+  }
+}
 
 async function getStoredToken() {
   if (Preferences) {
@@ -102,6 +117,8 @@ async function checkSession() {
 
 function enterApp(token) {
   currentSessionToken = token;
+  currentUserId = decodeUserId(token);
+  loadChatLog();
   loginScreen.classList.add("hidden");
   applyMode(mode, { persist: false });
   replayChatLog();
@@ -157,20 +174,20 @@ async function completeLogin(sessionToken) {
   enterApp(sessionToken);
 }
 
-// Drops the stored session and the on-device chat transcript, back to the login screen — for
-// testing as a different account (Google sign-in with a different account, or the shared dev
-// account again). The transcript is wiped on purpose: it's one global localStorage key, not
-// scoped per-user (see CHAT_LOG_KEY below), so leaving it would show the previous account's
-// messages mixed into whichever account signs in next. Server-side state (memory, reminders,
-// onboarding stage, wallet) is untouched — this only resets what's local to this device/app.
+// Drops the stored session, back to the login screen — for testing as a different account
+// (Google sign-in with a different account, or the shared dev account again). The chat-log cache
+// is scoped per-userId (see chatLogKey) so it's left on disk untouched here: signing back into
+// THIS account later restores its own transcript, and a different account signing in on this
+// device gets its own separate cache, never this one's messages. Server-side state (memory,
+// reminders, onboarding stage, wallet) is untouched either way — this only resets what's local.
 async function signOut() {
   try { ws?.close(); } catch {}
   ws = null;
   currentSessionToken = null;
+  currentUserId = null;
   if (Preferences) await Preferences.remove({ key: "sessionToken" });
   else localStorage.removeItem("bro_session_token");
   chatLog = [];
-  try { localStorage.removeItem(CHAT_LOG_KEY); } catch {}
   messageList.innerHTML = "";
   chatScreen.classList.add("hidden");
   voiceScreen.classList.add("hidden"); // in case sign-out happens while in voice mode
@@ -194,7 +211,7 @@ async function resetAccount() {
     });
     if (!res.ok) throw new Error(`reset failed (${res.status})`);
     chatLog = [];
-    try { localStorage.removeItem(CHAT_LOG_KEY); } catch {}
+    try { localStorage.removeItem(chatLogKey()); } catch {}
     messageList.innerHTML = "";
     sendClientIdle(); // nothing was pending a moment ago either, but this is what lets the fresh onboarding kickoff actually fire now that the stage file's gone
   } catch (e) {
@@ -216,16 +233,29 @@ googleBtn.addEventListener("click", async () => {
     await GoogleSignIn.initialize({ clientId: GOOGLE_WEB_CLIENT_ID });
     const result = await GoogleSignIn.signIn();
     const idToken = result?.authentication?.idToken ?? result?.idToken;
-    const res = await fetch(`${API_BASE}/auth/google`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken }),
-    });
-    if (!res.ok) throw new Error(`auth failed (${res.status})`);
-    const body = await res.json();
-    await completeLogin(body.sessionToken);
+    // Google's own picker is done by here — this fetch is specifically where server.js eagerly
+    // provisions a brand-new account's cloud computer (see its /auth/google handler), so it's the
+    // one leg of sign-in that can genuinely take a few seconds rather than feel instant. Swap in
+    // the loading screen only for this stretch: a returning account (an idempotent no-op there)
+    // will barely show it, a brand-new one gets an honest "setting up" moment instead of a login
+    // screen that looks stuck.
+    loginScreen.classList.add("hidden");
+    loginLoading.classList.remove("hidden");
+    try {
+      const res = await fetch(`${API_BASE}/auth/google`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      });
+      if (!res.ok) throw new Error(`auth failed (${res.status})`);
+      const body = await res.json();
+      await completeLogin(body.sessionToken);
+    } finally {
+      loginLoading.classList.add("hidden");
+    }
   } catch (e) {
     console.error("[auth] google sign-in failed", e);
+    loginScreen.classList.remove("hidden"); // back to the login screen, not stuck on the spinner
     alert("Sign-in failed — try again.");
   }
 });
@@ -273,14 +303,25 @@ async function imgGet(key) {
 }
 
 // ==== Chat log persistence (localStorage) — the transcript survives reload/relaunch ============
-const CHAT_LOG_KEY = "bro_chat_log";
+// Keyed per-userId (see chatLogKey) so switching accounts on one device never shows one person's
+// messages to another — the old single global key meant signOut() had to nuke the transcript on
+// every sign-out just to avoid that leak, which also threw away your OWN history when signing
+// back into the same account. Scoping by user fixes both at once.
+const CHAT_LOG_LEGACY_KEY = "bro_chat_log"; // pre-scoping key, kept only as a signed-out fallback
 const CHAT_LOG_MAX = 300;
 let chatLog = [];
-try { chatLog = JSON.parse(localStorage.getItem(CHAT_LOG_KEY) || "[]"); } catch { chatLog = []; }
+
+function chatLogKey() {
+  return currentUserId ? `bro_chat_log_${currentUserId}` : CHAT_LOG_LEGACY_KEY;
+}
+
+function loadChatLog() {
+  try { chatLog = JSON.parse(localStorage.getItem(chatLogKey()) || "[]"); } catch { chatLog = []; }
+}
 
 function saveChatLog() {
   if (chatLog.length > CHAT_LOG_MAX) chatLog = chatLog.slice(-CHAT_LOG_MAX);
-  try { localStorage.setItem(CHAT_LOG_KEY, JSON.stringify(chatLog)); } catch {}
+  try { localStorage.setItem(chatLogKey(), JSON.stringify(chatLog)); } catch {}
 }
 
 async function replayChatLog() {

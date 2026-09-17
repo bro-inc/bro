@@ -18,6 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV CHROME_BIN=/usr/bin/chromium
 
 WORKDIR /app
+COPY package.json ./
+RUN npm install --omit=dev
 COPY proxy.mjs entrypoint.sh ./
 RUN chmod +x entrypoint.sh
 

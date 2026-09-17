@@ -18,6 +18,7 @@ import net from "node:net";
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
+import { WebSocket, WebSocketServer } from "ws";
 
 const UPSTREAM_HOST = "127.0.0.1";
 const UPSTREAM_PORT = 9222;
@@ -170,6 +171,59 @@ function rewriteDiscovery(body) {
     .replaceAll(`ws://localhost:${UPSTREAM_PORT}`, PUBLIC_WS_ORIGIN);
 }
 
+// ---- Live view: Page.startScreencast over CDP, redrawn frame-by-frame in the browser ---------
+//
+// Chrome's own CDP has no hosted "watch this tab" page the way Browser Use Cloud's API does —
+// so /view/<targetId> serves a tiny one here, and /screencast/<targetId> is the websocket that
+// feeds it. The page opens that websocket itself and repaints an <img> on every frame; the app's
+// browser-card iframe just embeds /view/<targetId> exactly like it would a Browser Use liveUrl.
+const TARGET_ID_RE = /^[A-Za-z0-9]+$/;
+
+function viewPageHtml(targetId) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>live view</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}
+img{width:100%;height:100%;object-fit:contain;display:block}</style></head>
+<body><img id="f" alt="">
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var token = params.get("token") || "";
+  var proto = location.protocol === "https:" ? "wss:" : "ws:";
+  var ws = new WebSocket(proto + "//" + location.host + "/screencast/${targetId}?token=" + encodeURIComponent(token));
+  var img = document.getElementById("f");
+  ws.onmessage = function (ev) { img.src = "data:image/jpeg;base64," + ev.data; };
+})();
+</script>
+</body></html>`;
+}
+
+// One CDP debugger websocket per viewer, bridged straight to Chrome's per-target endpoint
+// (ws://127.0.0.1:9222/devtools/page/<targetId>) — no sessionId/Target.attachToTarget dance
+// needed since that endpoint already scopes every command/event to the one target.
+function bridgeScreencast(targetId, clientWs) {
+  const chromeWs = new WebSocket(`ws://${UPSTREAM_HOST}:${UPSTREAM_PORT}/devtools/page/${targetId}`);
+  let msgId = 0;
+  const send = (method, params = {}) => chromeWs.send(JSON.stringify({ id: ++msgId, method, params }));
+
+  chromeWs.on("open", () => {
+    send("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: 1024, maxHeight: 768, everyNthFrame: 1 });
+  });
+  chromeWs.on("message", (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (msg.method !== "Page.screencastFrame") return;
+    const { data, sessionId } = msg.params;
+    if (clientWs.readyState === clientWs.OPEN) clientWs.send(data);
+    send("Page.screencastFrameAck", { sessionId });
+  });
+  chromeWs.on("close", () => clientWs.close());
+  chromeWs.on("error", () => clientWs.close());
+  clientWs.on("close", () => chromeWs.close());
+  clientWs.on("error", () => chromeWs.close());
+}
+
+const screencastWss = new WebSocketServer({ noServer: true });
+
 const server = http.createServer(async (req, res) => {
   // Unauthenticated liveness endpoint for Railway's healthcheck. Deliberately does NOT go
   // through ensureChrome() — the container/proxy is healthy independent of whether Chrome
@@ -182,13 +236,22 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(401, { "content-type": "text/plain" });
     return res.end("unauthorized");
   }
+  const path = req.url.split("?")[0];
+  if (path.startsWith("/view/")) {
+    const targetId = path.slice("/view/".length);
+    if (!TARGET_ID_RE.test(targetId)) {
+      res.writeHead(400, { "content-type": "text/plain" });
+      return res.end("bad target id");
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(viewPageHtml(targetId));
+  }
   try {
     await ensureChrome();
   } catch (e) {
     res.writeHead(502, { "content-type": "text/plain" });
     return res.end(`chrome failed to start: ${e.message}`);
   }
-  const path = req.url.split("?")[0];
   const upstream = http.request(
     { host: UPSTREAM_HOST, port: UPSTREAM_PORT, path, method: req.method,
       headers: { ...req.headers, host: `${UPSTREAM_HOST}:${UPSTREAM_PORT}` } },
@@ -224,6 +287,19 @@ server.on("upgrade", async (req, clientSocket, head) => {
     return clientSocket.destroy();
   }
   const path = req.url.split("?")[0];
+  if (path.startsWith("/screencast/")) {
+    const targetId = path.slice("/screencast/".length);
+    if (!TARGET_ID_RE.test(targetId)) return clientSocket.destroy();
+    return screencastWss.handleUpgrade(req, clientSocket, head, (ws) => {
+      // A viewer watching the live view counts as real usage too — same idle-kill signal as a
+      // task's own CDP connection (see the comment below), otherwise a lingering viewer with no
+      // active task would watch Chrome get killed out from under them after IDLE_KILL_GRACE_MS.
+      onConnectionOpened();
+      let closed = false;
+      ws.on("close", () => { if (closed) return; closed = true; onConnectionClosed(); });
+      bridgeScreencast(targetId, ws);
+    });
+  }
   const upstream = net.connect(UPSTREAM_PORT, UPSTREAM_HOST, () => {
     const lines = [
       `GET ${path} HTTP/1.1`,

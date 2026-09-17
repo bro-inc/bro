@@ -344,6 +344,23 @@ const taskOwner = new Map();     // taskId -> userId
 const liveViewUrls = new Map();  // taskId -> live view URL
 export function hasLiveBrowser(taskId) { return liveViewUrls.has(taskId); }
 
+// Which CDP target (tab) a remoteCdp-path task is currently on — set the moment resolvePage opens
+// one (see below), read back by agent.js on every turn so threadStateStore.js can persist it
+// alongside the thread's own messages. A resumed thread reattaches to this SAME tab (see
+// resumeTargetIds/findPageByTargetId below) instead of opening a fresh blank one — the whole
+// point of keeping the tab open across a redeploy in the first place.
+const taskTargetId = new Map(); // taskId -> CDP targetId
+export function getTaskTargetId(taskId) { return taskTargetId.get(taskId) ?? null; }
+
+// Set once, before a resumed task's first resolvePage call (agent.js's resumeInterruptedTasks) —
+// consumed (read once, then deleted) the first time resolvePage actually runs for that taskId, so
+// a later fresh navigate/newPage within the same thread never keeps trying to re-find a tab that's
+// since moved on or closed.
+const resumeTargetIds = new Map(); // taskId -> CDP targetId to reattach to
+export function presetResumeTarget(taskId, targetId) {
+  if (targetId) resumeTargetIds.set(taskId, targetId);
+}
+
 // taskIds that have been killed (Stop button / kill_thread) — resolvePage refuses to open a
 // browser for one, so a tool call that slips through mid-teardown can't spin up a fresh (billed)
 // Browser Use session for a thread that's already ending. taskIds are UUIDs, never reused, so
@@ -505,14 +522,27 @@ async function resolvePage(taskId, userId) {
     });
   }
 
-  // Always a fresh, dedicated tab for either local path, never context.pages()[0] — a real
-  // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
-  // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
-  // tab). Browser Use Cloud sessions start from a single blank page already, so pages()[0] there
-  // is unambiguous and left as-is.
-  const page = (process.env.LOCAL_CDP_URL || remoteCdp)
-    ? await context.newPage()
-    : context.pages()[0] ?? (await context.newPage());
+  // A resumed task (agent.js's resumeInterruptedTasks, after a redeploy killed the process mid-turn)
+  // reattaches to the exact tab it was already on instead of opening a fresh blank one — that tab
+  // was deliberately left running on this same remoteCdp box (see threadStateStore.js's header for
+  // why the process dying never gets a chance to close it). Only meaningful for remoteCdp: a local
+  // dev browser or a Browser Use Cloud session don't survive this process dying, so there's nothing
+  // to reattach to on those paths. Consumed once — a later newPage/navigate in the same thread must
+  // never keep trying to re-find a tab that's since moved on or been closed for real.
+  const resumeTargetId = remoteCdp ? resumeTargetIds.get(taskId) : null;
+  if (resumeTargetId) resumeTargetIds.delete(taskId);
+  let page = resumeTargetId ? await findPageByTargetId(context, resumeTargetId) : null;
+
+  if (!page) {
+    // Always a fresh, dedicated tab for either local path, never context.pages()[0] — a real
+    // shared profile (LOCAL_CDP_URL) can have dozens of unrelated tabs already open (confirmed
+    // directly: pages()[0] grabbed a random restaurant-menu tab instead of the intended checkout
+    // tab). Browser Use Cloud sessions start from a single blank page already, so pages()[0] there
+    // is unambiguous and left as-is.
+    page = (process.env.LOCAL_CDP_URL || remoteCdp)
+      ? await context.newPage()
+      : context.pages()[0] ?? (await context.newPage());
+  }
   trackPage(taskId, userId, page);
 
   // remoteCdp has no hosted liveUrl the way Browser Use Cloud does — cloud-browser's own proxy
@@ -528,6 +558,7 @@ async function resolvePage(taskId, userId) {
         (remoteCdp.token ? `?token=${encodeURIComponent(remoteCdp.token)}` : "");
       taskOwner.set(taskId, userId);
       liveViewUrls.set(taskId, liveUrl);
+      taskTargetId.set(taskId, targetInfo.targetId);
       browserView(userId, taskId, "open", { liveUrl });
     } catch (e) {
       // Best-effort: a thread's browser still works with no live view if this fails.
@@ -536,6 +567,23 @@ async function resolvePage(taskId, userId) {
   }
 
   return page;
+}
+
+// Finds an already-open tab on a remoteCdp context by its CDP target id — used only to reattach a
+// resumed task to the exact tab it left running (see resolvePage above). A handful of tabs on one
+// shared/dedicated box at most, so a CDP session per candidate page is cheap; returns null (not a
+// throw) if the tab's genuinely gone, so the caller just falls back to a fresh one.
+async function findPageByTargetId(context, targetId) {
+  for (const p of context.pages()) {
+    try {
+      const cdp = await context.newCDPSession(p);
+      const { targetInfo } = await cdp.send("Target.getTargetInfo");
+      if (targetInfo.targetId === targetId) return p;
+    } catch {
+      // This page's CDP session failed (closed mid-check, or otherwise unreachable) — not a match.
+    }
+  }
+  return null;
 }
 
 export async function currentUrl(taskId, userId) {
@@ -557,6 +605,8 @@ export async function closePage(taskId) {
   if (owner && liveViewUrls.has(taskId)) browserView(owner, taskId, "closed");
   taskOwner.delete(taskId);
   liveViewUrls.delete(taskId);
+  taskTargetId.delete(taskId);
+  resumeTargetIds.delete(taskId);
   const page = pages.get(taskId);
   pages.delete(taskId);
   // Close the actual tab before tearing down the connection. For LOCAL_CDP_URL this is the ONLY

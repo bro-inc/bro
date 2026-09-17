@@ -38,7 +38,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, sendToUser } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks } from "./agent.js";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
@@ -804,3 +804,9 @@ sttWss.on("connection", (clientWs, userId, { encoding, sampleRate } = {}) => {
 });
 
 httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${PORT}/auth/google, bridge on ws://localhost:${PORT}/bridge, stt on ws://localhost:${PORT}/stt`));
+
+// Picks back up any thread that was genuinely mid-task when the previous process died (a redeploy,
+// a crash) — see threadStateStore.js/agent.js's resumeInterruptedTasks for the full story. Fired
+// after listen() starts, not before: a resumed thread can immediately push browser_view/tell_user
+// over the bridge, so the WS server needs to already be up to receive whoever reconnects.
+resumeInterruptedTasks();

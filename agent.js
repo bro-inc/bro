@@ -1,7 +1,8 @@
 import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget } from "./tools.js";
+import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threadStateStore.js";
 import { listFiles } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
@@ -768,6 +769,48 @@ function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
       finishedByMainAgent.delete(taskId);
       taskLog(taskId, "thread_exited", { error: String(e.message ?? e) });
     });
+}
+
+// Called once, at server boot (server.js) — picks back up every thread threadStateStore.js still
+// has a record for, i.e. every thread that was genuinely mid-task (not parked-and-idle, not
+// already finished) the moment this process's predecessor died, whether that was a clean redeploy
+// or a hard crash. Deliberately not part of spawnTask: a resumed thread already has real messages
+// (its own prior reasoning) instead of a fresh userPrompt, and needs its browser tab's CDP target
+// id preset BEFORE its first resolvePage call so it reattaches to the exact tab it left running
+// (see tools.js's presetResumeTarget/findPageByTargetId) instead of opening a blank new one.
+export function resumeInterruptedTasks() {
+  const states = loadAllThreadStates();
+  for (const state of states) {
+    const { taskId, userId, userPrompt, gatheringContext, messages, targetId, lastUrl } = state;
+    if (!taskId || !userId || !Array.isArray(messages)) {
+      console.error(`[resume] skipping malformed thread-state record for taskId=${taskId}`);
+      continue;
+    }
+    taskLog(taskId, "resume_found", { lastUrl, targetId, messageCount: messages.length });
+    if (targetId) presetResumeTarget(taskId, targetId);
+    // A plain, visible note in the thread's own transcript — not a silent splice — so the model
+    // is never confused about the gap: it directly sees why its context just resumed mid-thought.
+    messages.push({
+      role: "user",
+      content: `(system) The server restarted (a redeploy or a crash) while you were mid-task. This is the exact same thread, same context, same taskId — nothing about your progress is lost.` +
+        (targetId ? ` Your browser tab is still open on the same box — reattach to it (a normal navigate/snapshot call will find it already there) rather than opening a new one.` : ` You had no browser tab open when this happened.`) +
+        (lastUrl ? ` It was last on ${lastUrl}.` : ``) +
+        ` Pick up exactly where you left off.`,
+    });
+    trackTask(userId, taskId, userPrompt);
+    runTask(userId, userPrompt, [], taskId, { gatheringContext, resumeMessages: messages })
+      .then((result) => {
+        untrackTask(userId, taskId);
+        if (finishedByMainAgent.delete(taskId)) return;
+        taskLog(taskId, "thread_exited", { result: String(result ?? "(no final content)") });
+      })
+      .catch((e) => {
+        untrackTask(userId, taskId);
+        finishedByMainAgent.delete(taskId);
+        taskLog(taskId, "thread_exited", { error: String(e.message ?? e) });
+      });
+  }
+  if (states.length) console.log(`[resume] resumed ${states.length} interrupted thread(s) from the previous process`);
 }
 
 // A thread's loop parks (no LLM call, no nudge) once it's said its piece and isn't blocked on
@@ -3195,12 +3238,15 @@ function threadSystemPrompt(userId, gatheringContext = false) {
   );
 }
 
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false } = {}) {
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false, resumeMessages = null } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
-  taskLog(taskId, "brief", { from_main: userPrompt, gatheringContext });
+  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt, gatheringContext });
 
-  const messages = [
+  // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
+  // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
+  // is picking up its own reasoning exactly where it left off, not starting fresh from userPrompt.
+  const messages = resumeMessages ?? [
     {
       role: "system",
       content: threadSystemPrompt(userId, gatheringContext),
@@ -3209,6 +3255,19 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
       : [{ role: "user", content: userPrompt }]),
   ];
+
+  // Checkpointed after every turn that leaves `messages` in a valid, resumable state (never
+  // between an assistant's tool_calls message and its matching tool results — the API rejects
+  // that shape, and resuming into it would too). Standalone (bare `node agent.js`) runs skip this
+  // entirely: there's no server process to redeploy out from under a CLI invocation, and no
+  // resumeInterruptedTasks pass will ever read it back.
+  const persistState = () => {
+    if (standalone) return;
+    saveThreadState(taskId, {
+      userId, userPrompt, standalone, gatheringContext, messages,
+      targetId: getTaskTargetId(taskId), lastUrl,
+    });
+  };
 
   const MAX_TURNS = 200;
   // A browser tab (real container RAM, or a billed cloud session) sitting open for a thread
@@ -3235,6 +3294,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // tool," nothing per-tool-name to maintain.
   let notifiedWorking = false;
   let lastUrl = null; // last URL navigate landed on — handed to the post-run memory pass
+  persistState(); // covers a crash before the very first LLM call ever returns
 
   // Park this thread's loop until the main agent sends it something, it's killed, or it's been
   // idle long enough to release its browser tab. If it has a watchable cloud browser, flip its
@@ -3336,6 +3396,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // ends it (killThread). This replaced the old "don't go quiet" nudge that forced the model
         // to manufacture something every turn and burned threads to MAX_TURNS.
         if (standalone) break; // the bare `node agent.js` CLI has no main agent to wake it — treat a park as done
+        persistState();
         await parkAndWait();
         continue;
       }
@@ -3411,6 +3472,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         }
       }
       logTurn();
+      persistState(); // messages is fully consistent here — every tool_calls message this turn now has its matching tool results
 
       if (doneSummary !== null) { stopped = doneSummary; break; }
       // no_reply with no other actionable tool call this turn — park (unless the CLI, which has
@@ -3444,6 +3506,12 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     killedTasks.delete(taskId);
     taskWaiters.delete(taskId);
     await closePage(taskId);
+    // Reaching here at all (as opposed to the process just dying mid-turn) means this thread
+    // ended for a real reason — killed, MAX_TURNS, a thrown error, or standalone's plain `break`s
+    // — never "the server got redeployed." Nothing left to resume, so the checkpoint comes down
+    // with it; a leftover file on disk is deliberately the ONLY signal resumeInterruptedTasks acts
+    // on (see threadStateStore.js's header).
+    if (!standalone) deleteThreadState(taskId);
     benchReport(Date.now() - runStartedAt);
   }
 

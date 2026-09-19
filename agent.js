@@ -6,8 +6,8 @@ import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threa
 import { listFiles } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
-import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue } from "./heartbeats.js";
-import { loadHistory, saveHistory, deleteHistory } from "./conversationHistoryStore.js";
+import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
+import { loadHistory, saveHistory, deleteHistory, listAllUserIds } from "./conversationHistoryStore.js";
 import { getUserTimezone } from "./userSettings.js";
 import {
   readGlobalMemory,
@@ -733,6 +733,16 @@ export async function plainChat(history, message, signal, pendingQuestion) {
 // internal state; exporting them doesn't change how they're used here.
 export const runningTasks = new Map(); // userId -> Map(taskId -> { prompt, startedAt }) — bookkeeping only, nothing currently reads it back; kept for future "what's still running" queries
 
+// taskId -> true while a thread is sitting in parkAndWait (see runTask) — genuinely done with
+// everything it can do right now (it said its piece via tell_user, or has nothing to say at all,
+// and called no_reply), not blocked on a specific answer the way BLOCKING_TOOLS (ask_user etc.) is
+// — that case is already visible via pendingItems' needsResolution. Without this, a thread that
+// finished, reported back, and parked looked IDENTICAL in "Currently running" to one still
+// actively working — same "(started Ns ago)" line — so the main agent had no way to know the
+// silence since then was the thread being done, not busy. Set right before the wait, cleared the
+// instant it wakes (a real message, a kill, or the idle-timeout tab close) — see runTask.
+export const parkedTasks = new Set();
+
 // Threads never end themselves — they park (see spawnTask's own comment) until kill_thread, so
 // left unchecked they only accumulate: each one is a real live browser tab, and the main agent has
 // no natural pressure to ever clean one up. This is the scrappy cap on that: run_thread refuses
@@ -746,6 +756,7 @@ function trackTask(userId, taskId, prompt) {
   runningTasks.get(userId).set(taskId, { prompt, startedAt: Date.now() });
 }
 function untrackTask(userId, taskId) {
+  parkedTasks.delete(taskId); // defensive — parkAndWait's own finally already clears this on every real wake path
   runningTasks.get(userId)?.delete(taskId);
 }
 
@@ -1094,8 +1105,10 @@ function unlockWallet(userId, taskId) {
   if (idx === -1) return { status: "error", error: "No pending wallet request for that task." };
   const [item] = items.splice(idx, 1);
   // .catch, not just .then — confirmed directly as a real risk before shipping: bridge.js's
-  // request() rejects outright (e.g. "No app connected") rather than returning an {error} object
-  // on some failure paths. An unhandled rejection here would never call item.resolve at all,
+  // request() can still reject (e.g. a JSON.stringify failure) rather than returning an {error}
+  // object on some failure paths — it no longer rejects just for a disconnected/reconnecting app,
+  // which now queues instead (see its own comment), but the .catch stays as the backstop for
+  // whatever's left. An unhandled rejection here would never call item.resolve at all,
   // leaving the sub-agent's load_saved_card call blocked forever with no way out —
   // same silent-hang class of bug as maybeSurfaceNow's own unguarded await. Resolving with a
   // plain {error} object instead keeps the sub-agent's own existing error handling in play (it
@@ -1366,12 +1379,19 @@ async function maybeSurfaceNow(userId) {
 async function fireHeartbeatNow(userId, heartbeat) {
   log("heartbeat_firing", { userId, heartbeat });
   if (!pendingItems.has(userId)) pendingItems.set(userId, []);
+  const isPulse = heartbeat.kind === "pulse";
   pendingItems.get(userId).push({
     taskId: null,
     kind: "fyi",
-    text: `⏰ A heartbeat you set for yourself just came due: "${heartbeat.note}"` +
-      (heartbeat.sourceTaskId ? ` (set by thread ${heartbeat.sourceTaskId} — tell_thread it if it's still around, or start fresh)` : "") +
-      `. Decide what, if anything, to do about it — check in on something, dig something up via run_thread, just say something, or nothing at all — before replying.`,
+    text: isPulse
+      ? `⏰ Your standing pulse just came due — no specific reason, just your own wandering time. The whole point of ` +
+        `this is to feel proactive and magical to them: go look at what you actually know (MEMORY.md, GOALS.md, ` +
+        `recent exchanges, reminders you've set) and find a way to be genuinely useful before they even ask — dig ` +
+        `something up via run_thread, set a reminder for later, or just say something now. Entirely your judgment ` +
+        `each time, including whether this one has nothing worth doing.`
+      : `⏰ A heartbeat you set for yourself just came due: "${heartbeat.note}"` +
+        (heartbeat.sourceTaskId ? ` (set by thread ${heartbeat.sourceTaskId} — tell_thread it if it's still around, or start fresh)` : "") +
+        `. Decide what, if anything, to do about it — check in on something, dig something up via run_thread, just say something, or nothing at all — before replying.`,
     askedAt: Date.now(),
     mentioned: false,
     mentionCount: 0,
@@ -1392,6 +1412,20 @@ async function fireHeartbeatNow(userId, heartbeat) {
   }
 }
 onHeartbeatDue(fireHeartbeatNow);
+
+// One-time backfill at process start, not per-turn: ensurePulseSeeded also runs lazily inside
+// mainAgentTurn's context build (covers anyone who texts in), but someone already onboarded who
+// never opens the app again would otherwise never get a pulse at all — nothing would ever call
+// mainAgentTurn for them to trigger it. This walks every real userId that's ever had a turn saved
+// (listAllUserIds) and seeds one directly, so the standing pulse doesn't depend on the person
+// doing anything first.
+for (const userId of listAllUserIds()) {
+  try {
+    ensurePulseSeeded(userId);
+  } catch (e) {
+    log("pulse_backfill_error", { userId, error: String(e?.stack ?? e) });
+  }
+}
 
 // The one place `tell_thread` (the main agent's tool, see below) actually lands. If a pending item
 // for this thread_id exists, this IS its resolution — unblocks whatever's awaiting the promise
@@ -1797,6 +1831,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     );
   } else if (message && onboardingStage === "asked_school") {
     setOnboardingStage(userId, "done");
+    ensurePulseSeeded(userId);
     systemLines.push(
       "They just told you their school, for the first time ever — acknowledge it briefly. Then, instead of " +
       "asking them more questions, go get useful context on your own (run_thread) and tell them that's what " +
@@ -1830,11 +1865,23 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // set_heartbeat/update_heartbeat/delete_heartbeat. Shown here (not as a tool you have to call to
   // check) for the same reason describePendingItems shows everything pending every turn: the ids
   // needed to update/delete one have to already be in view, not fetched on demand.
+  // Backfills the standing pulse for anyone who doesn't have one yet — brand-new (seeded right
+  // after onboarding below) or already-onboarded from before pulses existed (picked up lazily,
+  // right here, on their next real turn). No-op once one exists. See heartbeats.js.
+  ensurePulseSeeded(userId);
   const upcomingHeartbeats = listHeartbeats(userId);
-  if (upcomingHeartbeats.length) {
+  const reminders = upcomingHeartbeats.filter((r) => r.kind !== "pulse");
+  const pulse = upcomingHeartbeats.find((r) => r.kind === "pulse");
+  if (reminders.length) {
     systemLines.push(
       `Heartbeats you've set for yourself (fire automatically, unprompted, at their time — update/delete by id):\n` +
-      upcomingHeartbeats.map((r) => `- [${r.id}] ${formatNow(r.when, tz)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
+      reminders.map((r) => `- [${r.id}] ${formatNow(r.when, tz)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
+    );
+  }
+  if (pulse) {
+    systemLines.push(
+      `Your standing pulse: next open-ended wander at ${formatNow(pulse.when, tz)}, then every ~${Math.round(pulse.intervalMs / 3_600_000)}h ` +
+      `after that automatically — not something you set or need to manage, it just keeps going.`
     );
   }
 
@@ -1847,12 +1894,37 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // project.md.
   const running = [...(runningTasks.get(userId)?.entries() ?? [])];
   if (running.length) {
-    const list = running.map(([id, t]) => `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`).join("\n");
+    // A task with a blocking pending item (needsResolution: true — ask_user or wallet_pending) isn't
+    // actively doing anything; it's sitting parked, waiting on exactly that. Without this, this list
+    // showed every running task identically ("started Ns ago"), so a task parked for 40 minutes read
+    // no differently from one genuinely still working — the model had no way to tell "still digging"
+    // apart from "just sitting there waiting on them" short of cross-referencing the separate pending-
+    // items block itself. describePendingItems below still carries the full question text/history;
+    // this only adds the parked/not-parked fact directly onto the task's own line.
+    const blockedBy = new Map(items.filter((i) => i.needsResolution && i.taskId).map((i) => [i.taskId, i]));
+    // A task with no blocking item but sitting in parkedTasks (see its own comment) already said
+    // whatever it had to say and called no_reply — genuinely done for now, not mid-work. Its last
+    // fyi (if any — a thread can also park having decided there was nothing worth reporting at all)
+    // is what it actually reported; surfacing it here means the main agent doesn't need to guess
+    // whether "quiet since started" means still grinding or already finished and idle.
+    const lastReport = new Map();
+    for (const i of items) if (i.kind === "fyi" && i.taskId) lastReport.set(i.taskId, i.text);
+    const list = running.map(([id, t]) => {
+      const blocker = blockedBy.get(id);
+      if (blocker) return `- task ${id}: "${t.prompt}" — PARKED, not actively working, waiting on their answer to: "${blocker.text}"`;
+      if (parkedTasks.has(id)) {
+        const report = lastReport.get(id);
+        return `- task ${id}: "${t.prompt}" — PARKED, done with what it could do for now${report ? `, last reported: "${report}"` : " (hasn't reported anything)"}. Not stuck or busy — give it something new via tell_thread, or kill_thread if there's nothing more for it.`;
+      }
+      return `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`;
+    }).join("\n");
     systemLines.push(
       `Currently running:\n${list}\nThis list is for you to steer via tell_thread, not to mention — you never need ` +
       `to tell them what's running in the background. If what's being said now is actually a correction or new ` +
       `instruction for one of these (e.g. they just asked for pizza and immediately said they meant sushi), call ` +
-      `tell_thread with that task's id rather than starting a new, separate thread or ignoring it.`
+      `tell_thread with that task's id rather than starting a new, separate thread or ignoring it. A PARKED-waiting-` +
+      `on-an-answer one only moves again once that's resolved (tell_thread with the answer). A PARKED-done one is ` +
+      `just idle, not busy — silence from it doesn't mean it's still working.`
     );
   }
 
@@ -3307,18 +3379,23 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const parkAndWait = async () => {
     taskLog(taskId, "parked", {});
     if (hasLiveBrowser(taskId)) browserView(userId, taskId, "paused");
-    const outcome = await waitForTaskWakeOrIdleTimeout(taskId, PARK_IDLE_TIMEOUT_MS);
-    if (outcome === "timeout" && !killedTasks.has(taskId)) {
-      taskLog(taskId, "idle_timeout_closed_browser", { lastUrl });
-      await closePage(taskId).catch(() => {});
-      messages.push({
-        role: "user",
-        content: `(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
-          (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
-          ` If you still have something to finish there (submitting a form, completing a checkout), reopen it and pick up where you left off. If there's genuinely nothing left to do, just park again (no_reply).`,
-      });
+    parkedTasks.add(taskId);
+    try {
+      const outcome = await waitForTaskWakeOrIdleTimeout(taskId, PARK_IDLE_TIMEOUT_MS);
+      if (outcome === "timeout" && !killedTasks.has(taskId)) {
+        taskLog(taskId, "idle_timeout_closed_browser", { lastUrl });
+        await closePage(taskId).catch(() => {});
+        messages.push({
+          role: "user",
+          content: `(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
+            (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
+            ` If you still have something to finish there (submitting a form, completing a checkout), reopen it and pick up where you left off. If there's genuinely nothing left to do, just park again (no_reply).`,
+        });
+      }
+      if (hasLiveBrowser(taskId) && !killedTasks.has(taskId)) browserView(userId, taskId, "running");
+    } finally {
+      parkedTasks.delete(taskId);
     }
-    if (hasLiveBrowser(taskId) && !killedTasks.has(taskId)) browserView(userId, taskId, "running");
   };
 
   // try/finally (not try/catch) — cleanup (closePage etc.) has to run whether this loop finishes

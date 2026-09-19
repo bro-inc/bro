@@ -49,3 +49,27 @@ export function saveHistory(userId, messages) {
 export function deleteHistory(userId) {
   fs.rmSync(fileFor(userId), { force: true });
 }
+
+/** Every real (unsanitized) userId that has ever had a turn saved — i.e. every user who's actually
+ *  been through onboarding, whether or not they've messaged since. The first real use of the
+ *  {userId, messages} shape's own reason for existing (see saveHistory's comment): backfilling a
+ *  standing pulse heartbeat for already-onboarded users at startup, without waiting for them to
+ *  message again first. Corrupt/unreadable files are skipped, not thrown. */
+export function listAllUserIds() {
+  let files;
+  try {
+    files = fs.readdirSync(HISTORY_ROOT).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const ids = [];
+  for (const file of files) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(HISTORY_ROOT, file), "utf8"));
+      if (parsed?.userId) ids.push(parsed.userId);
+    } catch {
+      // corrupt/partial file — skip it, same as sweep loops elsewhere in this codebase
+    }
+  }
+  return ids;
+}

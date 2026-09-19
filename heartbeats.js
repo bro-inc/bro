@@ -67,18 +67,38 @@ export function listHeartbeats(userId) {
 // fireHeartbeatNow; a thread that set this may not even be alive anymore by the time it fires),
 // only carried along as context so main knows, when it fires, that it originated from a specific
 // thread and can decide whether to tell_thread it (if it's still parked) or start fresh.
-export function addHeartbeat(userId, whenMs, note, sourceTaskId = null) {
+export function addHeartbeat(userId, whenMs, note, sourceTaskId = null, kind = "reminder", intervalMs = null) {
   const list = readAll(userId);
   const heartbeat = {
     id: randomUUID().slice(0, 8),
     when: whenMs,
     note: String(note || "").trim().slice(0, NOTE_CAP),
     sourceTaskId,
+    kind, // "reminder" (the model/user set this for a specific reason) or "pulse" (standing, self-perpetuating wander)
+    intervalMs, // only meaningful for kind "pulse" — how long until the NEXT occurrence, reinserted by sweep() below
     createdAt: Date.now(),
   };
   list.push(heartbeat);
   writeAll(userId, list);
   return heartbeat;
+}
+
+// Every few hours, wake up with no specific reason and go see if there's anything worth doing or
+// saying — distinct from a `reminder` heartbeat, which always has a specific note attached. This
+// is what makes the assistant proactive by default rather than only when it happens to think of
+// something to set a reminder about. Kept mechanical (guaranteed re-arm in sweep(), not something
+// the model has to remember to re-set) precisely because relying on the model to re-schedule its
+// own standing pulse would let it silently lapse the first time a fire-turn gets distracted.
+export const PULSE_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4h
+
+// Idempotent: seeds a standing pulse for this user if (and only if) they don't already have one
+// scheduled. Safe to call every turn (mainAgentTurn does) — cheap read, no-op after the first call
+// per user. This is also how already-onboarded users (from before pulses existed) pick one up:
+// lazily, on their next real interaction, rather than needing a backfill migration.
+export function ensurePulseSeeded(userId, intervalMs = PULSE_INTERVAL_MS) {
+  const list = readAll(userId);
+  if (list.some((h) => h.kind === "pulse")) return null;
+  return addHeartbeat(userId, Date.now() + intervalMs, "", null, "pulse", intervalMs);
 }
 
 // Partial update — pass only what's changing. Returns null if no heartbeat with that id exists
@@ -147,8 +167,15 @@ async function sweep() {
       if (!due.length) continue;
       // Remove due ones BEFORE firing, not after — fireFn awaits a real model turn that can take
       // a while, and a second sweep landing mid-fire must never see (and re-fire) the same
-      // heartbeat. One-shot only for now: nothing here re-inserts a "next occurrence."
-      writeAll(userId, list.filter((h) => h.when > now));
+      // heartbeat. One-shot for a `reminder`; a `pulse` gets its next occurrence reinserted right
+      // here (not left to the model to re-set) so the standing cadence can't silently lapse.
+      let remaining = list.filter((h) => h.when > now);
+      for (const h of due) {
+        if (h.kind === "pulse") {
+          remaining.push({ ...h, id: randomUUID().slice(0, 8), when: now + (h.intervalMs || PULSE_INTERVAL_MS), createdAt: Date.now() });
+        }
+      }
+      writeAll(userId, remaining);
       for (const h of due) {
         try {
           await fireFn(userId, h);

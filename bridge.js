@@ -16,6 +16,7 @@
 // flight when the old socket dropped stays pending until a new one for that same userId answers it.
 
 import { randomUUID } from "node:crypto";
+import { WebSocket } from "ws";
 
 const sockets = new Map(); // userId -> ws
 const pending = new Map(); // id -> { resolve, reject, type, userId, taskId }
@@ -40,6 +41,19 @@ const pending = new Map(); // id -> { resolve, reject, type, userId, taskId }
 // or a proactive push has no such key: every one of those matters and order matters, so they
 // always append.
 const outbound = new Map(); // userId -> Array<{ key?: string, message: object }>
+
+// Shared by sendToUser and request() below — a live-looking `ws` that's actually gone dead
+// underneath (see sendToUser's own comment on readyState) must never be trusted just because
+// send() didn't throw; queue instead so setSocket's flush on the real reconnect delivers it.
+function enqueue(userId, message, key) {
+  if (!outbound.has(userId)) outbound.set(userId, []);
+  const list = outbound.get(userId);
+  if (key) {
+    const idx = list.findIndex((e) => e.key === key);
+    if (idx !== -1) { list[idx] = { key, message }; return; }
+  }
+  list.push({ key, message });
+}
 
 export function setSocket(userId, ws) {
   sockets.set(userId, ws);
@@ -94,7 +108,14 @@ export function getSocket(userId) {
 export function sendToUser(userId, type, payload = {}, { key } = {}) {
   const message = { type, ...payload };
   const ws = getSocket(userId);
-  if (ws) {
+  // readyState, not just truthiness — confirmed live as a real, reproducible loss: a socket that's
+  // gone dead underneath (a USB/adb-reverse blip, a network drop) can sit in the map still "open"
+  // by object identity for seconds before its own "close" event fires. ws.send() on a socket like
+  // that doesn't throw — it just accepts the bytes into nothing — so the old truthy-only check
+  // skipped the queue below and the message vanished for good, even though the client reconnected
+  // moments later with nothing to flush. Mirrors the exact fix already shipped client-side
+  // (ui/text/app.js's sendOrQueue, commit 764f2eb) for the opposite direction of the same bug.
+  if (ws && ws.readyState === WebSocket.OPEN) {
     try {
       ws.send(JSON.stringify(message));
       return;
@@ -102,13 +123,7 @@ export function sendToUser(userId, type, payload = {}, { key } = {}) {
       // fall through to queuing below — the send itself failed, so treat it the same as no socket
     }
   }
-  if (!outbound.has(userId)) outbound.set(userId, []);
-  const list = outbound.get(userId);
-  if (key) {
-    const idx = list.findIndex((e) => e.key === key);
-    if (idx !== -1) { list[idx] = { key, message }; return; }
-  }
-  list.push({ key, message });
+  enqueue(userId, message, key);
 }
 
 // Live browser-view push — the client renders these as a card with an embedded stream so someone
@@ -136,17 +151,27 @@ export function browserView(userId, taskId, state, extra = {}) {
 // one) is stored purely so cancelTask() below can reject exactly ONE task's pending request
 // without touching any other concurrently-running task's — see server.js's kill_thread tool.
 function request(userId, type, payload, taskId) {
-  const ws = sockets.get(userId);
-  if (!ws) return Promise.reject(new Error("No app connected for this user — nothing can answer this prompt right now."));
   const id = randomUUID();
+  const message = { id, type, payload, taskId };
   return new Promise((resolve, reject) => {
+    // Parked before the send is even attempted — a socket-connected/queued distinction only
+    // matters for how the bytes go out, never for whether this promise is listening for the
+    // reply. Same readyState guard as sendToUser (see its comment): no live socket right now, or
+    // the one in the map is a dead-but-not-yet-closed zombie, both fall through to the same
+    // queue setSocket flushes on the real reconnect — a task waiting on a wallet/login gate just
+    // waits, exactly as it already does while a connected client hasn't answered yet, instead of
+    // erroring out just because the app happened to be mid-reconnect at this exact instant.
     pending.set(id, { resolve, reject, type, userId, taskId });
-    try {
-      ws.send(JSON.stringify({ id, type, payload, taskId }));
-    } catch (e) {
-      pending.delete(id);
-      reject(e);
+    const ws = sockets.get(userId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify(message));
+        return;
+      } catch {
+        // fall through to queuing below
+      }
     }
+    enqueue(userId, message);
   });
 }
 

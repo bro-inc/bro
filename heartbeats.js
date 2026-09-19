@@ -89,7 +89,7 @@ export function addHeartbeat(userId, whenMs, note, sourceTaskId = null, kind = "
 // something to set a reminder about. Kept mechanical (guaranteed re-arm in sweep(), not something
 // the model has to remember to re-set) precisely because relying on the model to re-schedule its
 // own standing pulse would let it silently lapse the first time a fire-turn gets distracted.
-export const PULSE_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4h
+export const PULSE_INTERVAL_MS = 60 * 60 * 1000; // 1h
 
 // Idempotent: seeds a standing pulse for this user if (and only if) they don't already have one
 // scheduled. Safe to call every turn (mainAgentTurn does) — cheap read, no-op after the first call

@@ -77,6 +77,8 @@ const tabMemoryBtn = document.getElementById("tabMemoryBtn");
 const memoryScreen = document.getElementById("memoryScreen");
 const memoryRefreshBtn = document.getElementById("memoryRefreshBtn");
 const memoryFilesList = document.getElementById("memoryFilesList");
+const memoryUpBtn = document.getElementById("memoryUpBtn");
+const memoryPathTitle = document.getElementById("memoryPathTitle");
 const memoryFileScreen = document.getElementById("memoryFileScreen");
 const memoryFileBackBtn = document.getElementById("memoryFileBackBtn");
 const memoryFileTitle = document.getElementById("memoryFileTitle");
@@ -327,29 +329,71 @@ memoryRefreshBtn.addEventListener("click", () => refreshMemory());
 
 // Memory tab — list every file under .memory/ (server.js /memory/list), tap one to read it
 // (server.js /memory/read). Read-only, same refresh-on-open pattern as the threads tab.
-function renderMemoryFiles(files) {
+// The server hands back a flat list of relative paths (files.js's listWorkspaceFilesRecursive) —
+// this browses it like a real folder tree client-side rather than a 100-item flat wall. `memoryTree`
+// stays the raw flat list from the last refresh; `memoryPath` is the folder currently open ("" =
+// root); navigating into/out of a folder just re-renders from the same list, no re-fetch.
+let memoryTree = [];
+let memoryPath = "";
+
+// Immediate children of `prefix` only (one level deep) — a subfolder collapses everything under
+// it into one row rather than flattening the whole tree, same as any normal file browser.
+function memoryEntriesAt(prefix) {
+  const seen = new Map();
+  const skip = prefix ? prefix.length + 1 : 0;
+  for (const full of memoryTree) {
+    if (prefix && !full.startsWith(prefix + "/")) continue;
+    if (!prefix && full.includes("/")) {
+      const dirName = full.slice(0, full.indexOf("/"));
+      if (!seen.has(dirName)) seen.set(dirName, { name: dirName, isDir: true, fullPath: dirName });
+      continue;
+    }
+    const rest = prefix ? full.slice(skip) : full;
+    const slash = rest.indexOf("/");
+    if (slash === -1) {
+      seen.set(rest, { name: rest, isDir: false, fullPath: full });
+    } else {
+      const dirName = rest.slice(0, slash);
+      const fullPath = `${prefix}/${dirName}`;
+      if (!seen.has(dirName)) seen.set(dirName, { name: dirName, isDir: true, fullPath });
+    }
+  }
+  return [...seen.values()].sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
+}
+
+function renderMemoryFolder() {
+  memoryPathTitle.textContent = memoryPath || "Memory";
+  memoryUpBtn.classList.toggle("hidden", !memoryPath);
   memoryFilesList.innerHTML = "";
-  if (!files.length) {
-    memoryFilesList.innerHTML = `<div class="threads-empty">Nothing saved yet.</div>`;
+  const entries = memoryEntriesAt(memoryPath);
+  if (!entries.length) {
+    memoryFilesList.innerHTML = `<div class="threads-empty">Nothing here yet.</div>`;
     return;
   }
-  for (const path of files) {
+  for (const entry of entries) {
     const row = document.createElement("div");
     row.className = "thread-row memory-file-row";
-    row.style.cursor = "pointer";
     const text = document.createElement("div");
     text.className = "thread-text";
     const name = document.createElement("div");
     name.className = "thread-name";
-    name.textContent = path;
+    name.textContent = entry.isDir ? `📁 ${entry.name}` : entry.name;
     text.appendChild(name);
     row.appendChild(text);
-    row.addEventListener("click", () => openMemoryFile(path));
+    row.addEventListener("click", () => {
+      if (entry.isDir) { memoryPath = entry.fullPath; renderMemoryFolder(); }
+      else openMemoryFile(entry.fullPath);
+    });
     memoryFilesList.appendChild(row);
   }
 }
+memoryUpBtn.addEventListener("click", () => {
+  memoryPath = memoryPath.includes("/") ? memoryPath.slice(0, memoryPath.lastIndexOf("/")) : "";
+  renderMemoryFolder();
+});
 
 async function refreshMemory() {
+  memoryPath = ""; // always back to root on open/refresh — same as the threads tab's own refresh
   memoryFilesList.innerHTML = `<div class="threads-empty">Loading...</div>`;
   try {
     const res = await fetch(`${API_BASE}/memory/list`, {
@@ -359,7 +403,8 @@ async function refreshMemory() {
     });
     if (!res.ok) throw new Error(`memory/list failed (${res.status})`);
     const { files } = await res.json();
-    renderMemoryFiles(files || []);
+    memoryTree = files || [];
+    renderMemoryFolder();
   } catch (e) {
     console.error("[memory] refresh failed", e);
     memoryFilesList.innerHTML = `<div class="threads-empty">Couldn't load memory — check your connection.</div>`;

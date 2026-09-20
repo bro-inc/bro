@@ -175,11 +175,12 @@ export function deleteFile(userId, name) {
 // scratch space), `_manifest.json`, and `onboarding.json` (internal bookkeeping, not something
 // built for them).
 // Directory names to skip anywhere in the tree — build/package-manager scratch, not anything
-// built FOR the person. Confirmed directly as a real problem: a thread's `pip install` leaves
-// `Library/Caches/pip/...` (macOS pip cache dir; `.cache/pip` on Linux/Railway) behind — `HOME` is
-// set to the workspace itself for the shell sandbox (tools.js's runShell) — and without this
-// filter that alone was hundreds of opaque cache blobs burying the actual content.
-const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", "__pycache__", "node_modules", ".git"]);
+// built FOR the person. Confirmed directly as a real problem: `HOME` is set to the workspace
+// itself for the shell sandbox (tools.js's runShell), so `pip install` leaves
+// `Library/Caches/pip/...` (macOS) or `.cache/pip` (Linux/Railway) behind, and `npm install`
+// leaves `.npm/...` — without this filter, either one alone was hundreds of opaque cache blobs
+// burying the actual content.
+const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", ".npm", "__pycache__", "node_modules", ".git"]);
 export function listWorkspaceFilesRecursive(userId) {
   const root = workspaceDir(userId);
   const out = [];

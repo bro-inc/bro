@@ -86,6 +86,45 @@ export function siteMemoryForUrl(userId, url) {
   return "";
 }
 
+// Per-thread memory — a thread whose job is to keep tracking something over time (a class, a
+// quiz, an ongoing application) gets its own scratch space here, separate from the shared
+// global/site files above:
+//   <workspace>/.memory/threads/<slug>/MEMORY.md   — that thread's own notes
+//   <workspace>/.memory/threads/<slug>/...         — any files it wants alongside them
+// Unlike global/site memory, a thread WRITES this itself directly with its own `shell` tool (see
+// agent.js's threadSystemPrompt) — no background subagent involved, since it's the thread's own
+// scratchpad about its own job, not a durable fact about the person yet. `slug` is a durable name
+// the thread/main agent picks (not the taskId, which is fresh every spawn) so the same ongoing
+// thing can be killed and re-spawned without losing its notes. Only threads doing standing,
+// trackable work need one — a one-off task has no reason to ask for a slug.
+export function safeSlug(slug) {
+  return String(slug || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60);
+}
+
+export function threadMemoryDir(userId, slug) {
+  return path.join(memoryDir(userId), "threads", safeSlug(slug));
+}
+
+export function ensureThreadMemoryDir(userId, slug) {
+  const dir = threadMemoryDir(userId, slug);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function readThreadMemory(userId, slug) {
+  if (!slug) return "";
+  return readTrim(path.join(threadMemoryDir(userId, slug), "MEMORY.md"));
+}
+
+// Called once a thread has ended and whatever was worth keeping has already been folded into
+// global memory (see agent.js's foldThreadMemoryIntoGlobal) — there's no reuse case anymore (a
+// thread that ends is just done, not swapped for a "replacement"), so nothing needs this folder
+// to still exist afterward. Safe to call even if it was never created.
+export function deleteThreadMemoryDir(userId, slug) {
+  if (!slug) return;
+  fs.rmSync(threadMemoryDir(userId, slug), { recursive: true, force: true });
+}
+
 // There is no write helper for global/site memory here on purpose — the ONLY writer for those is
 // the memory subagent in agent.js, editing these files with `shell` (sed -i / here-doc / >>).
 

@@ -64,6 +64,16 @@ simple press-to-talk. iOS isn't built out yet.
   may not still be alive), straight into a real proactive `mainAgentTurn` — what happens on wake
   (check something, spin up a thread, say something, or nothing) is entirely the model's call,
   not scripted. Persisted per-user as flat JSON under `data/heartbeats/`.
+  - Alongside those one-shot `reminder` heartbeats, every user also carries one standing `pulse` —
+    same wake-up mechanism, but with no specific note and a randomized 1-3h cadence
+    (`randomPulseIntervalMs()`) that `sweep()` re-draws and re-arms itself right after each fire,
+    so it can't lapse the way trusting the model to re-set its own next wake-up could, and doesn't
+    land on the same predictable clock tick every time. `ensurePulseSeeded()` is idempotent and
+    seeds one from three places (after onboarding, lazily on any `mainAgentTurn`, and once at
+    process start for already-onboarded users via `listAllUserIds()`), so every user has one
+    regardless of path. A pulse fire isn't a status report — it's framed as a moment to get to know
+    the person better, like a friend would, asking about whatever's genuinely worth being curious
+    about; whatever comes of it gets saved to memory the normal way.
 
 ## Background updater (`runUpdaterAgent` in `agent.js`)
 The one writer for both `MEMORY.md`/site files (`memory.js`) AND `GOALS.md` — no foreground agent
@@ -74,12 +84,10 @@ has a write tool for either; nothing the person is waiting on ever blocks on one
 Per-user locked so only one edit pass ever touches a user's files at a time; a second `queueUpdate`
 while one's in flight folds into the same pending run rather than racing it.
 
-Fires from four moments, not just "a turn finished": the end of a real reactive main-agent turn,
-a thread's run fully ending, a thread **parking** (confirmed directly as a real gap otherwise — a
-thread that finishes its work and parks forever, never explicitly killed, used to never reach
-"finished" at all, so anything it learned but didn't say out loud stayed trapped in its own
-transcript), and `mainAgentHistory` about to trim old turns past its cap (so what's about to age
-out of context gets one last chance to be folded in, not silently dropped).
+Fires from two moments now: the end of a real reactive main-agent turn (`mainAgentHistory` about to
+trim old turns past its cap — what's about to age out of context gets one last chance to be folded
+in, not silently dropped), and a thread actually ending (`foldThreadMemoryIntoGlobal`, below) — no
+longer on every thread park, and no longer by scanning a thread's raw transcript at all.
 
 `MEMORY.md`/site files have a low bar (any durable fact) and no fallback content — blank until
 something's actually saved. `GOALS.md` has a much higher bar (only a real shift in what matters to
@@ -125,13 +133,39 @@ history/pending items back to blank for re-testing onboarding — it also kills 
 running for that account first (via `killThread`), since just clearing pending items alone would
 orphan a thread mid-blocking-call (its `ask_user`/`confirm` promise would never resolve).
 
-Proactive pushes (`maybeSurfaceNow`, a heartbeat firing) go out via `bridge.js`'s `notifyOrQueue`,
-not plain `notify` — confirmed directly as a real, silent loss otherwise: a reply generated in the
-few-second window around a disconnect (phone backgrounding, a network blip) used to just vanish,
-while `mainAgentTurn` had already recorded itself as having said it. `notifyOrQueue` queues the
-payload and flushes it the instant that user's next connection sets up. Deliberately not the
-default for every `notify()` call — transient status pushes (`task_working`, `browser_view`,
-`react`) would be actively wrong if replayed stale after a reconnect.
+## Per-thread memory
+Every thread — not just ones doing something standing/trackable — gets its own memory folder
+(`.memory/threads/<slug>/MEMORY.md`, plus room for related files), separate from global/site
+memory: `memory.js`'s `threadMemoryDir`/`ensureThreadMemoryDir`/`readThreadMemory`/
+`deleteThreadMemoryDir`. Unlike global memory, a thread writes this one itself, directly, with its
+own `shell` tool — it's the thread's own working notes about its own job, not yet a durable fact
+about the person. `slug` (an optional `run_thread` arg, purely descriptive — shows up in the
+threads list) names the folder; a thread that wasn't given one just uses its own `taskId`.
+
+Ending a thread — `kill_thread`, or `runTask` finishing on its own (MAX_TURNS/done/error) — is the
+one moment that folder is read back: `foldThreadMemoryIntoGlobal` in `agent.js` hands its contents
+(not the transcript) to the background updater to decide what's durable enough for the person's
+real long-term memory, then the folder is deleted. There's no reuse case — a thread that ends is
+just done, nothing picks its old folder back up later.
+
+## Threads tab (phone app)
+Read-only list of every thread currently alive for the signed-in account — name (its slug) and
+status (running/parked) only, no actions. `agent.js`'s `listThreads(userId)` backs
+`POST /threads/list` in `server.js` (same token-in-body auth as `/chat/clear`); `ui/text/app.js`
+fetches it when the threads screen opens (a header button next to the mode toggle) or its own
+refresh button is tapped — not pushed live. Killing or redirecting a thread stays a chat
+conversation with the main agent, not something this screen does.
+
+Every server→phone send (agent replies, wallet round trips, `browser_view` pushes) goes through
+one path in `bridge.js`: `sendToUser`/`request()` check the live socket's real `readyState`, not
+just whether one's in the map (a dead-but-not-yet-closed socket can look "open" for seconds), and
+fall through to a shared `outbound` queue that `setSocket()` flushes the instant that user's next
+connection lands. A `key` (e.g. `browser_view:${taskId}`, `task_working:${taskId}`) makes an entry
+latest-state-only — a later push for the same key overwrites the queued one — so a reconnect after
+several state changes gets the current truth, not a stale replay; everything else (replies) just
+appends and all of it delivers, in order. The client side (`ui/text/app.js`'s `sendOrQueue`) mirrors
+this for user→server sends. There is no real OS push (APNs/FCM) — none of this reaches a fully
+closed app with no socket at all; it only survives blips/backgrounding where the app reconnects.
 
 ## Local vs. production browser (`resolvePage` in `tools.js`)
 - **`LOCAL_CDP_URL`** — attach to your own already-running Chrome (real profile, saved logins,

@@ -83,19 +83,25 @@ export function addHeartbeat(userId, whenMs, note, sourceTaskId = null, kind = "
   return heartbeat;
 }
 
-// Every few hours, wake up with no specific reason and go see if there's anything worth doing or
-// saying — distinct from a `reminder` heartbeat, which always has a specific note attached. This
-// is what makes the assistant proactive by default rather than only when it happens to think of
-// something to set a reminder about. Kept mechanical (guaranteed re-arm in sweep(), not something
-// the model has to remember to re-set) precisely because relying on the model to re-schedule its
-// own standing pulse would let it silently lapse the first time a fire-turn gets distracted.
-export const PULSE_INTERVAL_MS = 60 * 60 * 1000; // 1h
+// Every 1-3 hours (randomized, not fixed — a pulse that always lands on the hour feels like a
+// cron job, not a friend thinking of you), wake up with no specific reason and go get to know
+// this person better: ask something genuine, figure out a goal they have that the assistant could
+// be working toward, anything that helps it be more useful unprompted later. Distinct from a
+// `reminder` heartbeat, which always has a specific note attached. Kept mechanical (guaranteed
+// re-arm in sweep(), not something the model has to remember to re-set) precisely because relying
+// on the model to re-schedule its own standing pulse would let it silently lapse the first time a
+// fire-turn gets distracted.
+export const PULSE_MIN_MS = 60 * 60 * 1000; // 1h
+export const PULSE_MAX_MS = 3 * 60 * 60 * 1000; // 3h
+export function randomPulseIntervalMs() {
+  return PULSE_MIN_MS + Math.floor(Math.random() * (PULSE_MAX_MS - PULSE_MIN_MS));
+}
 
 // Idempotent: seeds a standing pulse for this user if (and only if) they don't already have one
 // scheduled. Safe to call every turn (mainAgentTurn does) — cheap read, no-op after the first call
 // per user. This is also how already-onboarded users (from before pulses existed) pick one up:
 // lazily, on their next real interaction, rather than needing a backfill migration.
-export function ensurePulseSeeded(userId, intervalMs = PULSE_INTERVAL_MS) {
+export function ensurePulseSeeded(userId, intervalMs = randomPulseIntervalMs()) {
   const list = readAll(userId);
   if (list.some((h) => h.kind === "pulse")) return null;
   return addHeartbeat(userId, Date.now() + intervalMs, "", null, "pulse", intervalMs);
@@ -172,12 +178,13 @@ async function sweep() {
       let remaining = list.filter((h) => h.when > now);
       for (const h of due) {
         if (h.kind === "pulse") {
-          // Always re-arm off the CURRENT PULSE_INTERVAL_MS, not whatever was stored on the old
-          // item — carrying the stale value forward via `...h` meant a code change to the pulse
-          // cadence silently never took effect for anyone who already had a pulse scheduled
-          // (confirmed directly: dropping this to 1h left an existing pulse re-arming itself at
-          // its original 4h every time, forever).
-          remaining.push({ ...h, id: randomUUID().slice(0, 8), when: now + PULSE_INTERVAL_MS, intervalMs: PULSE_INTERVAL_MS, createdAt: Date.now() });
+          // Re-arm off a FRESH random interval, not whatever was stored on the old item —
+          // carrying a stale value forward via `...h` meant a code change to the pulse cadence
+          // silently never took effect for anyone who already had a pulse scheduled (confirmed
+          // directly: dropping this to 1h left an existing pulse re-arming itself at its original
+          // 4h every time, forever). Randomized each time on purpose — see randomPulseIntervalMs.
+          const nextIntervalMs = randomPulseIntervalMs();
+          remaining.push({ ...h, id: randomUUID().slice(0, 8), when: now + nextIntervalMs, intervalMs: nextIntervalMs, createdAt: Date.now() });
         }
       }
       writeAll(userId, remaining);

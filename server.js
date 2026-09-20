@@ -38,7 +38,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, sendToUser } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks, listThreads } from "./agent.js";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
@@ -294,6 +294,36 @@ httpServer.on("request", (req, res) => {
       })
       .catch((e) => {
         diagLog(`[server] /account/location — bad request: ${String(e.message ?? e)}`);
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  // Threads tab (phone app) — read-only list of what's currently alive for this account, refreshed
+  // on open/pull-to-refresh, not pushed live. Name + status only, by request; nothing here about
+  // killing/redirecting one — that stays a chat conversation with the main agent.
+  if (pathname === "/threads/list" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/threads/list" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ threads: listThreads(userId) }));
+      })
+      .catch(() => {
         res.writeHead(400);
         res.end();
       });

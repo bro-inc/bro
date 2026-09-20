@@ -66,6 +66,12 @@ const libraryInput = document.getElementById("libraryInput");
 const walletOverlay = document.getElementById("walletOverlay");
 const walletSheetBody = document.getElementById("sheetBody");
 
+const threadsBtn = document.getElementById("threadsBtn");
+const threadsScreen = document.getElementById("threadsScreen");
+const threadsCloseBtn = document.getElementById("threadsCloseBtn");
+const threadsRefreshBtn = document.getElementById("threadsRefreshBtn");
+const threadsList = document.getElementById("threadsList");
+
 const voiceScreen = document.getElementById("voiceScreen");
 const modeToggleBtn = document.getElementById("modeToggleBtn");
 const voiceModeToggleBtn = document.getElementById("voiceModeToggleBtn");
@@ -225,6 +231,53 @@ async function resetAccount() {
 resetAccountBtn.addEventListener("click", () => {
   if (confirm("Reset this account's memory, reminders, and chat history? This can't be undone.")) resetAccount();
 });
+
+// Read-only "what's alive right now" list (server.js /threads/list) — name + status only, no
+// actions. Refreshed on open / on the manual refresh button, not pushed live.
+function renderThreads(threads) {
+  threadsList.innerHTML = "";
+  if (!threads.length) {
+    threadsList.innerHTML = `<div class="threads-empty">Nothing running right now.</div>`;
+    return;
+  }
+  for (const t of threads) {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    const name = document.createElement("div");
+    name.className = "thread-name";
+    name.textContent = t.name;
+    const status = document.createElement("div");
+    status.className = `thread-status ${t.status}`;
+    status.textContent = t.status === "parked" ? "Parked" : "Running";
+    row.appendChild(name);
+    row.appendChild(status);
+    threadsList.appendChild(row);
+  }
+}
+
+async function refreshThreads() {
+  threadsList.innerHTML = `<div class="threads-empty">Loading...</div>`;
+  try {
+    const res = await fetch(`${API_BASE}/threads/list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken }),
+    });
+    if (!res.ok) throw new Error(`threads/list failed (${res.status})`);
+    const { threads } = await res.json();
+    renderThreads(threads || []);
+  } catch (e) {
+    console.error("[threads] refresh failed", e);
+    threadsList.innerHTML = `<div class="threads-empty">Couldn't load threads — check your connection.</div>`;
+  }
+}
+
+threadsBtn.addEventListener("click", () => {
+  threadsScreen.classList.remove("hidden");
+  refreshThreads();
+});
+threadsCloseBtn.addEventListener("click", () => threadsScreen.classList.add("hidden"));
+threadsRefreshBtn.addEventListener("click", () => refreshThreads());
 
 googleBtn.addEventListener("click", async () => {
   if (!GoogleSignIn) {
@@ -626,6 +679,18 @@ function buildBrowserCard(taskId, state, liveUrl) {
   return entry;
 }
 
+// The live view is a persistent CDP stream inside the iframe, not something our socket re-pushes
+// on every update (see handleBrowserView) — so if the app was backgrounded/killed and the stream
+// died with it, reconnecting the bridge socket alone doesn't bring the picture back. Called every
+// time connectBridge's "open" fires, which covers exactly the case we care about: the app is back
+// in front of the person right now, so any still-open card should show the current page, not
+// whatever was on screen when the connection dropped.
+function refreshBrowserCards() {
+  for (const entry of browserCards.values()) {
+    if (entry.frame && entry.liveUrl && !entry.card.classList.contains("closed")) entry.frame.src = entry.liveUrl;
+  }
+}
+
 function persistCard(taskId, state, liveUrl) {
   const existing = chatLog.find((m) => m.kind === "card" && m.taskId === taskId);
   if (existing) { existing.state = state; if (liveUrl) existing.liveUrl = liveUrl; }
@@ -691,6 +756,7 @@ function connectBridge() {
   ws.addEventListener("open", () => {
     setHeaderStatus("Online");
     sendClientIdle();
+    refreshBrowserCards();
     if (pendingOutbound) {
       const payload = pendingOutbound;
       pendingOutbound = null;

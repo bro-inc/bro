@@ -172,7 +172,12 @@ async function sweep() {
       let remaining = list.filter((h) => h.when > now);
       for (const h of due) {
         if (h.kind === "pulse") {
-          remaining.push({ ...h, id: randomUUID().slice(0, 8), when: now + (h.intervalMs || PULSE_INTERVAL_MS), createdAt: Date.now() });
+          // Always re-arm off the CURRENT PULSE_INTERVAL_MS, not whatever was stored on the old
+          // item — carrying the stale value forward via `...h` meant a code change to the pulse
+          // cadence silently never took effect for anyone who already had a pulse scheduled
+          // (confirmed directly: dropping this to 1h left an existing pulse re-arming itself at
+          // its original 4h every time, forever).
+          remaining.push({ ...h, id: randomUUID().slice(0, 8), when: now + PULSE_INTERVAL_MS, intervalMs: PULSE_INTERVAL_MS, createdAt: Date.now() });
         }
       }
       writeAll(userId, remaining);

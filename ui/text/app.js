@@ -72,6 +72,15 @@ const threadsList = document.getElementById("threadsList");
 const bottomTabs = document.getElementById("bottomTabs");
 const tabChatBtn = document.getElementById("tabChatBtn");
 const tabThreadsBtn = document.getElementById("tabThreadsBtn");
+const tabMemoryBtn = document.getElementById("tabMemoryBtn");
+
+const memoryScreen = document.getElementById("memoryScreen");
+const memoryRefreshBtn = document.getElementById("memoryRefreshBtn");
+const memoryFilesList = document.getElementById("memoryFilesList");
+const memoryFileScreen = document.getElementById("memoryFileScreen");
+const memoryFileBackBtn = document.getElementById("memoryFileBackBtn");
+const memoryFileTitle = document.getElementById("memoryFileTitle");
+const memoryFileContent = document.getElementById("memoryFileContent");
 
 const voiceScreen = document.getElementById("voiceScreen");
 const modeToggleBtn = document.getElementById("modeToggleBtn");
@@ -200,6 +209,8 @@ async function signOut() {
   messageList.innerHTML = "";
   chatScreen.classList.add("hidden");
   threadsScreen.classList.add("hidden");
+  memoryScreen.classList.add("hidden");
+  memoryFileScreen.classList.add("hidden");
   bottomTabs.classList.add("hidden");
   voiceScreen.classList.add("hidden"); // in case sign-out happens while in voice mode
   loginScreen.classList.remove("hidden");
@@ -296,15 +307,84 @@ let activeTab = "chat";
 function applyTab(tab) {
   activeTab = tab;
   const isThreads = tab === "threads";
-  chatScreen.classList.toggle("hidden", isThreads || mode === "voice");
+  const isMemory = tab === "memory";
+  chatScreen.classList.toggle("hidden", isThreads || isMemory || mode === "voice");
   threadsScreen.classList.toggle("hidden", !isThreads || mode === "voice");
-  tabChatBtn.classList.toggle("active", !isThreads);
+  memoryScreen.classList.toggle("hidden", !isMemory || mode === "voice");
+  if (!isMemory) memoryFileScreen.classList.add("hidden"); // leaving the tab always drops back to the file list, not a stale open file
+  tabChatBtn.classList.toggle("active", !isThreads && !isMemory);
   tabThreadsBtn.classList.toggle("active", isThreads);
-  if (isThreads && mode !== "voice") refreshThreads();
+  tabMemoryBtn.classList.toggle("active", isMemory);
+  if (mode === "voice") return;
+  if (isThreads) refreshThreads();
+  if (isMemory) refreshMemory();
 }
 tabChatBtn.addEventListener("click", () => applyTab("chat"));
 tabThreadsBtn.addEventListener("click", () => applyTab("threads"));
+tabMemoryBtn.addEventListener("click", () => applyTab("memory"));
 threadsRefreshBtn.addEventListener("click", () => refreshThreads());
+memoryRefreshBtn.addEventListener("click", () => refreshMemory());
+
+// Memory tab — list every file under .memory/ (server.js /memory/list), tap one to read it
+// (server.js /memory/read). Read-only, same refresh-on-open pattern as the threads tab.
+function renderMemoryFiles(files) {
+  memoryFilesList.innerHTML = "";
+  if (!files.length) {
+    memoryFilesList.innerHTML = `<div class="threads-empty">Nothing saved yet.</div>`;
+    return;
+  }
+  for (const path of files) {
+    const row = document.createElement("div");
+    row.className = "thread-row memory-file-row";
+    row.style.cursor = "pointer";
+    const text = document.createElement("div");
+    text.className = "thread-text";
+    const name = document.createElement("div");
+    name.className = "thread-name";
+    name.textContent = path;
+    text.appendChild(name);
+    row.appendChild(text);
+    row.addEventListener("click", () => openMemoryFile(path));
+    memoryFilesList.appendChild(row);
+  }
+}
+
+async function refreshMemory() {
+  memoryFilesList.innerHTML = `<div class="threads-empty">Loading...</div>`;
+  try {
+    const res = await fetch(`${API_BASE}/memory/list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken }),
+    });
+    if (!res.ok) throw new Error(`memory/list failed (${res.status})`);
+    const { files } = await res.json();
+    renderMemoryFiles(files || []);
+  } catch (e) {
+    console.error("[memory] refresh failed", e);
+    memoryFilesList.innerHTML = `<div class="threads-empty">Couldn't load memory — check your connection.</div>`;
+  }
+}
+
+async function openMemoryFile(path) {
+  memoryFileTitle.textContent = path;
+  memoryFileContent.textContent = "Loading...";
+  memoryFileScreen.classList.remove("hidden");
+  try {
+    const res = await fetch(`${API_BASE}/memory/read`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, path }),
+    });
+    if (!res.ok) throw new Error(`memory/read failed (${res.status})`);
+    const { content } = await res.json();
+    memoryFileContent.textContent = content || "(empty)";
+  } catch (e) {
+    console.error("[memory] read failed", e);
+    memoryFileContent.textContent = "Couldn't load this file — check your connection.";
+  }
+}
+memoryFileBackBtn.addEventListener("click", () => memoryFileScreen.classList.add("hidden"));
 
 googleBtn.addEventListener("click", async () => {
   if (!GoogleSignIn) {

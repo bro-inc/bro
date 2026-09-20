@@ -215,3 +215,49 @@ export function getOnboardingStage(userId) {
 export function setOnboardingStage(userId, stage) {
   fs.writeFileSync(onboardingFile(userId), JSON.stringify({ stage }, null, 2));
 }
+
+// Read-only browsing for the phone app's memory tab — every real memory file under `.memory/`,
+// relative paths only, sorted so MEMORY.md/GOALS.md/persona.md lead (the ones people actually
+// want to check first) ahead of the sites/threads subtrees. `onboarding.json` is internal
+// bookkeeping, not memory content, so it's left out.
+const MEMORY_FILE_ORDER = ["MEMORY.md", "GOALS.md", "persona.md"];
+export function listMemoryFiles(userId) {
+  const root = memoryDir(userId);
+  const out = [];
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (relPath === "onboarding.json") continue;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), relPath);
+      else out.push(relPath);
+    }
+  };
+  walk(root, "");
+  out.sort((a, b) => {
+    const ia = MEMORY_FILE_ORDER.indexOf(a);
+    const ib = MEMORY_FILE_ORDER.indexOf(b);
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    return a.localeCompare(b);
+  });
+  return out;
+}
+
+// One file's content by its relative path (as listMemoryFiles returns it). Resolves and checks
+// the real path stays under memoryDir — relPath comes from the phone app, over the network, so
+// it's untrusted input even though it's normally just echoing back what listMemoryFiles gave it.
+export function readMemoryFile(userId, relPath) {
+  const root = memoryDir(userId);
+  const full = path.resolve(root, String(relPath || ""));
+  if (full !== root && !full.startsWith(root + path.sep)) return null;
+  try {
+    return fs.readFileSync(full, "utf8");
+  } catch {
+    return null;
+  }
+}

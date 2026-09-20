@@ -1174,3 +1174,21 @@ html, body {
   font-size: 14px;
   padding: 40px 20px;
 }
+
+/* ---- Memory tab (read-only .memory/ browser) ---- */
+.memory-file-row .thread-name { -webkit-line-clamp: 1; } /* a file path, not a description — one line is enough */
+
+.memory-file-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px calc(env(safe-area-inset-bottom, 0px) + 14px + var(--tabbar-h));
+}
+.memory-file-body pre {
+  margin: 0;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

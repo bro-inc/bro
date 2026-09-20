@@ -162,8 +162,33 @@
     <main class="threads-list" id="threadsList"></main>
   </div>
 
-  <!-- Bottom tab bar — switches between the chat and threads screens (both text-mode-only; hidden
-       entirely in voice mode, which has its own full-screen toggle from the chat header). -->
+  <!-- Memory tab — read-only browsing of everything under .memory/ (server.js /memory/list +
+       /memory/read): what the assistant's actually built about you, so you can check it and
+       give feedback fast without spelunking the server yourself. -->
+  <div class="threads-screen hidden" id="memoryScreen">
+    <header class="threads-header">
+      <div class="threads-header-name">Memory</div>
+      <button class="reset-account-btn" id="memoryRefreshBtn" type="button" aria-label="Refresh">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path d="M20 11A8 8 0 1 0 18.3 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+    <main class="threads-list" id="memoryFilesList"></main>
+  </div>
+
+  <!-- One memory file, full screen (opened from memoryFilesList). Plain text, read-only. -->
+  <div class="threads-screen hidden" id="memoryFileScreen">
+    <header class="threads-header">
+      <button class="signout-btn" id="memoryFileBackBtn" type="button" aria-label="Back">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="threads-header-name" id="memoryFileTitle"></div>
+      <div style="width:34px"></div>
+    </header>
+    <main class="memory-file-body"><pre id="memoryFileContent"></pre></main>
+  </div>
+
+  <!-- Bottom tab bar — switches between the chat, threads, and memory screens (all text-mode-only;
+       hidden entirely in voice mode, which has its own full-screen toggle from the chat header). -->
   <nav class="bottom-tabs hidden" id="bottomTabs">
     <button class="tab-btn active" id="tabChatBtn" type="button" aria-label="Messages">
       <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 4h16v13H8l-4 4V4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
@@ -172,6 +197,10 @@
     <button class="tab-btn" id="tabThreadsBtn" type="button" aria-label="Threads">
       <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>Threads</span>
+    </button>
+    <button class="tab-btn" id="tabMemoryBtn" type="button" aria-label="Memory">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 19V6a2 2 0 0 1 2-2h9l5 5v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>Memory</span>
     </button>
   </nav>
 

@@ -42,6 +42,7 @@ import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDn
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
+import { listMemoryFiles, readMemoryFile } from "./memory.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { setUserTimezone } from "./userSettings.js";
 import tzlookup from "tz-lookup";
@@ -322,6 +323,63 @@ httpServer.on("request", (req, res) => {
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ threads: listThreads(userId) }));
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  // Memory tab (phone app) — read-only browsing of everything under this account's `.memory/`
+  // (memory.js), so the person can actually see what's been built about them without spelunking
+  // the server's disk themselves. /memory/list returns every file's relative path; /memory/read
+  // returns one file's raw content, by that same relative path.
+  if ((pathname === "/memory/list" || pathname === "/memory/read") && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/memory/list" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ files: listMemoryFiles(userId) }));
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  if (pathname === "/memory/read" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token, path: relPath }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const content = readMemoryFile(userId, relPath);
+        if (content === null) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ content }));
       })
       .catch(() => {
         res.writeHead(400);

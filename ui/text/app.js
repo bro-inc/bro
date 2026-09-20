@@ -66,11 +66,12 @@ const libraryInput = document.getElementById("libraryInput");
 const walletOverlay = document.getElementById("walletOverlay");
 const walletSheetBody = document.getElementById("sheetBody");
 
-const threadsBtn = document.getElementById("threadsBtn");
 const threadsScreen = document.getElementById("threadsScreen");
-const threadsCloseBtn = document.getElementById("threadsCloseBtn");
 const threadsRefreshBtn = document.getElementById("threadsRefreshBtn");
 const threadsList = document.getElementById("threadsList");
+const bottomTabs = document.getElementById("bottomTabs");
+const tabChatBtn = document.getElementById("tabChatBtn");
+const tabThreadsBtn = document.getElementById("tabThreadsBtn");
 
 const voiceScreen = document.getElementById("voiceScreen");
 const modeToggleBtn = document.getElementById("modeToggleBtn");
@@ -198,6 +199,8 @@ async function signOut() {
   chatLog = [];
   messageList.innerHTML = "";
   chatScreen.classList.add("hidden");
+  threadsScreen.classList.add("hidden");
+  bottomTabs.classList.add("hidden");
   voiceScreen.classList.add("hidden"); // in case sign-out happens while in voice mode
   loginScreen.classList.remove("hidden");
 }
@@ -243,13 +246,27 @@ function renderThreads(threads) {
   for (const t of threads) {
     const row = document.createElement("div");
     row.className = "thread-row";
-    const name = document.createElement("div");
-    name.className = "thread-name";
-    name.textContent = t.name;
+
+    const text = document.createElement("div");
+    text.className = "thread-text";
+    const desc = document.createElement("div");
+    desc.className = "thread-name";
+    desc.textContent = t.description || t.name; // description (run_thread's prompt) always exists in practice
+    text.appendChild(desc);
+    // Only a real, main-given slug is worth its own line — a thread nobody named just falls
+    // back to its taskId as `name`, which isn't meaningful to show twice.
+    if (t.name && t.name !== t.thread_id) {
+      const slug = document.createElement("div");
+      slug.className = "thread-slug";
+      slug.textContent = t.name;
+      text.appendChild(slug);
+    }
+
     const status = document.createElement("div");
     status.className = `thread-status ${t.status}`;
     status.textContent = t.status === "parked" ? "Parked" : "Running";
-    row.appendChild(name);
+
+    row.appendChild(text);
     row.appendChild(status);
     threadsList.appendChild(row);
   }
@@ -272,11 +289,21 @@ async function refreshThreads() {
   }
 }
 
-threadsBtn.addEventListener("click", () => {
-  threadsScreen.classList.remove("hidden");
-  refreshThreads();
-});
-threadsCloseBtn.addEventListener("click", () => threadsScreen.classList.add("hidden"));
+// Bottom tab bar — Messages/Threads, independent of the text/voice mode toggle (applyMode,
+// below): the tab bar itself only ever shows in text mode (voice is still its own full-screen
+// takeover), but which of chatScreen/threadsScreen is underneath is tracked separately here.
+let activeTab = "chat";
+function applyTab(tab) {
+  activeTab = tab;
+  const isThreads = tab === "threads";
+  chatScreen.classList.toggle("hidden", isThreads || mode === "voice");
+  threadsScreen.classList.toggle("hidden", !isThreads || mode === "voice");
+  tabChatBtn.classList.toggle("active", !isThreads);
+  tabThreadsBtn.classList.toggle("active", isThreads);
+  if (isThreads && mode !== "voice") refreshThreads();
+}
+tabChatBtn.addEventListener("click", () => applyTab("chat"));
+tabThreadsBtn.addEventListener("click", () => applyTab("threads"));
 threadsRefreshBtn.addEventListener("click", () => refreshThreads());
 
 googleBtn.addEventListener("click", async () => {
@@ -1281,7 +1308,11 @@ function applyMode(next, { persist = true } = {}) {
   mode = next;
   if (persist) { try { localStorage.setItem("bro_mode", mode); } catch {} }
   const isVoice = mode === "voice";
-  chatScreen.classList.toggle("hidden", isVoice);
+  // The bottom tab bar (Messages/Threads) only exists in text mode — voice is still its own
+  // full-screen takeover, same as before. Re-apply whichever tab was active so switching back
+  // from voice lands on the right one instead of always resetting to chat.
+  bottomTabs.classList.toggle("hidden", isVoice);
+  applyTab(activeTab);
   voiceScreen.classList.toggle("hidden", !isVoice);
   voiceScreen.classList.toggle("native", !!BroBackground);
   proximityBadge.classList.toggle("hidden", !BroBackground);

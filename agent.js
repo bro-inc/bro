@@ -775,6 +775,10 @@ export function listThreads(userId) {
   return [...running.entries()].map(([taskId, t]) => ({
     thread_id: taskId,
     name: t.slug || taskId,
+    // `prompt` (run_thread's own required arg) always exists — this is what actually reads as a
+    // real description ("helping find a necklace for Mom"), unlike `name` which is often just the
+    // taskId for a thread main never bothered to slug.
+    description: t.prompt || "",
     status: parkedTasks.has(taskId) ? "parked" : "running",
   }));
 }

@@ -8,6 +8,7 @@
   --text-dim: #8e8e93;
   --online: #34c759;
   --border: #ececee;
+  --tabbar-h: 56px; /* bottom-tabs' own content height, excluding the safe-area inset it adds itself */
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -231,7 +232,9 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px calc(env(safe-area-inset-bottom, 0px) + 8px);
+  /* The bottom-tabs bar sits fixed on top of this screen's own bottom edge — reserve its height
+     (plus the safe-area inset it adds for itself) so it never covers the composer. */
+  padding: 8px 10px calc(env(safe-area-inset-bottom, 0px) + 8px + var(--tabbar-h));
   border-top: 1px solid var(--border);
   flex-shrink: 0;
   background: var(--bg);
@@ -386,7 +389,7 @@ html, body {
 .reaction-opt:active { transform: scale(1.25); }
 
 @media (min-width: 481px) {
-  .chat-screen, .login-screen { border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+  .chat-screen, .login-screen, .threads-screen, .bottom-tabs { border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
 }
 
 .hidden { display: none !important; }
@@ -1073,32 +1076,14 @@ html, body {
 .voice-screen.native .voice-mic-btn,
 .voice-screen.native .voice-status { display: none; }
 
-/* ---- Threads screen (read-only "what's alive" list) ---- */
-.threads-btn {
-  background: none;
-  border: none;
-  border-radius: 50%;
-  width: 34px;
-  height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--purple);
-  flex-shrink: 0;
-  cursor: pointer;
-}
-.threads-btn:active { background: var(--purple-pale); }
-
+/* ---- Threads tab (read-only "what's alive" list) ---- */
 .threads-screen {
-  position: fixed;
-  inset: 0;
   display: flex;
   flex-direction: column;
   height: 100dvh;
   max-width: 480px;
   margin: 0 auto;
   background: var(--bg);
-  z-index: 30;
 }
 
 .threads-header {
@@ -1115,8 +1100,38 @@ html, body {
 .threads-list {
   flex: 1;
   overflow-y: auto;
-  padding: 10px 14px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  /* Same bottom-tabs reserve as .composer, above. */
+  padding: 10px 14px calc(env(safe-area-inset-bottom, 0px) + 14px + var(--tabbar-h));
 }
+
+/* ---- Bottom tab bar (Messages / Threads) ---- */
+.bottom-tabs {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  max-width: 480px;
+  margin: 0 auto;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  padding: 6px 0 calc(env(safe-area-inset-bottom, 0px) + 6px);
+  z-index: 40;
+}
+.tab-btn {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  padding: 4px 0;
+  cursor: pointer;
+}
+.tab-btn span { font-size: 11px; font-weight: 500; }
+.tab-btn.active { color: var(--purple); }
 
 .thread-row {
   display: flex;
@@ -1125,15 +1140,23 @@ html, body {
   padding: 12px 4px;
   border-bottom: 1px solid var(--border);
 }
-.thread-row .thread-name {
+.thread-text {
   flex: 1;
   min-width: 0;
+}
+.thread-text .thread-name {
   font-size: 15px;
   font-weight: 500;
   color: var(--text);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.thread-text .thread-slug {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-dim);
 }
 .thread-status {
   font-size: 12px;

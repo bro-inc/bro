@@ -165,3 +165,64 @@ export function deleteFile(userId, name) {
   delete manifest[n];
   writeManifest(userId, manifest);
 }
+
+// Recursive listing of the ENTIRE workspace, dotfiles included — the phone app's Memory tab uses
+// this so people can see everything actually built for them (the .memory/ notebook, but also
+// whatever else a thread wrote directly into the workspace — a `README.md`/`degree-progress.md`
+// style folder a context-gathering thread made, not just top-level files). Deliberately different
+// from `listFiles` above, which stays flat/non-recursive and hides dotfiles — that one's for the
+// MODEL's own use (list_files), this one's for a person actually looking. Excludes `.tmp` (shell
+// scratch space), `_manifest.json`, and `onboarding.json` (internal bookkeeping, not something
+// built for them).
+// Directory names to skip anywhere in the tree — build/package-manager scratch, not anything
+// built FOR the person. Confirmed directly as a real problem: a thread's `pip install` leaves
+// `Library/Caches/pip/...` (macOS pip cache dir; `.cache/pip` on Linux/Railway) behind — `HOME` is
+// set to the workspace itself for the shell sandbox (tools.js's runShell) — and without this
+// filter that alone was hundreds of opaque cache blobs burying the actual content.
+const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", "__pycache__", "node_modules", ".git"]);
+export function listWorkspaceFilesRecursive(userId) {
+  const root = workspaceDir(userId);
+  const out = [];
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".tmp" || entry.name === "_manifest.json" || entry.name === "onboarding.json") continue;
+      if (entry.isDirectory() && WORKSPACE_JUNK_DIRS.has(entry.name)) continue;
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), relPath);
+      else out.push(relPath);
+    }
+  };
+  walk(root, "");
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+// True for anything worth showing as text in the Memory tab's viewer — everything else (a PDF, an
+// image, a saved-page .html dump) gets a "can't preview" message instead of raw/garbled bytes.
+function isTextPreviewable(name) {
+  const mime = guessMime(name);
+  return mime.startsWith("text/") || mime === "application/json" || /\.(md|html|htm|log|js|css|csv)$/i.test(name);
+}
+
+// One workspace file's content by its relative path (as listWorkspaceFilesRecursive returns it).
+// Resolves and checks the real path stays under the workspace root — relPath comes from the phone
+// app, over the network, so it's untrusted even though it's normally just echoing back what
+// listWorkspaceFilesRecursive gave it. Returns { binary: true } instead of content for anything
+// not text-previewable, rather than dumping raw bytes as mangled "text".
+export function readWorkspaceFileForDisplay(userId, relPath) {
+  const root = workspaceDir(userId);
+  const full = path.resolve(root, String(relPath || ""));
+  if (full !== root && !full.startsWith(root + path.sep)) return null;
+  if (!isTextPreviewable(relPath)) return { binary: true };
+  try {
+    return { content: fs.readFileSync(full, "utf8") };
+  } catch {
+    return null;
+  }
+}

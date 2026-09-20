@@ -42,7 +42,7 @@ import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDn
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
-import { listMemoryFiles, readMemoryFile } from "./memory.js";
+import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay } from "./files.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { setUserTimezone } from "./userSettings.js";
 import tzlookup from "tz-lookup";
@@ -331,10 +331,11 @@ httpServer.on("request", (req, res) => {
     return;
   }
 
-  // Memory tab (phone app) — read-only browsing of everything under this account's `.memory/`
-  // (memory.js), so the person can actually see what's been built about them without spelunking
-  // the server's disk themselves. /memory/list returns every file's relative path; /memory/read
-  // returns one file's raw content, by that same relative path.
+  // Memory tab (phone app) — read-only browsing of the WHOLE per-user file workspace (files.js),
+  // not just `.memory/` — a context-gathering thread's own README/notes folder (not under
+  // `.memory/`) is exactly the kind of thing people want to see here too. /memory/list returns
+  // every file's relative path; /memory/read returns one file's content (or a `binary: true`
+  // marker for anything not worth showing as text), by that same relative path.
   if ((pathname === "/memory/list" || pathname === "/memory/read") && req.method === "OPTIONS") {
     setCorsHeaders(res);
     res.writeHead(204);
@@ -353,7 +354,7 @@ httpServer.on("request", (req, res) => {
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ files: listMemoryFiles(userId) }));
+        res.end(JSON.stringify({ files: listWorkspaceFilesRecursive(userId) }));
       })
       .catch(() => {
         res.writeHead(400);
@@ -372,14 +373,14 @@ httpServer.on("request", (req, res) => {
           res.end();
           return;
         }
-        const content = readMemoryFile(userId, relPath);
-        if (content === null) {
+        const result = readWorkspaceFileForDisplay(userId, relPath);
+        if (result === null) {
           res.writeHead(404);
           res.end();
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ content }));
+        res.end(JSON.stringify(result));
       })
       .catch(() => {
         res.writeHead(400);

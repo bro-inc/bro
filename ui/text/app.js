@@ -377,8 +377,8 @@ async function openMemoryFile(path) {
       body: JSON.stringify({ token: currentSessionToken, path }),
     });
     if (!res.ok) throw new Error(`memory/read failed (${res.status})`);
-    const { content } = await res.json();
-    memoryFileContent.textContent = content || "(empty)";
+    const { content, binary } = await res.json();
+    memoryFileContent.textContent = binary ? "Can't preview this file type here." : (content || "(empty)");
   } catch (e) {
     console.error("[memory] read failed", e);
     memoryFileContent.textContent = "Couldn't load this file — check your connection.";

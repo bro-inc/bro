@@ -3,7 +3,7 @@ import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget } from "./tools.js";
 import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threadStateStore.js";
-import { listFiles, readThreadNote, writeThreadNote } from "./files.js";
+import { listFiles, readThreadNote, writeThreadNote, deleteThreadNote, threadScratchDir, deleteThreadScratch } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
@@ -3261,6 +3261,21 @@ const FILE_WORKSPACE_BLOCK =
   "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. " +
   "Whenever you save a whole folder of related files (research on something, a batch of notes), always add a README.md in it — a short description of what it is and what's actually in it — so a future thread (or the main agent) glancing at the workspace can tell at a glance whether it's worth digging into, without you having to say anything out loud right now. ";
 
+// `taskId`-scoped, because everything ELSE saved in the workspace is presumed worth keeping —
+// there's no cleanup for it otherwise. Confirmed directly as a real problem: a shopping thread's
+// own working files ("polo-shirts.txt", "shirts.txt" — page text dumped out just to grep/read back
+// the same day) had nowhere else to go, so they landed in the workspace root and sat there forever,
+// clutter in the Memory tab with zero chance of being useful again. This folder is the opposite —
+// deleted outright the moment this thread ends (agent.js's runTask, in its `finally`).
+function scratchBlock(taskId) {
+  return (
+    `If you're only saving something to read/grep back today — not because it's actually worth ` +
+    `keeping — use \`scratch/${taskId}/\` instead of the workspace root. Everything in there gets ` +
+    `deleted automatically once you're done; nothing you actually want kept (a résumé, real notes, ` +
+    `a folder worth a README) belongs in it. `
+  );
+}
+
 const MEMORY_BLOCK =
   "There's a long-term memory about this person. A site's saved notes load on their own when you navigate: watch for `site_memory` on the navigate result (\"you ordered a large pepperoni + garlic knots here last time\", \"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and use it. " +
   "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
@@ -3287,7 +3302,7 @@ const VOICE_PERSONA_BLOCK =
 // (that also hid the live-browser card — deliberately NOT reintroduced; the card always shows,
 // on purpose, so this stays watchable) — it only changes which of the two thread personalities
 // applies: working alongside the person right now, or quietly gathering context for later.
-function threadSystemPrompt(userId, gatheringContext = false) {
+function threadSystemPrompt(userId, gatheringContext = false, taskId = null) {
   // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
   // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
   // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
@@ -3314,6 +3329,7 @@ function threadSystemPrompt(userId, gatheringContext = false) {
     BROWSER_TOOLS_BLOCK +
     VOICE_ONLY_BLOCK +
     FILE_WORKSPACE_BLOCK +
+    (taskId ? scratchBlock(taskId) : "") +
     MEMORY_BLOCK +
     CREDENTIALS_BLOCK +
     VOICE_PERSONA_BLOCK
@@ -3387,7 +3403,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // when the thread started. Cheap (one small file read + string concat), so it's done every turn,
   // not just right after compactThreadHistory runs — "always in context" means always, not just
   // right after a trim.
-  const baseSystemPrompt = threadSystemPrompt(userId, gatheringContext);
+  const baseSystemPrompt = threadSystemPrompt(userId, gatheringContext, taskId);
 
   // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
   // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
@@ -3677,6 +3693,11 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     // with it; a leftover file on disk is deliberately the ONLY signal resumeInterruptedTasks acts
     // on (see threadStateStore.js's header).
     if (!standalone) deleteThreadState(taskId);
+    // This thread is genuinely done — its own compact note and scratch space (files.js) were only
+    // ever for ITS use while it ran, never meant to be picked up again. Cheap to just always call
+    // these; both are no-ops if the thread never wrote to either.
+    deleteThreadNote(userId, taskId);
+    deleteThreadScratch(userId, taskId);
     benchReport(Date.now() - runStartedAt);
   }
 

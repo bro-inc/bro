@@ -179,9 +179,9 @@ export function deleteFile(userId, name) {
 // itself for the shell sandbox (tools.js's runShell), so `pip install` leaves
 // `Library/Caches/pip/...` (macOS) or `.cache/pip` (Linux/Railway) behind, and `npm install`
 // leaves `.npm/...` — without this filter, either one alone was hundreds of opaque cache blobs
-// burying the actual content. `.thread-notes` (below) is excluded for a different reason — it's
-// not junk, it's just not for a person to read; see its own comment.
-const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", ".npm", "__pycache__", "node_modules", ".git", ".thread-notes"]);
+// burying the actual content. `.thread-notes` and `scratch` (below) are excluded for a different
+// reason each — see their own comments; neither is junk in the same sense as the rest of this set.
+const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", ".npm", "__pycache__", "node_modules", ".git", ".thread-notes", "scratch"]);
 export function listWorkspaceFilesRecursive(userId) {
   const root = workspaceDir(userId);
   const out = [];
@@ -234,10 +234,10 @@ export function readWorkspaceFileForDisplay(userId, relPath) {
 // Exists purely so a long-running thread (tracking something over many turns, e.g. "help me
 // prepare for my robotics quiz") doesn't have to keep its entire growing message history live in
 // context forever; this is what gets checked instead once older turns are trimmed out. Scoped to
-// one taskId and never reused after that thread ends (no "pick this back up later" case) — nothing
-// deletes it explicitly, but a stale one from a long-dead taskId is just an orphaned few hundred
-// bytes, not worth the bookkeeping to clean up. Not for a person to read (excluded from the Memory
-// tab's listing, above) — it's the thread's own working note to itself, not a record of anything.
+// one taskId and never reused after that thread ends (no "pick this back up later" case) — deleted
+// outright when it does (`deleteThreadNote`, called from agent.js's runTask). Not for a person to
+// read (excluded from the Memory tab's listing, above) — it's the thread's own working note to
+// itself, not a record of anything.
 function threadNoteFile(userId, taskId) {
   const dir = path.join(workspaceDir(userId), ".thread-notes");
   fs.mkdirSync(dir, { recursive: true });
@@ -254,4 +254,27 @@ export function readThreadNote(userId, taskId) {
 
 export function writeThreadNote(userId, taskId, text) {
   fs.writeFileSync(threadNoteFile(userId, taskId), String(text || "").trim() + "\n");
+}
+
+export function deleteThreadNote(userId, taskId) {
+  fs.rmSync(threadNoteFile(userId, taskId), { force: true });
+}
+
+// A thread's own scratch space — for a file it's only saving to read/grep back TODAY (a page's
+// text dumped out to search through, a batch of scraped listings), not because it's actually worth
+// keeping. Confirmed directly as a real problem otherwise: a shopping thread's own "polo-shirts.txt"/
+// "shirts.txt" working files had nowhere else to go, so they landed straight in the workspace root
+// and sat there forever — clutter in the Memory tab, with zero chance of being useful again once
+// that one task was done. `scratch/<taskId>/` keeps that separate (and per-thread, since several
+// threads share one workspace) and `deleteThreadScratch` (called when the thread ends, agent.js's
+// runTask) actually cleans it up, unlike a workspace file saved anywhere else, which is presumed
+// worth keeping unless a thread explicitly deletes it itself.
+export function threadScratchDir(userId, taskId) {
+  const dir = path.join(workspaceDir(userId), "scratch", assertPlainName(taskId));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function deleteThreadScratch(userId, taskId) {
+  fs.rmSync(path.join(workspaceDir(userId), "scratch", assertPlainName(taskId)), { recursive: true, force: true });
 }

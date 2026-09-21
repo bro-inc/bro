@@ -127,6 +127,13 @@ person can browse all of it in the Memory tab. A thread that saves a whole folde
 is told to always add a `README.md` describing what's in it, so a future thread or main can tell at
 a glance whether it's worth digging into.
 
+A thread also gets its own `scratch/<taskId>/` (`files.js`'s `threadScratchDir`) for anything it's
+only saving to read/grep back the same day — page text dumped out to search through, a batch of
+scraped listings — never worth keeping. Deleted outright (along with its compact note, above) the
+moment the thread ends, so this kind of working file doesn't just pile up in the workspace forever
+(the actual gap this fixes: a shopping thread's own `polo-shirts.txt`/`shirts.txt` had nowhere else
+to go before, so it landed in the workspace root and stuck around with zero future use).
+
 ## Threads tab (phone app)
 Bottom tab bar (Messages/Threads/Memory, next to the text/voice mode toggle) — read-only list of
 every thread currently alive for the signed-in account. `agent.js`'s `listThreads(userId)` backs

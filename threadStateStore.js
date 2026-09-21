@@ -29,27 +29,15 @@ function fileFor(taskId) {
 /** Overwrites this task's persisted state — called every turn with the exact same shape resumeTask
  *  needs to pick it back up: enough to rebuild runTask's call (userId, the original prompt/flags)
  *  plus the live `messages` array and whatever the browser was last doing. */
-export function saveThreadState(taskId, { userId, userPrompt, standalone, gatheringContext, messages, targetId, lastUrl, slug }) {
+export function saveThreadState(taskId, { userId, userPrompt, standalone, gatheringContext, messages, targetId, lastUrl }) {
   fs.writeFileSync(fileFor(taskId), JSON.stringify(
-    { taskId, userId, userPrompt, standalone, gatheringContext, messages, targetId: targetId ?? null, lastUrl: lastUrl ?? null, slug: slug ?? null, savedAt: Date.now() },
+    { taskId, userId, userPrompt, standalone, gatheringContext, messages, targetId: targetId ?? null, lastUrl: lastUrl ?? null, savedAt: Date.now() },
     null, 2,
   ));
 }
 
 export function deleteThreadState(taskId) {
   fs.rmSync(fileFor(taskId), { force: true });
-}
-
-/** One task's persisted state, or null if it has none (never ran, already cleaned up after a
- *  normal end, or corrupt). Used to read a thread's transcript back at the moment it's killed —
- *  see agent.js's killThread — since the live `messages` array only exists inside runTask's own
- *  closure and killThread is called from outside it. */
-export function loadThreadState(taskId) {
-  try {
-    return JSON.parse(fs.readFileSync(fileFor(taskId), "utf8"));
-  } catch {
-    return null;
-  }
 }
 
 /** Every interrupted task left on disk — read once at boot. Corrupt/partial files (a write that

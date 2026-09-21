@@ -75,86 +75,78 @@ simple press-to-talk. iOS isn't built out yet.
     the person better, like a friend would, asking about whatever's genuinely worth being curious
     about; whatever comes of it gets saved to memory the normal way.
 
-## Background updater (`runUpdaterAgent` in `agent.js`)
-The one writer for both `MEMORY.md`/site files (`memory.js`) AND `GOALS.md` — no foreground agent
-has a write tool for either; nothing the person is waiting on ever blocks on one. `queueUpdate`
-(fire-and-forget) spawns a tiny subagent with exactly one tool, `shell`, scoped to that user's
-`.memory/` — it inspects the current file(s) (`cat`/`grep`/`sed -n`) and makes a targeted edit
-(`sed -i`, `>>`, a here-doc rewrite for a real reshuffle), like editing code, not a blind append.
-Per-user locked so only one edit pass ever touches a user's files at a time; a second `queueUpdate`
-while one's in flight folds into the same pending run rather than racing it.
+## Long-term memory (`memory.js`)
+`MEMORY.md` (global) and `.memory/sites/<domain>.md` (per-site) are a plain-markdown notebook about
+the person, auto-read into context — global memory into every main-agent turn, a site's notes into
+a thread the moment it navigates there. `GOALS.md` is the standing goal, read verbatim (not a
+paraphrase) by both the main agent and every thread — what actually matters to this person, not a
+fact about them. All three start from nothing worth saying (`GOALS.md` from `DEFAULT_GOALS`, framed
+around a college student as one example, expected to bend as it learns more) and are written only
+by the background updater below — no foreground agent has a write tool for any of them.
 
-Fires from two moments now: the end of a real reactive main-agent turn (`mainAgentHistory` about to
-trim old turns past its cap — what's about to age out of context gets one last chance to be folded
-in, not silently dropped), and a thread actually ending (`foldThreadMemoryIntoGlobal`, below) — no
-longer on every thread park, and no longer by scanning a thread's raw transcript at all.
+`runUpdaterAgent`'s `queueUpdate` (fire-and-forget, so nothing the person is waiting on ever blocks
+on it) spawns a tiny subagent with one tool, `shell`, scoped to `.memory/` — it reads the current
+file(s) first, then makes a targeted edit, like editing code, never a blind append. Per-user locked
+so only one edit pass touches a user's files at a time; a second `queueUpdate` while one's in flight
+folds into the same pending run. It fires from three places:
+- `mainAgentHistory` about to trim old turns past `CONTEXT_WINDOW` — the real path for global
+  `MEMORY.md`/`GOALS.md`, since that's where a real conversation with the person happens. Not on
+  every turn (too frequent for an occasional pass; what main learns is live in context until it
+  actually ages out).
+- A thread's run ending, and a thread parking — the only path for site-specific memory, since
+  that's tied to a URL only a thread ever sees. The same pass can incidentally touch `MEMORY.md`
+  from a thread's transcript too if something's obvious, but that's not why these calls exist.
 
-`MEMORY.md`/site files have a low bar (any durable fact) and no fallback content — blank until
-something's actually saved. `GOALS.md` has a much higher bar (only a real shift in what matters to
-this person, not a fact about them) and does NOT start blank: `DEFAULT_GOALS` (`memory.js`) seeds
-it — currently framing the person as a college student, be proactive, find out their school if it
-doesn't know yet, use the file workspace as memory beyond `MEMORY.md`, and go looking into things
-on its own initiative rather than only reacting, including real account access when that's the
-only way to specific context. The college-student framing is explicitly called out as one example,
-not a fixed identity — expected to grow, bend, or be replaced outright as the updater actually
-learns more about the person. Both the main agent's system prompt and every thread's
-(`threadSystemPrompt`) read `GOALS.md` verbatim via `readGoals`, not a paraphrase of it — confirmed
-directly as a real gap that it wasn't (a context-gathering thread only ever saw whatever the main
-agent improvised into its `run_thread` prompt, never the real goal, so it had no actual bar to
-measure "am I done" against).
+`run_thread`'s `gathering_context: true` swaps a thread's framing from "do something WITH the
+person, check in early" to "go look first, only say something once it's genuinely worth telling" —
+for a thread quietly researching rather than working alongside them live.
 
-`run_thread`'s `gathering_context: true` gives a thread the framing to actually act on that
-(`threadSystemPrompt` in `agent.js`, two paragraphs, picked by this flag): the DEFAULT thread
-framing tells every thread "short check-ins beat one giant reveal — don't dig before you say
-something," which is right for a thread doing something WITH the person (booking, shopping) but
-was confirmed directly to make a pure context-gathering thread open with a blocking question
-before it had looked anything up at all. `gathering_context: true` swaps that off — go look first,
-real research and real account access when that's genuinely how you'd learn something, treat
-tell_user/ask_user as the exception not the opening move. This is NOT the old `background` flag
-brought back as-is — it only changes thread framing; the live-browser card always shows on the
-phone either way, on purpose, so this stays watchable.
+The first two exchanges with a brand-new person are deterministic — name, then school
+(`getOnboardingStage` in `memory.js`) — after that it's entirely the model's own call.
 
-The standing goal itself (`STANDING_GOAL_BLOCK` in `agent.js`) is shared verbatim between the main
-agent's system prompt and every thread's (`threadSystemPrompt`) — confirmed directly as a real gap
-that it wasn't: a context-gathering thread only ever saw whatever the main agent paraphrased into
-its `run_thread` prompt, never the actual goal (including the concrete bar — "what's due, what's
-coming up," not just "what they're taking") — so it had nothing real to measure "am I done"
-against and stopped the moment it found one thing worth texting about. Now every thread sees the
-real goal, not a retelling of it.
-The first two exchanges with a brand-new person are deterministic, not left to the model's
-judgment — name, then school, in that order (`getOnboardingStage`/`setOnboardingStage` in
-`memory.js`, seeded by `maybeKickOffOnboarding` in `agent.js`) — after which it's entirely the
-model's own call what to do, no scripted next step. No structured course/deadline store exists
-beyond that — deliberately just the goal + existing tools (memory, files, threads, heartbeats), to
-see what the model does with them before building anything more specific.
+`/account/reset` (chat header button) wipes an account's memory/heartbeats/history/pending items
+and kills any running threads first, so nothing's left orphaned mid-blocking-call.
 
-The `/account/reset` endpoint (button on the chat header) wipes an account's memory/heartbeats/
-history/pending items back to blank for re-testing onboarding — it also kills any threads still
-running for that account first (via `killThread`), since just clearing pending items alone would
-orphan a thread mid-blocking-call (its `ask_user`/`confirm` promise would never resolve).
+## A thread's own history (`runTask` in `agent.js`)
+A thread's message history has no trim otherwise — it just grows every turn, capped only by
+`MAX_TURNS` (a turn count, not a size limit), so nothing a long-running thread has done is ever
+missing from its own context; the real cost is resending an ever-growing history (heavy tool
+payloads included) on every call. `THREAD_CONTEXT_WINDOW` bounds that the same double-buffer way
+`CONTEXT_WINDOW` does for main: once it doubles, `compactThreadHistory` drops the older half, but
+first awaits a small LLM call that folds those dropped turns into a short current-state note
+(`files.js`'s `writeThreadNote`/`readThreadNote`, one file per taskId under `.thread-notes/`) — what
+the job is, what's done, where it stands, what's next. That note is re-read and spliced into the
+thread's own system prompt fresh every turn (not just right after a compaction), so it's always
+current. It's the thread's own note to itself — unrelated to `MEMORY.md`/`GOALS.md`/site files, not
+shown to the person (excluded from the Memory tab), not reused once the thread ends. This is what
+makes something like "help me track my robotics quiz prep" viable as a long-running thread without
+cost growing unbounded.
 
-## Per-thread memory
-Every thread — not just ones doing something standing/trackable — gets its own memory folder
-(`.memory/threads/<slug>/MEMORY.md`, plus room for related files), separate from global/site
-memory: `memory.js`'s `threadMemoryDir`/`ensureThreadMemoryDir`/`readThreadMemory`/
-`deleteThreadMemoryDir`. Unlike global memory, a thread writes this one itself, directly, with its
-own `shell` tool — it's the thread's own working notes about its own job, not yet a durable fact
-about the person. `slug` (an optional `run_thread` arg, purely descriptive — shows up in the
-threads list) names the folder; a thread that wasn't given one just uses its own `taskId`.
-
-Ending a thread — `kill_thread`, or `runTask` finishing on its own (MAX_TURNS/done/error) — is the
-one moment that folder is read back: `foldThreadMemoryIntoGlobal` in `agent.js` hands its contents
-(not the transcript) to the background updater to decide what's durable enough for the person's
-real long-term memory, then the folder is deleted. There's no reuse case — a thread that ends is
-just done, nothing picks its old folder back up later.
+Workspace files otherwise are ordinary and shared — any thread can read what another wrote, and the
+person can browse all of it in the Memory tab. A thread that saves a whole folder of related files
+is told to always add a `README.md` describing what's in it, so a future thread or main can tell at
+a glance whether it's worth digging into.
 
 ## Threads tab (phone app)
-Read-only list of every thread currently alive for the signed-in account — name (its slug) and
-status (running/parked) only, no actions. `agent.js`'s `listThreads(userId)` backs
-`POST /threads/list` in `server.js` (same token-in-body auth as `/chat/clear`); `ui/text/app.js`
-fetches it when the threads screen opens (a header button next to the mode toggle) or its own
-refresh button is tapped — not pushed live. Killing or redirecting a thread stays a chat
-conversation with the main agent, not something this screen does.
+Bottom tab bar (Messages/Threads/Memory, next to the text/voice mode toggle) — read-only list of
+every thread currently alive for the signed-in account. `agent.js`'s `listThreads(userId)` backs
+`POST /threads/list` in `server.js` (same token-in-body auth as `/chat/clear`); each row shows
+`description` (`run_thread`'s own required `prompt` — always a real sentence, e.g. "helping find a
+necklace for Mom") and status (running/parked). `ui/text/app.js` fetches it on tab-open/refresh, not
+pushed live. Killing or redirecting a thread stays a chat conversation with the main agent, not
+something this tab does.
+
+## Memory tab (phone app)
+Read-only browsing of the WHOLE per-user file workspace (`files.js`'s
+`listWorkspaceFilesRecursive`/`readWorkspaceFileForDisplay`, behind `POST /memory/list`/`/memory/read`
+in `server.js`) — not just `.memory/`, since a thread's own notes (e.g. a context-gathering thread's
+`README.md`/`degree-progress.md` folder) live as plain files alongside it. Rendered as a real folder
+tree client-side (`ui/text/app.js`) from one flat path list, not a flat wall of full paths. Filters
+out shell scratch that leaks into the workspace because `HOME` is set to it for sandboxed `shell`
+calls (`Library`, `.cache`, `.npm`, `__pycache__`, `node_modules`, `.git`), a thread's own
+`.thread-notes/` (not for a person to read), and internal bookkeeping (`_manifest.json`,
+`onboarding.json`); a file not worth showing as text (a PDF, an image) reads back as
+`{ binary: true }` instead of raw bytes.
 
 Every server→phone send (agent replies, wallet round trips, `browser_view` pushes) goes through
 one path in `bridge.js`: `sendToUser`/`request()` check the live socket's real `readyState`, not

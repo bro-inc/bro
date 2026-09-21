@@ -1153,11 +1153,6 @@ html, body {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.thread-text .thread-slug {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-dim);
-}
 .thread-status {
   font-size: 12px;
   font-weight: 600;

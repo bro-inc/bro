@@ -179,8 +179,9 @@ export function deleteFile(userId, name) {
 // itself for the shell sandbox (tools.js's runShell), so `pip install` leaves
 // `Library/Caches/pip/...` (macOS) or `.cache/pip` (Linux/Railway) behind, and `npm install`
 // leaves `.npm/...` — without this filter, either one alone was hundreds of opaque cache blobs
-// burying the actual content.
-const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", ".npm", "__pycache__", "node_modules", ".git"]);
+// burying the actual content. `.thread-notes` (below) is excluded for a different reason — it's
+// not junk, it's just not for a person to read; see its own comment.
+const WORKSPACE_JUNK_DIRS = new Set(["Library", ".cache", ".npm", "__pycache__", "node_modules", ".git", ".thread-notes"]);
 export function listWorkspaceFilesRecursive(userId) {
   const root = workspaceDir(userId);
   const out = [];
@@ -226,4 +227,31 @@ export function readWorkspaceFileForDisplay(userId, relPath) {
   } catch {
     return null;
   }
+}
+
+// A thread's own compact "current state" note — where it's at, what's done, what's next — kept
+// short and rewritten from scratch each time (see agent.js's compactThreadHistory), not a log.
+// Exists purely so a long-running thread (tracking something over many turns, e.g. "help me
+// prepare for my robotics quiz") doesn't have to keep its entire growing message history live in
+// context forever; this is what gets checked instead once older turns are trimmed out. Scoped to
+// one taskId and never reused after that thread ends (no "pick this back up later" case) — nothing
+// deletes it explicitly, but a stale one from a long-dead taskId is just an orphaned few hundred
+// bytes, not worth the bookkeeping to clean up. Not for a person to read (excluded from the Memory
+// tab's listing, above) — it's the thread's own working note to itself, not a record of anything.
+function threadNoteFile(userId, taskId) {
+  const dir = path.join(workspaceDir(userId), ".thread-notes");
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, `${assertPlainName(taskId)}.md`);
+}
+
+export function readThreadNote(userId, taskId) {
+  try {
+    return fs.readFileSync(threadNoteFile(userId, taskId), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function writeThreadNote(userId, taskId, text) {
+  fs.writeFileSync(threadNoteFile(userId, taskId), String(text || "").trim() + "\n");
 }

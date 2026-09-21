@@ -2,8 +2,8 @@ import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget } from "./tools.js";
-import { saveThreadState, deleteThreadState, loadAllThreadStates, loadThreadState } from "./threadStateStore.js";
-import { listFiles } from "./files.js";
+import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threadStateStore.js";
+import { listFiles, readThreadNote, writeThreadNote } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
@@ -21,10 +21,6 @@ import {
   readGoals,
   getOnboardingStage,
   setOnboardingStage,
-  ensureThreadMemoryDir,
-  readThreadMemory,
-  deleteThreadMemoryDir,
-  safeSlug,
 } from "./memory.js";
 import {
   siteKeyFromUrl,
@@ -755,9 +751,9 @@ export const parkedTasks = new Set();
 // user, or just wait — instead of quietly piling up browser sessions forever.
 const MAX_RUNNING_THREADS = 6;
 
-function trackTask(userId, taskId, prompt, slug = null) {
+function trackTask(userId, taskId, prompt) {
   if (!runningTasks.has(userId)) runningTasks.set(userId, new Map());
-  runningTasks.get(userId).set(taskId, { prompt, slug, startedAt: Date.now() });
+  runningTasks.get(userId).set(taskId, { prompt, startedAt: Date.now() });
 }
 function untrackTask(userId, taskId) {
   parkedTasks.delete(taskId); // defensive — parkAndWait's own finally already clears this on every real wake path
@@ -766,18 +762,13 @@ function untrackTask(userId, taskId) {
 
 // Public: every thread currently alive for this user (running or parked, both count as "alive" —
 // see agent.js's own PARKED-is-not-stuck framing), soonest-first isn't meaningful here so just
-// insertion order. Read by server.js's /threads/list for the phone app's threads tab. `name` is
-// the slug (see run_thread) — always set now that every thread gets one, defaulting to its own
-// taskId when the main agent didn't pick one, so this never has nothing to show.
+// insertion order. Read by server.js's /threads/list for the phone app's threads tab. `description`
+// is run_thread's own required `prompt` — always a real sentence, unlike taskId.
 export function listThreads(userId) {
   const running = runningTasks.get(userId);
   if (!running) return [];
   return [...running.entries()].map(([taskId, t]) => ({
     thread_id: taskId,
-    name: t.slug || taskId,
-    // `prompt` (run_thread's own required arg) always exists — this is what actually reads as a
-    // real description ("helping find a necklace for Mom"), unlike `name` which is often just the
-    // taskId for a thread main never bothered to slug.
     description: t.prompt || "",
     status: parkedTasks.has(taskId) ? "parked" : "running",
   }));
@@ -790,9 +781,9 @@ export function listThreads(userId) {
 // means one of: kill_thread, MAX_TURNS, or a thrown error — none of which has anything to surface
 // to the user (the thread already said whatever it had to say through its own channel), so this
 // just untracks and logs.
-function spawnTask(userId, taskId, prompt, { gatheringContext = false, slug = null } = {}) {
-  trackTask(userId, taskId, prompt, slug);
-  runTask(userId, prompt, [], taskId, { gatheringContext, slug })
+function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
+  trackTask(userId, taskId, prompt);
+  runTask(userId, prompt, [], taskId, { gatheringContext })
     .then((result) => {
       untrackTask(userId, taskId);
       if (finishedByMainAgent.delete(taskId)) return;
@@ -815,7 +806,7 @@ function spawnTask(userId, taskId, prompt, { gatheringContext = false, slug = nu
 export function resumeInterruptedTasks() {
   const states = loadAllThreadStates();
   for (const state of states) {
-    const { taskId, userId, userPrompt, gatheringContext, messages, targetId, lastUrl, slug } = state;
+    const { taskId, userId, userPrompt, gatheringContext, messages, targetId, lastUrl } = state;
     if (!taskId || !userId || !Array.isArray(messages)) {
       console.error(`[resume] skipping malformed thread-state record for taskId=${taskId}`);
       continue;
@@ -831,8 +822,8 @@ export function resumeInterruptedTasks() {
         (lastUrl ? ` It was last on ${lastUrl}.` : ``) +
         ` Pick up exactly where you left off.`,
     });
-    trackTask(userId, taskId, userPrompt, slug);
-    runTask(userId, userPrompt, [], taskId, { gatheringContext, resumeMessages: messages, slug })
+    trackTask(userId, taskId, userPrompt);
+    runTask(userId, userPrompt, [], taskId, { gatheringContext, resumeMessages: messages })
       .then((result) => {
         untrackTask(userId, taskId);
         if (finishedByMainAgent.delete(taskId)) return;
@@ -1191,11 +1182,6 @@ export function killThread(userId, taskId) {
   wakeTask(taskId); // if this thread's loop is parked (waitForTaskWake), unblock it so the killedTasks check at the top of its loop is reached
   closePage(taskId).catch(() => {}); // best-effort; already tolerant of being called on an already-closed/nonexistent page
   untrackTask(userId, taskId); // drop it from `running` right away — the spawnTask .then would too, but a stopped thread shouldn't linger there mid-teardown
-  // Ending a thread is the one moment its own memory folder is about to go quiet for good — read
-  // it and hand it to the background pass (see foldThreadMemoryIntoGlobal) so it gets a chance at
-  // the person's long-term memory right now. The state-file lookup is just to find its slug — the
-  // file itself is only deleted by runTask's own `finally`, which hasn't run yet at this point.
-  foldThreadMemoryIntoGlobal(userId, loadThreadState(taskId)?.slug);
   return { status: "killed" };
 }
 
@@ -1547,7 +1533,6 @@ const MAIN_AGENT_TOOLS = [
         properties: {
           prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering thread (see gathering_context below) — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check." },
           gathering_context: { type: "boolean", description: "True for a thread that's quietly gathering context for the two of you — not doing something WITH them right now, nobody's waiting. Without this, every thread defaults to a live, active back-and-forth (\"short check-ins beat one giant reveal,\" ask early, don't over-research before saying something) — exactly right for booking/shopping/applying, but it means a context-gathering thread checks in and asks questions before it's looked anything up, which defeats the point. True swaps that off: it goes and actually looks first (research, and real account access when that's genuinely how it'd find something out), and only says anything if it turns up something genuinely worth telling them — like a friend sharing a cool thing they just learned, not a report and not a check-in. Omit (false) for anything the person asked for or is waiting on." },
-          slug: { type: "string", description: "Every thread gets its own working memory folder while it's alive, separate from global memory — this optionally names it, a short id like \"robotics_quiz\" or \"cs301\", lowercase, your call. Purely descriptive (shows up in the threads list) — it doesn't carry anything over once the thread ends; ending a thread always folds whatever's durable into the person's real long-term memory and clears the folder. Omit for a one-off task." },
         },
         required: ["prompt"],
       },
@@ -1578,9 +1563,7 @@ const MAIN_AGENT_TOOLS = [
       name: "kill_thread",
       description:
         "End a thread outright, by id — whatever state it's in. If it's waiting on you, that wait resolves as " +
-        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway. " +
-        "Whatever's in its own memory folder automatically gets a chance to fold into the person's long-term " +
-        "memory right now — you don't need to go read it yourself first.",
+        "\"stop,\" its browser closes, its loop ends. If it's still actively working, this ends it anyway.",
       parameters: {
         type: "object",
         properties: { thread_id: { type: "string" } },
@@ -2141,7 +2124,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         } else {
           const taskId = randomUUID();
           taskIds.push(taskId);
-          spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context, slug: args.slug || null });
+          spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
           result = { status: "started", thread_id: taskId };
         }
       }
@@ -2260,7 +2243,6 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     checkMissedToolCall(userId).catch((e) => log("missed_tool_call_check_error", { userId, error: String(e?.stack ?? e) }));
   }
 
-
   return { reply, taskIds, openItemPending, shots: replyShots };
 }
 
@@ -2313,17 +2295,15 @@ async function checkMissedToolCall(userId) {
 // agent's spoken reply, a thread's next browser action — ever blocks on one. queueUpdate (not
 // awaited) spawns a small updater subagent that inspects the markdown file(s) with `shell` and
 // makes targeted edits, the way you'd edit a code file — cat/grep to see where a line belongs,
-// sed -i / a here-doc to change it — rather than rewriting anything blind. Called from three
-// moments, not just "a turn finished" — deliberately NOT the end of every reactive main-agent
-// turn (too frequent for what's meant to be a considered, occasional pass, not a running log):
-//   1. a thread's full run ending (killed, MAX_TURNS, or errored)
-//   2. a thread PARKING (no_reply) — confirmed directly as a real gap otherwise: a thread that
-//      finishes real work and parks forever (never explicitly killed) used to never reach case 1
-//      at all, so everything it learned that it never happened to say out loud stayed trapped in
-//      its own transcript, permanently unfolded
-//   3. mainAgentHistory about to trim old turns past CONTEXT_WINDOW (see
-//      trimMainAgentHistory) — so whatever's about to age out of context gets a chance to be
-//      folded in first, not just silently dropped
+// sed -i / a here-doc to change it — rather than rewriting anything blind. Called from exactly one
+// place: mainAgentHistory about to trim old turns past CONTEXT_WINDOW (see trimMainAgentHistory) —
+// so whatever's about to age out of context gets a chance to be folded in first, not silently
+// dropped. Deliberately NOT the end of every reactive main-agent turn (too frequent for what's
+// meant to be a considered, occasional pass, not a running log — whatever main learns is still
+// live in its own context until it actually ages out) and NOT a thread's own end/park either — a
+// thread's workspace files (shared, readable by any other thread or the person via the Memory tab)
+// don't automatically get folded into the curated global summary just by existing; that curation
+// only happens through main's own conversation, via this one trim-time pass.
 //
 // RACE-FREE by construction. `updateInFlight` is the per-user lock: a file is only ever touched
 // by ONE subagent at a time. A second queueUpdate while one runs doesn't start a parallel
@@ -2334,22 +2314,6 @@ const updateInFlight = new Set();      // userId — the lock
 const updatePending = new Map();       // userId -> ctx {transcript, url?} accumulated while locked
 const UPDATE_PENDING_CAP = 8000;      // chars of accumulated transcript to carry into one run
 const UPDATER_MAX_TURNS = 6;
-
-// Every thread now has its own memory folder (see memory.js's threadMemoryDir) that IT keeps
-// current as it works — no more scanning a thread's raw transcript into global memory on a timer
-// or on park. The only remaining hook is a thread's actual end (this run finishing on its own,
-// below in runTask, or the main agent's kill_thread) — read whatever that thread distilled into
-// its own notes and hand it to the background updater to decide what's durable enough to keep.
-function foldThreadMemoryIntoGlobal(userId, slug) {
-  if (!slug) return;
-  const notes = readThreadMemory(userId, slug);
-  if (notes) {
-    queueUpdate(userId, { transcript: `[thread "${slug}" just ended — this is its own memory, not a transcript]\n${notes}` });
-  }
-  // Nothing reuses a thread's memory folder once it's ended — no "replacement thread" case
-  // anymore — so it's cleaned up right here, whether or not there was anything worth folding.
-  deleteThreadMemoryDir(userId, slug);
-}
 
 function queueUpdate(userId, ctx) {
   if (!userId || !ctx?.transcript || ctx.transcript.trim().length < 40) return;
@@ -3294,28 +3258,12 @@ const VOICE_ONLY_BLOCK =
   "ask_user is for what you're blocked on; tell_user is the other direction — a non-blocking text that needs no answer (one application in a batch went through, a watched item's back in stock, a leg of a long job done). It returns immediately and never ends your task; use it for real milestones, not routine narration. ";
 
 const FILE_WORKSPACE_BLOCK =
-  "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. ";
+  "For documents — job applications, résumés, downloads — you have a persistent per-user file workspace: list_files shows what's saved, upload_file attaches one to a file input (`selector` for the hidden inputs job forms use), and shell runs commands inside that workspace only. Downloads land there automatically. Start with list_files. " +
+  "Whenever you save a whole folder of related files (research on something, a batch of notes), always add a README.md in it — a short description of what it is and what's actually in it — so a future thread (or the main agent) glancing at the workspace can tell at a glance whether it's worth digging into, without you having to say anything out loud right now. ";
 
 const MEMORY_BLOCK =
   "There's a long-term memory about this person. A site's saved notes load on their own when you navigate: watch for `site_memory` on the navigate result (\"you ordered a large pepperoni + garlic knots here last time\", \"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and use it. " +
   "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
-
-// Only present when the main agent gave this thread a `slug` (run_thread) — a standing, trackable
-// job (a class, a quiz, an ongoing application), not a one-off. Unlike global/site memory above,
-// THIS one the thread writes itself, directly, with its own `shell` — it's the thread's own
-// scratchpad about its own job, not yet a durable fact about the person. When the main agent
-// eventually kill_threads this one, it reads whatever's in here (not the raw transcript) to decide
-// what's worth folding into the person's real long-term memory — so leave the useful stuff here in
-// plain language, not buried in half-finished notes only you could parse.
-function threadMemoryBlock(userId, slug) {
-  if (!slug) return "";
-  return (
-    `This thread has its own memory folder, just for this job: .memory/threads/${safeSlug(slug)}/MEMORY.md ` +
-    "(plus anywhere else in that same folder for related files). Read and write it yourself with `shell` — keep it " +
-    "updated as you go with whatever's worth remembering about THIS job (progress, what you've tried, what's still " +
-    "open, patterns you've noticed). "
-  );
-}
 
 const CREDENTIALS_BLOCK =
   "type_saved fills credential/card fields for you without you ever seeing the value, selecting any existing contents first so a retry overwrites rather than appends. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. " +
@@ -3339,7 +3287,7 @@ const VOICE_PERSONA_BLOCK =
 // (that also hid the live-browser card — deliberately NOT reintroduced; the card always shows,
 // on purpose, so this stays watchable) — it only changes which of the two thread personalities
 // applies: working alongside the person right now, or quietly gathering context for later.
-function threadSystemPrompt(userId, gatheringContext = false, slug = null) {
+function threadSystemPrompt(userId, gatheringContext = false) {
   // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
   // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
   // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
@@ -3367,25 +3315,78 @@ function threadSystemPrompt(userId, gatheringContext = false, slug = null) {
     VOICE_ONLY_BLOCK +
     FILE_WORKSPACE_BLOCK +
     MEMORY_BLOCK +
-    threadMemoryBlock(userId, slug) +
     CREDENTIALS_BLOCK +
     VOICE_PERSONA_BLOCK
   );
 }
 
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false, resumeMessages = null, slug = null } = {}) {
-  // Every thread gets its own memory folder — a meaningful slug when the main agent gave one (a
-  // standing job worth naming, like "robotics_quiz"), the taskId itself otherwise. Either way this
-  // thread always has somewhere of its own to keep notes, and always has something for kill_thread
-  // (or this run just ending on its own) to read back at the end. See memory.js's threadMemoryDir.
-  slug = slug || taskId;
+// A thread's own history has NO trim at all otherwise — unlike mainAgentHistory (CONTEXT_WINDOW,
+// above), runTask's `messages` just keeps growing every turn, capped only by MAX_TURNS (a turn
+// count, not a size limit). Nothing is ever missing from a long-running thread's context as a
+// result — the cost is real, though: a 150-turn thread (helping track something over many separate
+// check-ins, say a quiz someone's studying for) resends its ENTIRE history, heavy tool payloads
+// (snapshots) included, on every single call. THREAD_CONTEXT_WINDOW bounds that the same
+// double-buffer way CONTEXT_WINDOW does for main (see trimMainAgentHistory).
+const THREAD_CONTEXT_WINDOW = 100; // messages, not tokens
+const THREAD_NOTE_SOFT_CAP = 1500; // chars — a quick-glance current-state check, not a transcript
+
+// Compacts a thread's OWN note to itself (files.js's readThreadNote/writeThreadNote) — not the
+// person's long-term memory, no relation to MEMORY.md/GOALS.md/site files, nobody but this thread
+// ever reads it. Awaited, not fire-and-forget, unlike queueUpdate: the note has to actually exist
+// before the older turns it's replacing get dropped from `messages`, or that context is just gone.
+// Mutates `messages` in place (splice, not a reassignment) so every closure already holding a
+// reference to it (persistState, in particular) keeps working without needing to be handed a new
+// array back.
+async function compactThreadHistory(userId, taskId, messages) {
+  if (messages.length <= THREAD_CONTEXT_WINDOW * 2 + 1) return; // +1 for the system message at index 0
+  const dropCount = messages.length - THREAD_CONTEXT_WINDOW;
+  // Never cut mid tool_calls/tool_results — same reasoning as trimMainAgentHistory: scan forward
+  // to the next genuine turn boundary (a `user` message) instead of slicing blind.
+  let cut = dropCount;
+  while (cut < messages.length && messages[cut].role !== "user") cut++;
+  if (cut <= 1 || cut >= messages.length) return; // nothing safe to cut yet
+  const dropped = messages.slice(1, cut);
+  const existingNote = readThreadNote(userId, taskId);
+  try {
+    const res = await callLlm({
+      model: provider.model,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You keep exactly ONE short note for a long-running task, for the task itself to read back later — its CURRENT STATE, not a log of everything that happened. What the job actually is, what's been done, where things stand right now, what's next. A few sentences to a short paragraph, plain prose. " +
+            `Given the existing note (if any) and the older turns about to age out of context, write the UPDATED note from scratch — fold in what's changed, drop whatever's now stale or finished, keep only what's still relevant. Stay well under ${THREAD_NOTE_SOFT_CAP} characters. Reply with ONLY the note text, nothing else — no preamble, no markdown headers.`,
+        },
+        {
+          role: "user",
+          content: `EXISTING NOTE:\n"""\n${existingNote || "(none yet — this is the first pass)"}\n"""\n\nOLDER TURNS ABOUT TO AGE OUT OF CONTEXT:\n"""\n${renderRecentMessages(dropped, { maxMsgs: dropped.length, maxChars: 6000 })}\n"""`,
+        },
+      ],
+      logger: log,
+      label: "thread_compact_llm_call",
+    });
+    const note = res.choices[0]?.message?.content?.trim();
+    if (note) writeThreadNote(userId, taskId, note.slice(0, THREAD_NOTE_SOFT_CAP * 2));
+  } catch (e) {
+    // Even on failure, still drop the old messages below — losing this one note update is far
+    // better than never trimming at all and letting cost grow unbounded for the rest of the run.
+    log("thread_compact_error", { userId, taskId, error: String(e?.stack ?? e) });
+  }
+  messages.splice(1, cut - 1);
+  taskLog(taskId, "compacted", { droppedCount: dropped.length });
+}
+
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false, resumeMessages = null } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
-  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt, gatheringContext, slug });
+  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt, gatheringContext });
 
-  // Created up front so the thread's very first `shell` call against it doesn't have to
-  // special-case a missing directory.
-  ensureThreadMemoryDir(userId, slug);
+  // Captured separately from messages[0].content — that gets rebuilt fresh every turn (below) to
+  // always carry the CURRENT compact note (files.js's readThreadNote), not whatever note existed
+  // when the thread started. Cheap (one small file read + string concat), so it's done every turn,
+  // not just right after compactThreadHistory runs — "always in context" means always, not just
+  // right after a trim.
+  const baseSystemPrompt = threadSystemPrompt(userId, gatheringContext);
 
   // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
   // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
@@ -3393,7 +3394,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const messages = resumeMessages ?? [
     {
       role: "system",
-      content: threadSystemPrompt(userId, gatheringContext, slug),
+      content: baseSystemPrompt,
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
@@ -3408,7 +3409,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const persistState = () => {
     if (standalone) return;
     saveThreadState(taskId, {
-      userId, userPrompt, standalone, gatheringContext, messages, slug,
+      userId, userPrompt, standalone, gatheringContext, messages,
       targetId: getTaskTargetId(taskId), lastUrl,
     });
   };
@@ -3492,6 +3493,17 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // finally then closes the tab (a no-op if kill_thread already closed it directly).
       if (killedTasks.delete(taskId)) break;
 
+      // Refreshed every turn, not just after a compaction — the note (files.js's readThreadNote)
+      // is cheap to read and this keeps it genuinely always current, matching how MEMORY_BLOCK
+      // keeps global memory current for main every turn.
+      const threadNote = readThreadNote(userId, taskId);
+      messages[0] = {
+        role: "system",
+        content: threadNote
+          ? `${baseSystemPrompt}\n\nYour own compact note on this job so far (you wrote this yourself — current state, not a log):\n${threadNote}`
+          : baseSystemPrompt,
+      };
+
       // Timed explicitly — same reasoning as mainAgentTurn's own version of this: a slow turn here
       // used to be undiagnosable, since nothing recorded how long the raw API call itself took.
       // callLlm (see its own comment) logs the real timing — no timeout on top of it anymore; see
@@ -3546,6 +3558,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // to manufacture something every turn and burned threads to MAX_TURNS.
         if (standalone) break; // the bare `node agent.js` CLI has no main agent to wake it — treat a park as done
         persistState();
+        await compactThreadHistory(userId, taskId, messages);
         await parkAndWait();
         continue;
       }
@@ -3622,6 +3635,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       }
       logTurn();
       persistState(); // messages is fully consistent here — every tool_calls message this turn now has its matching tool results
+      await compactThreadHistory(userId, taskId, messages);
 
       if (doneSummary !== null) { stopped = doneSummary; break; }
       // no_reply with no other actionable tool call this turn — park (unless the CLI, which has
@@ -3629,19 +3643,24 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // the loop continues normally.
       if (parkRequested && msg.tool_calls.every((c) => c.function.name === "no_reply")) {
         if (standalone) break;
-        // Parking isn't ending — the thread keeps its own memory folder up to date as it goes (see
-        // threadMemoryBlock), so there's nothing to force-fold here; folding into global memory
-        // only happens once, when the thread actually ends (below, or kill_thread in agent.js).
+        // The one thing this is actually FOR: site-specific memory (`.memory/sites/<domain>.md`)
+        // — which login worked, what got ordered, a site's quirks — since main never sees any of
+        // that, only the thread that actually navigated there does. The same updater can still
+        // fold something into MEMORY.md if it's blatantly obvious from this transcript too (it
+        // doesn't know or care which caller triggered it) — the thread itself doesn't need to think
+        // about that at all, this one background pass handles both. Safe to call on every park,
+        // even a thread that parks repeatedly across a long life — queueUpdate merges into the
+        // same pending context if one's already in flight, and the updater makes no edits when
+        // there's nothing new.
+        queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
         await parkAndWait();
       }
     }
     if (turn >= MAX_TURNS) taskLog(taskId, "warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
 
-    // This run is genuinely over (MAX_TURNS or a real done/error, not a kill — kill_thread does
-    // its own version of this the instant main decides to end it). Read this thread's own memory
-    // folder — its distilled notes, not the raw transcript — and let the background pass decide
-    // what belongs in the person's long-term memory now that this thread is done with it.
-    foldThreadMemoryIntoGlobal(userId, slug);
+    // Fire-and-forget: same reasoning as the park case above — only this thread's own transcript
+    // can ever produce a site-specific memory update. Off the critical path entirely.
+    queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);

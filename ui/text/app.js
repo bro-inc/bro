@@ -264,16 +264,8 @@ function renderThreads(threads) {
     text.className = "thread-text";
     const desc = document.createElement("div");
     desc.className = "thread-name";
-    desc.textContent = t.description || t.name; // description (run_thread's prompt) always exists in practice
+    desc.textContent = t.description || t.thread_id;
     text.appendChild(desc);
-    // Only a real, main-given slug is worth its own line — a thread nobody named just falls
-    // back to its taskId as `name`, which isn't meaningful to show twice.
-    if (t.name && t.name !== t.thread_id) {
-      const slug = document.createElement("div");
-      slug.className = "thread-slug";
-      slug.textContent = t.name;
-      text.appendChild(slug);
-    }
 
     const status = document.createElement("div");
     status.className = `thread-status ${t.status}`;

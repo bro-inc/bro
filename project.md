@@ -108,9 +108,9 @@ The first two exchanges with a brand-new person are deterministic — name, then
 and kills any running threads first, so nothing's left orphaned mid-blocking-call.
 
 ## A thread's own history (`runTask` in `agent.js`)
-A thread's message history has no trim otherwise — it just grows every turn, capped only by
-`MAX_TURNS` (a turn count, not a size limit), so nothing a long-running thread has done is ever
-missing from its own context; the real cost is resending an ever-growing history (heavy tool
+A thread has no turn cap — it runs for as long as its job takes, ending only via `kill_thread` or a
+real error. Its message history has no trim either, so nothing a long-running thread has done is
+ever missing from its own context; the real cost is resending an ever-growing history (heavy tool
 payloads included) on every call. `THREAD_CONTEXT_WINDOW` bounds that the same double-buffer way
 `CONTEXT_WINDOW` does for main: once it doubles, `compactThreadHistory` drops the older half, but
 first awaits a small LLM call that folds those dropped turns into a short current-state note

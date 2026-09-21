@@ -778,7 +778,7 @@ export function listThreads(userId) {
 // conversation — it does its work, texts the person via ask_user/tell_user, then PARKS (see
 // runTask's bare-reply / no_reply handling); it doesn't end itself. The only clean end is the
 // main agent's kill_thread (finishedByMainAgent). The runTask promise resolving here therefore
-// means one of: kill_thread, MAX_TURNS, or a thrown error — none of which has anything to surface
+// means one of: kill_thread, or a thrown error — neither of which has anything to surface
 // to the user (the thread already said whatever it had to say through its own channel), so this
 // just untracks and logs.
 function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
@@ -3321,12 +3321,13 @@ function threadSystemPrompt(userId, gatheringContext = false) {
 }
 
 // A thread's own history has NO trim at all otherwise — unlike mainAgentHistory (CONTEXT_WINDOW,
-// above), runTask's `messages` just keeps growing every turn, capped only by MAX_TURNS (a turn
-// count, not a size limit). Nothing is ever missing from a long-running thread's context as a
-// result — the cost is real, though: a 150-turn thread (helping track something over many separate
-// check-ins, say a quiz someone's studying for) resends its ENTIRE history, heavy tool payloads
-// (snapshots) included, on every single call. THREAD_CONTEXT_WINDOW bounds that the same
-// double-buffer way CONTEXT_WINDOW does for main (see trimMainAgentHistory).
+// above), and unlike a thread's own life, which has no turn cap either (see runTask) — a thread
+// just runs for as long as its job takes. Nothing is ever missing from a long-running thread's
+// context as a result — the cost is real, though: a thread helping track something over many
+// separate check-ins (a quiz someone's studying for, say) resends its ENTIRE history, heavy tool
+// payloads (snapshots) included, on every single call, for as long as it keeps going.
+// THREAD_CONTEXT_WINDOW bounds that the same double-buffer way CONTEXT_WINDOW does for main (see
+// trimMainAgentHistory).
 const THREAD_CONTEXT_WINDOW = 100; // messages, not tokens
 const THREAD_NOTE_SOFT_CAP = 1500; // chars — a quick-glance current-state check, not a transcript
 
@@ -3414,7 +3415,9 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     });
   };
 
-  const MAX_TURNS = 200;
+  // No turn cap — a thread runs for as long as its job genuinely takes (compactThreadHistory,
+  // above, is what keeps a long-running one cheap, not a hard stop). The only way one ends is
+  // kill_thread or a real thrown error.
   // A browser tab (real container RAM, or a billed cloud session) sitting open for a thread
   // nobody's actively driving is pure waste — confirmed directly via a live benchmark (see
   // cloud-browser RAM investigation) that a loaded tab costs real, non-trivial memory just by
@@ -3424,7 +3427,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // everything except the tab.
   const PARK_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
   let turn = 0;
-  // Set the moment this run has a real, final answer — kill_task from whoever's above it, or MAX_TURNS/a
+  // Set the moment this run has a real, final answer — kill_task from whoever's above it, or a
   // thrown error. Single-task-flow, no pause/registry/continuation machinery (that whole layer —
   // tasks.js's old registry, and its own since-removed kill_task/continue_task tools, a different,
   // unrelated system from today's kill_task above — is gone; see project.md for why): a task just
@@ -3479,7 +3482,8 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // that into task_error).
   const runStartedAt = Date.now();
   try {
-    while (turn++ < MAX_TURNS) {
+    while (true) {
+      turn++;
       // tell_thread (agent.js's main agent, above) drops messages here when this task isn't
       // currently blocked on anything — inject them as fresh context right before the next model
       // call, the same way a person could lean in and say something mid-task. Drained once per
@@ -3656,7 +3660,6 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         await parkAndWait();
       }
     }
-    if (turn >= MAX_TURNS) taskLog(taskId, "warn", `hit MAX_TURNS (${MAX_TURNS}), stopping`);
 
     // Fire-and-forget: same reasoning as the park case above — only this thread's own transcript
     // can ever produce a site-specific memory update. Off the critical path entirely.
@@ -3669,8 +3672,8 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     taskWaiters.delete(taskId);
     await closePage(taskId);
     // Reaching here at all (as opposed to the process just dying mid-turn) means this thread
-    // ended for a real reason — killed, MAX_TURNS, a thrown error, or standalone's plain `break`s
-    // — never "the server got redeployed." Nothing left to resume, so the checkpoint comes down
+    // ended for a real reason — killed, a thrown error, or standalone's plain `break`s — never
+    // "the server got redeployed." Nothing left to resume, so the checkpoint comes down
     // with it; a leftover file on disk is deliberately the ONLY signal resumeInterruptedTasks acts
     // on (see threadStateStore.js's header).
     if (!standalone) deleteThreadState(taskId);

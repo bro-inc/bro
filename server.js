@@ -898,4 +898,11 @@ httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${P
 // a crash) — see threadStateStore.js/agent.js's resumeInterruptedTasks for the full story. Fired
 // after listen() starts, not before: a resumed thread can immediately push browser_view/tell_user
 // over the bridge, so the WS server needs to already be up to receive whoever reconnects.
-resumeInterruptedTasks();
+// SKIP_RESUME_THREADS=1 skips this for one run (real cost otherwise — each resumed thread reopens
+// a real browser session) without touching the persisted state on disk; every parked thread just
+// stays parked and picks back up on the next real boot, same as if this run never happened.
+if (process.env.SKIP_RESUME_THREADS === "1") {
+  console.log("[server] SKIP_RESUME_THREADS=1 — leaving parked threads parked for this run");
+} else {
+  resumeInterruptedTasks();
+}

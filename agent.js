@@ -1827,16 +1827,30 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
         "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
         "the sentence it belongs to) They render as inline pictures in the person's chat. ",
-    `Right now it's ${formatNow(undefined, tz)} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
-      "never stale. You know how long it's actually been since anything (a message, a check-in, the " +
-      "last time a thread reported back), not just the order things happened in — use that: a 2am " +
-      "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
-      "while\" should mean something real, not a guess.",
     "You have long-term memory about them — whatever's saved is in the block below, every " +
       "turn, so you already know it (their name, preferences, people, notes, etc.). " +
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
       "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
     readGoals(userId),
+  ];
+  // Everything genuinely volatile turn-to-turn (the clock, heartbeats due, what's running, pending
+  // items, the directedness check) goes here instead of into systemLines — appended into the per-
+  // turn user message (below, alongside turnStamp) rather than the system message. The system
+  // message is messages[0], the very first thing in the prefix a provider's own prompt caching
+  // hashes from — so ANY per-turn change to it (this used to include a live timestamp and the
+  // pulse's own "next check-in at X" line, both different on literally every call) busts caching
+  // for the ENTIRE prompt, not just the changed part, no matter how large and stable
+  // goals/memory/persona/history actually are. Confirmed directly as the reason cache hit rate was
+  // near zero despite most of the prompt barely changing turn to turn. Moving this into the user
+  // turn instead costs nothing (a provider still charges for these tokens as the newest input
+  // either way) but leaves the system message — and every already-sent history turn ahead of this
+  // one — a stable, cacheable prefix.
+  const turnContextLines = [
+    `Right now it's ${formatNow(undefined, tz)} — computed fresh for this exact turn, reactive or proactive, so ` +
+      "it's never stale. You know how long it's actually been since anything (a message, a check-in, the " +
+      "last time a thread reported back), not just the order things happened in — use that: a 2am " +
+      "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
+      "while\" should mean something real, not a guess.",
   ];
 
   // The first couple of exchanges with a brand-new person are scripted, not left to your own
@@ -1898,13 +1912,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const reminders = upcomingHeartbeats.filter((r) => r.kind !== "pulse");
   const pulse = upcomingHeartbeats.find((r) => r.kind === "pulse");
   if (reminders.length) {
-    systemLines.push(
+    turnContextLines.push(
       `Heartbeats you've set for yourself (fire automatically, unprompted, at their time — update/delete by id):\n` +
       reminders.map((r) => `- [${r.id}] ${formatNow(r.when, tz)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
     );
   }
   if (pulse) {
-    systemLines.push(
+    turnContextLines.push(
       `Your standing pulse: next check-in at ${formatNow(pulse.when, tz)}, then again every 1-3h (randomized) ` +
       `after that automatically — not something you set or need to manage, it just keeps going.`
     );
@@ -1943,7 +1957,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       }
       return `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`;
     }).join("\n");
-    systemLines.push(
+    turnContextLines.push(
       `Currently running:\n${list}\nThis list is for you to steer via tell_thread, not to mention — you never need ` +
       `to tell them what's running in the background. If what's being said now is actually a correction or new ` +
       `instruction for one of these (e.g. they just asked for pizza and immediately said they meant sushi), call ` +
@@ -1965,7 +1979,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     .filter((i) => pendingItemDue(i, now))
     .sort((a, b) => a.askedAt - b.askedAt)[0] ?? null;
   const pendingLine = describePendingItems(items, now);
-  if (pendingLine) systemLines.push(pendingLine);
+  if (pendingLine) turnContextLines.push(pendingLine);
 
   // Logged every turn, reactive or proactive, regardless of whether anything's pending — added
   // by request specifically to answer "did the model actually see a pending item, or did it
@@ -1995,7 +2009,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // above) — the model can and should still act on it when that's clearly what's happening; this
   // just makes sure "is this even for me" gets weighed every time, pending item or not.
   if (directednessCheckNeeded) {
-    systemLines.push(
+    turnContextLines.push(
       "This message came in without a fresh wake word — it might be a genuine reply/follow-up (including one " +
       `resolving something pending above), or it might be something else entirely (a new unrelated remark, or ` +
       `the user talking to someone else nearby, not you — e.g. addressing someone else by name). Judge this ` +
@@ -2036,13 +2050,16 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const reactiveOfferNudge = offeredItem && (offeredItem.kind === "fyi"
     ? `${message}\n\n(Also — answer what they just said first. Then decide whether to fold in this heads-up from a background task, in your own words: ${offerNudge(offeredItem)} It needs no answer; skip it this turn if it doesn't fit and it'll come round again.)`
     : `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`);
-  // Every turn's user-role message carries its own real-time stamp — not just the "right now" line
-  // in the system prompt above (that only covers the instant this call started), but the actual
-  // moment THIS message arrived, permanently baked into mainAgentHistory. That's what lets a later
-  // turn look back over the conversation and see real gaps ("they said that at 11pm, this is 6am"),
-  // not just a same-instant snapshot that goes stale the moment the turn ends.
+  // turnContextLines (the clock, heartbeats, running threads, pending items, directedness — see its
+  // own comment above) rides on the FRONT of this turn's user message, not the system prompt, so the
+  // system message stays a stable, cacheable prefix across the whole session. Every turn's user-role
+  // message also carries its own real-time stamp on top of that — the actual moment THIS message
+  // arrived, permanently baked into mainAgentHistory. That's what lets a later turn look back over
+  // the conversation and see real gaps ("they said that at 11pm, this is 6am"), not just a
+  // same-instant snapshot that goes stale the moment the turn ends.
+  const turnContextBlock = turnContextLines.length ? turnContextLines.join("\n\n") + "\n\n" : "";
   const turnStamp = `[${formatNow(undefined, tz)}] `;
-  const turnText = turnStamp + (message
+  const turnText = turnContextBlock + turnStamp + (message
     ? (offeredItem ? reactiveOfferNudge : message)
     : (offeredItem
         ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Don't turn into a notification feed — weigh hard whether any of this is worth texting them about right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
@@ -2123,6 +2140,15 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         // below). The one legitimate way for a turn to produce genuine silence.
         noReplyRequested = true;
         result = { status: "ok" };
+      } else if (process.env.DISABLE_THREADS === "1") {
+        // run_thread, but real browser sessions (Browser Use Cloud minutes, a boat.dev sandbox
+        // resume) are switched off for this run — e.g. testing voice/STT/TTS locally without
+        // burning browser cost on whatever the model decides to bring up. Distinct from
+        // at_capacity below so the model doesn't try to kill something to make room.
+        result = {
+          status: "disabled",
+          reason: "Threads (real browser sessions) are switched off for this run — don't start one right now; just talk.",
+        };
       } else {
         // run_thread
         const runningNow = [...(runningTasks.get(userId)?.entries() ?? [])];

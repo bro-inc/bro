@@ -66,7 +66,19 @@ confirmed working against this deployment (3 concurrent tabs, ~4.2s total).
 
 `boat stop <id>` snapshots the filesystem; `boat resume <id>` restores it and the systemd
 service auto-starts (confirmed live — `cdp-proxy` was `active` immediately after resume, and
-the public `boat host` route kept working with no re-registration needed).
+the public `boat host` route kept working with no re-registration needed). Cookies/logins live
+on that same persistent disk (Chrome's profile dir), so they survive a stop/resume exactly like
+they'd survive a laptop sleeping and waking — no separate volume to configure, unlike
+`cloud-browser/`'s Railway `/data` mount.
+
+This is also the only real cost lever for this deployment: the proxy's own lazy Chrome
+launch/idle-kill (see `proxy.mjs`) only saves the sandbox's own RAM, but boat.dev bills for the
+sandbox's wall-clock uptime regardless of what's running inside it. `boatSandbox.js` (repo root)
+automates the actual saving: set `BOAT_SANDBOX_ID` to this sandbox's id and the main server
+resumes it on demand the moment a thread needs a browser, then stops it again (snapshotting
+first) after `BOAT_IDLE_STOP_MS` (default 15 min) with nothing live. Leave `BOAT_SANDBOX_ID`
+unset to keep this sandbox running continuously (e.g. `--ttl 0 --no-auto-stop`, as above) and
+manage stop/resume by hand instead.
 
 ## Limits
 

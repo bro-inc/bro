@@ -11,7 +11,14 @@ mkdir -p "$HOME/boat-browser"
 cat > "$HOME/boat-browser/proxy.mjs" <<'PROXYEOF'
 // Token-checked front door for the boat.dev sandbox's Chrome DevTools (CDP) port. Same
 // role as cloud-browser/proxy.mjs on Railway — see that file's header for the full design —
-// with two boat.dev-specific differences called out inline below.
+// with boat.dev-specific differences called out inline below (headless Chrome launch flags,
+// CHROME_BIN/PROFILE_DIR defaults, and the "::" listen address).
+//
+// This heredoc is the actual file the systemd service below runs — boat.dev's --setup-file
+// only uploads this one script, so it can't just reference the sibling boat-browser/proxy.mjs
+// in the repo; keep the two in sync by hand (confirmed directly as a real gap once already:
+// this heredoc silently drifted behind the standalone file, missing the live-view code below
+// for as long as that went unnoticed).
 //
 // Chrome binds CDP to 127.0.0.1:9222 with no auth — anyone who reaches it can read every
 // cookie and run arbitrary JS in your logged-in sessions. So 9222 is never exposed. This
@@ -33,6 +40,7 @@ import net from "node:net";
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
+import { WebSocket, WebSocketServer } from "ws";
 
 const UPSTREAM_HOST = "127.0.0.1";
 const UPSTREAM_PORT = 9222;
@@ -99,8 +107,8 @@ async function ensureChrome() {
       `--remote-debugging-port=${UPSTREAM_PORT}`,
       // Chrome only needs to answer 127.0.0.1 here — the proxy is the only thing that ever
       // talks to it directly, so this stays loopback-only regardless of how the proxy itself
-      // is exposed. (The proxy's own listen address is the "::" bind below — that's the part
-      // that had to change for boat.dev's IPv6-routed networking; see server.listen.)
+      // is exposed (the "::" bind at the bottom of this file is the part that had to change
+      // for boat.dev's IPv6-routed networking).
       "--remote-debugging-address=127.0.0.1",
       "--remote-allow-origins=*",
       "--headless=new",
@@ -173,6 +181,59 @@ function rewriteDiscovery(body) {
     .replaceAll(`ws://localhost:${UPSTREAM_PORT}`, PUBLIC_WS_ORIGIN);
 }
 
+// ---- Live view: Page.startScreencast over CDP, redrawn frame-by-frame in the browser ---------
+//
+// Chrome's own CDP has no hosted "watch this tab" page the way Browser Use Cloud's API does —
+// so /view/<targetId> serves a tiny one here, and /screencast/<targetId> is the websocket that
+// feeds it. The page opens that websocket itself and repaints an <img> on every frame; the app's
+// browser-card iframe just embeds /view/<targetId> exactly like it would a Browser Use liveUrl.
+const TARGET_ID_RE = /^[A-Za-z0-9]+$/;
+
+function viewPageHtml(targetId) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>live view</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}
+img{width:100%;height:100%;object-fit:contain;display:block}</style></head>
+<body><img id="f" alt="">
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var token = params.get("token") || "";
+  var proto = location.protocol === "https:" ? "wss:" : "ws:";
+  var ws = new WebSocket(proto + "//" + location.host + "/screencast/${targetId}?token=" + encodeURIComponent(token));
+  var img = document.getElementById("f");
+  ws.onmessage = function (ev) { img.src = "data:image/jpeg;base64," + ev.data; };
+})();
+</script>
+</body></html>`;
+}
+
+// One CDP debugger websocket per viewer, bridged straight to Chrome's per-target endpoint
+// (ws://127.0.0.1:9222/devtools/page/<targetId>) — no sessionId/Target.attachToTarget dance
+// needed since that endpoint already scopes every command/event to the one target.
+function bridgeScreencast(targetId, clientWs) {
+  const chromeWs = new WebSocket(`ws://${UPSTREAM_HOST}:${UPSTREAM_PORT}/devtools/page/${targetId}`);
+  let msgId = 0;
+  const send = (method, params = {}) => chromeWs.send(JSON.stringify({ id: ++msgId, method, params }));
+
+  chromeWs.on("open", () => {
+    send("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: 1024, maxHeight: 768, everyNthFrame: 1 });
+  });
+  chromeWs.on("message", (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (msg.method !== "Page.screencastFrame") return;
+    const { data, sessionId } = msg.params;
+    if (clientWs.readyState === clientWs.OPEN) clientWs.send(data);
+    send("Page.screencastFrameAck", { sessionId });
+  });
+  chromeWs.on("close", () => clientWs.close());
+  chromeWs.on("error", () => clientWs.close());
+  clientWs.on("close", () => chromeWs.close());
+  clientWs.on("error", () => chromeWs.close());
+}
+
+const screencastWss = new WebSocketServer({ noServer: true });
+
 const server = http.createServer(async (req, res) => {
   if (req.url === "/healthz") {
     res.writeHead(200, { "content-type": "text/plain" });
@@ -182,13 +243,22 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(401, { "content-type": "text/plain" });
     return res.end("unauthorized");
   }
+  const path = req.url.split("?")[0];
+  if (path.startsWith("/view/")) {
+    const targetId = path.slice("/view/".length);
+    if (!TARGET_ID_RE.test(targetId)) {
+      res.writeHead(400, { "content-type": "text/plain" });
+      return res.end("bad target id");
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(viewPageHtml(targetId));
+  }
   try {
     await ensureChrome();
   } catch (e) {
     res.writeHead(502, { "content-type": "text/plain" });
     return res.end(`chrome failed to start: ${e.message}`);
   }
-  const path = req.url.split("?")[0];
   const upstream = http.request(
     { host: UPSTREAM_HOST, port: UPSTREAM_PORT, path, method: req.method,
       headers: { ...req.headers, host: `${UPSTREAM_HOST}:${UPSTREAM_PORT}` } },
@@ -224,6 +294,16 @@ server.on("upgrade", async (req, clientSocket, head) => {
     return clientSocket.destroy();
   }
   const path = req.url.split("?")[0];
+  if (path.startsWith("/screencast/")) {
+    const targetId = path.slice("/screencast/".length);
+    if (!TARGET_ID_RE.test(targetId)) return clientSocket.destroy();
+    return screencastWss.handleUpgrade(req, clientSocket, head, (ws) => {
+      onConnectionOpened();
+      let closed = false;
+      ws.on("close", () => { if (closed) return; closed = true; onConnectionClosed(); });
+      bridgeScreencast(targetId, ws);
+    });
+  }
   const upstream = net.connect(UPSTREAM_PORT, UPSTREAM_HOST, () => {
     const lines = [
       `GET ${path} HTTP/1.1`,
@@ -258,6 +338,12 @@ server.listen(PORT, "::", () => {
     (PUBLIC_WS_ORIGIN ? ` (public origin ${PUBLIC_WS_ORIGIN})` : " (PUBLIC_WS_ORIGIN unset — discovery URLs not rewritten)"));
 });
 PROXYEOF
+
+# proxy.mjs now imports "ws" (the live-view screencast bridge) — install it right where node
+# resolves bare specifiers from (package.json is just what npm needs to have a target directory;
+# nothing here is ever published or run as a package).
+echo '{"type":"module"}' > "$HOME/boat-browser/package.json"
+(cd "$HOME/boat-browser" && npm install --omit=dev ws@^8.18.0 --silent)
 
 # One bearer token per sandbox, generated once and persisted — same role as Railway's
 # CDP_TOKEN. Re-running this script (a fresh --setup-file on `boat new`) always makes a new

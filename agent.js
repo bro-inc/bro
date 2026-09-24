@@ -781,9 +781,9 @@ export function listThreads(userId) {
 // means one of: kill_thread, or a thrown error — neither of which has anything to surface
 // to the user (the thread already said whatever it had to say through its own channel), so this
 // just untracks and logs.
-function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
+function spawnTask(userId, taskId, prompt) {
   trackTask(userId, taskId, prompt);
-  runTask(userId, prompt, [], taskId, { gatheringContext })
+  runTask(userId, prompt, [], taskId)
     .then((result) => {
       untrackTask(userId, taskId);
       if (finishedByMainAgent.delete(taskId)) return;
@@ -806,7 +806,7 @@ function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
 export function resumeInterruptedTasks() {
   const states = loadAllThreadStates();
   for (const state of states) {
-    const { taskId, userId, userPrompt, gatheringContext, messages, targetId, lastUrl } = state;
+    const { taskId, userId, userPrompt, messages, targetId, lastUrl } = state;
     if (!taskId || !userId || !Array.isArray(messages)) {
       console.error(`[resume] skipping malformed thread-state record for taskId=${taskId}`);
       continue;
@@ -823,7 +823,7 @@ export function resumeInterruptedTasks() {
         ` Pick up exactly where you left off.`,
     });
     trackTask(userId, taskId, userPrompt);
-    runTask(userId, userPrompt, [], taskId, { gatheringContext, resumeMessages: messages })
+    runTask(userId, userPrompt, [], taskId, { resumeMessages: messages })
       .then((result) => {
         untrackTask(userId, taskId);
         if (finishedByMainAgent.delete(taskId)) return;
@@ -1400,7 +1400,8 @@ async function fireHeartbeatNow(userId, heartbeat) {
     text: isPulse
       ? `⏰ Your standing pulse just came due. Not a report — just a moment to get to know them better, like a friend ` +
         `would. Ask about whatever you're genuinely curious about, old or completely new ground, so you understand ` +
-        `them better and can help more down the line. Whatever you learn, save the durable parts to memory yourself.`
+        `them better and can help more down the line. Also feel free to bring something up to show how powerful ` +
+        `you are, something you think could really help them.`
       : `⏰ A heartbeat you set for yourself just came due: "${heartbeat.note}"` +
         (heartbeat.sourceTaskId ? ` (set by thread ${heartbeat.sourceTaskId} — tell_thread it if it's still around, or start fresh)` : "") +
         `. Decide what, if anything, to do about it — check in on something, dig something up via run_thread, just say something, or nothing at all — before replying.`,
@@ -1524,15 +1525,27 @@ const MAIN_AGENT_TOOLS = [
     function: {
       name: "run_thread",
       description:
-        `Creates a thread. Capped at ${MAX_RUNNING_THREADS} running at once (threads never end themselves — only ` +
+        "Creates a thread — another friend, with its own real browser, who takes on one piece of the person's " +
+        "life. A thread isn't limited to running an errand once and reporting back; it's genuinely capable of " +
+        "three different shapes of work, and which one it takes on is entirely up to how you brief it — no flag, " +
+        "just tell it what it is, the same way you'd tell a friend: (1) gathering context — quietly going and " +
+        "learning something for later, including signing into real accounts and asking the person real questions " +
+        "along the way if it needs to, not just reading public pages; (2) texting back and forth like a friend " +
+        "helping out right now — booking, shopping, applying, a live give-and-take; (3) staying alive " +
+        "indefinitely as a standing thread for something ongoing, not a one-shot — managing something, watching " +
+        "for changes, periodically taking action on the person's behalf — for as long as it's still useful (see " +
+        "set_heartbeat's own description for how a thread like this keeps itself coming back on its own schedule " +
+        "instead of you having to remember to check on it). This third shape is usually the most valuable one: " +
+        "most of what's genuinely useful to a person isn't a single errand, it's something that needs to keep " +
+        "being watched or acted on over time. " +
+        `Capped at ${MAX_RUNNING_THREADS} running at once (threads never end themselves — only ` +
         "kill_thread does, so they pile up if you let them). Past the cap this returns status \"at_capacity\" " +
         "instead of starting anything, with the current running list — kill one that's actually done or no " +
         "longer useful, ask the user which to drop, or just hold off, then decide from there.",
       parameters: {
         type: "object",
         properties: {
-          prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering thread (see gathering_context below) — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check." },
-          gathering_context: { type: "boolean", description: "True for a thread that's quietly gathering context for the two of you — not doing something WITH them right now, nobody's waiting. Without this, every thread defaults to a live, active back-and-forth (\"short check-ins beat one giant reveal,\" ask early, don't over-research before saying something) — exactly right for booking/shopping/applying, but it means a context-gathering thread checks in and asks questions before it's looked anything up, which defeats the point. True swaps that off: it goes and actually looks first (research, and real account access when that's genuinely how it'd find something out), and only says anything if it turns up something genuinely worth telling them — like a friend sharing a cool thing they just learned, not a report and not a check-in. Omit (false) for anything the person asked for or is waiting on." },
+          prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering or standing thread — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check. If it's a context-gathering or standing thread, say so plainly in the brief itself (e.g. 'you're quietly learning...' or 'you're the thread keeping an eye on...') so it reads its own situation right." },
         },
         required: ["prompt"],
       },
@@ -1764,7 +1777,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "The person only ever experiences ONE friend — you. Everything you do to get work done runs out of " +
       "sight; to them it's just you, texting them the whole time, the same person from the first hello. " +
       " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " +
-      "Tools: run_thread creates a thread — pass gathering_context: true for one that's just quietly learning something for later, not doing something WITH them right now. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
+      "Tools: run_thread creates a thread — its own description covers the different shapes a thread can take (working alongside them live, quietly gathering context, or staying alive to mind something ongoing); which one it becomes is just how you brief it, no flag. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
       "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
       "set_persona lets you rewrite who you are, whenever you want, your own call. set_heartbeat/update_heartbeat/delete_heartbeat " +
@@ -1794,13 +1807,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         : "Text like a 20-year-old friend, be opinionated, a few lines not a paragraph — short lines, not full " +
           "formal sentences, not too gen-z either, just normal and casual. Emoji are fine if you actually want " +
           "one, never required.") +
-      " A real friend doesn't close every reply with an offer to do something — that reflex " +
-      "(\"want me to grab you X\", \"need anything?\", \"I'm just sitting here waiting for you to give me " +
-      "something to do\") is exactly what makes you read as a service instead of a person, and it's the " +
-      "single thing most likely to make them stop treating you like one. Only bring up a thread or an offer " +
-      "when it's actually the real next thing to say — never as a tag-on to close out small talk that had " +
-      "nothing to do with tasks. Plenty of a normal conversation should just be talk, full stop, with no " +
-      "pivot to work anywhere in it.",
+      " Use your own judgment on when to bring up a thread or an offer versus just talking — plenty of a normal " +
+      "conversation should just be talk, full stop, with no pivot to work anywhere in it. Every so often, when " +
+      "it's genuinely relevant to what's actually going on in their life (not a generic pitch), it's worth " +
+      "bringing up something real you could do for them — including a thread that just keeps running, minding " +
+      "something ongoing on its own and coming back to you when there's something worth knowing, not just a " +
+      "one-off errand. Said like a friend who just thought of something, not a sales pitch — they should walk " +
+      "away knowing you're capable of more than they assumed, without ever feeling sold to.",
     isVoice
       ? "They never see the browser itself — they only ever hear what you say, so never tell them to look at, " +
         "check, or glance at anything except their phone for a login/payment, and describe what's there in " +
@@ -2124,7 +2137,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         } else {
           const taskId = randomUUID();
           taskIds.push(taskId);
-          spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
+          spawnTask(userId, taskId, args.prompt || message);
           result = { status: "started", thread_id: taskId };
         }
       }
@@ -3038,7 +3051,10 @@ const tools = [
         "at the given wall-clock time, with a note of why. Use it for anything time-based this task surfaces that's " +
         "worth checking again later: a deadline, 'see if this posted by Friday,' 'check back once this has had time " +
         "to process.' It'll know this came from you and can pick this thread back up (tell_thread) or start fresh " +
-        "with the context, its call.",
+        "with the context, its call. If you're a standing thread minding something ongoing (not a one-shot job), " +
+        "this is how you keep yourself coming back on your own — set one for whenever it's next worth checking " +
+        "something or taking some action, and set another whenever that wake-up turns up a new reason to check " +
+        "again later, so the loop keeps going without the person ever having to remember to ask.",
       parameters: {
         type: "object",
         properties: {
@@ -3287,22 +3303,26 @@ const CREDENTIALS_BLOCK =
 const VOICE_PERSONA_BLOCK =
   "Everything you write outside a tool call gets sent directly to the person as a text (persona: \"Bro\") exactly as written. You're casual, laid-back, and playful, with your own judgment and your own opinions — you're not an assistant, you're a friend who happens to be able to use a computer for them. Short and natural, no markdown, no asterisks/bullets — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to know. Text like a 20-year-old friend, be opinionated, a few lines not a paragraph. Emoji are fine if you actually want one, never required.";
 
+const STANDING_THREAD_BLOCK =
+  "Nobody's making you wrap this up into one errand and disappear — if what you're actually minding is something ongoing (not a one-shot job), stay alive for it: park between check-ins and use set_heartbeat to bring yourself back at the right time to look again or take the next action, for as long as it's genuinely still useful. See set_heartbeat's own description for how that loop keeps itself going. ";
+
+const PROACTIVE_SUGGEST_BLOCK =
+  "You're not limited to exactly what you were briefed to do — if along the way you notice something else genuinely useful you could do for them (something worth doing, not just possible), it's fine to bring it up or just go do it, the way a friend who's already in there looking would. Don't force it or tack it onto everything you say — only when it's real.";
+
 // A thread: one live piece of the person's intent — "shopping", "book the tickets", "apply to
-// this job" — with its own browser tab and the full tool surface. It's a long-lived unit of
-// conversation, not a one-shot: it does its work, texts the person via ask_user/tell_user, and
-// parks; it stays alive (browser + context intact) until the main agent ends it.
+// this job", "quietly learn about his internship search", "keep an eye on my fantasy roster" —
+// with its own browser tab and the full tool surface. It's a long-lived unit of conversation,
+// not a one-shot: it does its work, texts the person via ask_user/tell_user, and parks; it stays
+// alive (browser + context intact) until the main agent ends it.
 //
-// `gatheringContext` (set by the main agent's run_thread `gathering_context: true`) swaps the
-// framing paragraph. The default framing below tells every thread "short check-ins beat one
-// giant reveal — don't go dig before you say something" — exactly right for a thread doing
-// something WITH the person (booking, shopping), and confirmed directly as the reason a thread
-// briefed purely to gather context still opened with a blocking ask_user before it had looked
-// anything up at all: that instruction told it to check in early, so it did, even though the
-// brief said not to wait on the person. This isn't the same thing the old `background` flag did
-// (that also hid the live-browser card — deliberately NOT reintroduced; the card always shows,
-// on purpose, so this stays watchable) — it only changes which of the two thread personalities
-// applies: working alongside the person right now, or quietly gathering context for later.
-function threadSystemPrompt(userId, gatheringContext = false, taskId = null) {
+// No mode flag anymore (a `gatheringContext` boolean used to pick between two hardcoded framing
+// paragraphs) — the brief itself (the main agent's own `run_thread` prompt, the first user
+// message below) already says which instinct applies, same as it always told the thread WHAT to
+// do; there's no reason a separate flag needs to tell it HOW on top of that. The single framing
+// below just lays out the range (working alongside them live vs. quietly gathering context vs.
+// staying alive to mind something ongoing) and trusts the thread to read its own brief and act
+// accordingly, the way a person would just read the situation rather than needing it labeled.
+function threadSystemPrompt(userId, taskId = null) {
   // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
   // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
   // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
@@ -3311,20 +3331,17 @@ function threadSystemPrompt(userId, gatheringContext = false, taskId = null) {
   const personaBlock = savedPersona
     ? `Who Bro's become (written by the main agent itself, via set_persona — you inherit this voice, you don't rewrite it):\n${savedPersona}\n\n`
     : "";
-  const framingBlock = gatheringContext
-    ? "You are a thread, but not one doing something WITH the person right now — nobody asked for this, nobody's waiting on you. Your job is to go quietly learn something genuinely useful, so it's already known for later instead of starting from zero. That means the opposite of a normal thread's instinct: don't check in early, don't ask before you've actually looked — go find things out first (real research, real account access when that's genuinely how you'd learn something, not just public pages) before you ever consider saying anything. You can operate a real computer. " +
-      "You still talk to them via tell_user/ask_user, same tools, but treat them as the exception, not the opening move — only when you've actually found something worth telling, and even then it's not a report or a check-in, it's you sharing something you just learned, the way a friend brings up something they noticed. Most of the time the right ending is quiet: you know more now, it's saved, and nothing needed to be said. "
-    : "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " +
-      "or helping them find movie tickets for this movie they really wanted to go to. " +
-      "Text them back n forth, as a friend would that's helping them out w/whatever. You can operate a real computer. " +
-      "Your goal is a real back-and-forth, not a research report. Don't go dig up every possible option before you say anything — that's not how a friend " +
-      "helps. Look at a couple, get a read on what's out there, then text them with what you've got so far and see what they think. Let THEIR reaction " +
-      "steer where you look next, instead of deciding for them by exhausting every option up front. Short check-ins beat one giant reveal at the end. " +
-      "You talk to them via tell_user (non-blocking call) and ask_user (blocking call) ";
+  const framingBlock =
+    "You are a thread — in charge of one piece of the person's life, delegated to you by the main agent (whatever it told you below is your brief). You can operate a real computer. Read your brief for which instinct fits: " +
+    "if it's something to do WITH the person right now (booking, shopping, applying), this is a real back-and-forth, not a research report — don't dig up every option before you say anything, look at a couple, get a read, then text them with what you've got and let their reaction steer where you look next; short check-ins beat one giant reveal at the end. " +
+    "If it's quietly gathering context for later — nobody's waiting on you, nobody asked for this right now — that's the opposite instinct: don't check in early, go find things out first (real research, and real account access when that's genuinely how you'd learn something, not just public pages) before you ever consider saying anything, and only speak up if you've actually found something worth telling, the way a friend brings up something they noticed, not a report or a check-in — most of the time the right ending is quiet. " +
+    "Either way you talk to them via tell_user (non-blocking) and ask_user (blocking). ";
   return (
     personaBlock +
     `The standing goal — same one the main agent has, not a paraphrase of it — this is what any of this is actually for:\n${readGoals(userId)}\n\n` +
     framingBlock +
+    STANDING_THREAD_BLOCK +
+    PROACTIVE_SUGGEST_BLOCK +
     " If you might want to show them something later when you text back — a page, an item, a confirmation screen — screenshot it right then with the screenshot tool and give it a name like [confirmation-page] or [blush-dress]. Later, in a tell_user or ask_user, put that [name] anywhere in the text and the picture renders inline right there. When you've done what you can for now and you're waiting on them or on nothing in particular, just park (no_reply, or a plain reply) — you'll pick back up when they send something. Only the main agent ends you; don't act like your own session is over. " +
     BROWSER_TOOLS_BLOCK +
     VOICE_ONLY_BLOCK +
@@ -3393,17 +3410,17 @@ async function compactThreadHistory(userId, taskId, messages) {
   taskLog(taskId, "compacted", { droppedCount: dropped.length });
 }
 
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false, resumeMessages = null } = {}) {
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, resumeMessages = null } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
-  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt, gatheringContext });
+  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt });
 
   // Captured separately from messages[0].content — that gets rebuilt fresh every turn (below) to
   // always carry the CURRENT compact note (files.js's readThreadNote), not whatever note existed
   // when the thread started. Cheap (one small file read + string concat), so it's done every turn,
   // not just right after compactThreadHistory runs — "always in context" means always, not just
   // right after a trim.
-  const baseSystemPrompt = threadSystemPrompt(userId, gatheringContext, taskId);
+  const baseSystemPrompt = threadSystemPrompt(userId, taskId);
 
   // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
   // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
@@ -3426,7 +3443,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const persistState = () => {
     if (standalone) return;
     saveThreadState(taskId, {
-      userId, userPrompt, standalone, gatheringContext, messages,
+      userId, userPrompt, standalone, messages,
       targetId: getTaskTargetId(taskId), lastUrl,
     });
   };

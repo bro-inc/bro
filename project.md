@@ -21,8 +21,11 @@ Simple, two layers:
   (`run_thread`/`tell_thread`/`kill_thread`), relays a thread's questions to the person,
   releases wallet requests (`unlock_wallet`), and can ask its own genuine question
   (`flag_question`). One continuous friend — the person never sees the machinery underneath.
-- **Threads** (`runTask`) — one per real piece of work ("book these tickets," "apply to this
-  job"), each with its own real browser session and the full browser/wallet/file tool surface.
+- **Threads** (`runTask`) — one per real piece of work, each with its own real browser session
+  and the full browser/wallet/file tool surface. A thread isn't just a one-shot errand ("book
+  these tickets," "apply to this job") — it can also gather context on its own (real accounts,
+  real questions, not just public pages) or stay alive indefinitely as a standing thread minding
+  something ongoing, waking itself via `set_heartbeat` to check or act again rather than ending.
   Any number run concurrently. No sub-branches inside a thread anymore (the old "tabs" layer
   was cut — a thread just does its own work start to finish).
 
@@ -169,8 +172,11 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 ## Local vs. production browser (`resolvePage` in `tools.js`)
 - **`LOCAL_CDP_URL`** — attach to your own already-running Chrome (real profile, saved logins,
   zero setup) for local dev.
-- **`REMOTE_CDP_URL`** — our self-hosted cloud browser (`cloud-browser/`), a flat-cost
-  alternative to metered cloud sessions.
+- **`REMOTE_CDP_URL`** — our self-hosted cloud browser, one flat-cost headful Chrome behind a
+  token-checked CDP proxy that speaks the same `REMOTE_CDP_URL`/`REMOTE_CDP_TOKEN` contract
+  regardless of host: `cloud-browser/` (Railway) or `boat-browser/` (a boat.dev sandbox —
+  a full VM, not a container, so it's a `boat new --setup-file` script instead of a
+  Dockerfile; see `boat-browser/README.md`).
 - **Browser Use Cloud** (default, production) — a fresh cloud browser per session, bound to
   the user's persistent profile so logins carry over between runs.
 

@@ -815,9 +815,13 @@ export function resumeInterruptedTasks() {
     if (targetId) presetResumeTarget(taskId, targetId);
     // A plain, visible note in the thread's own transcript — not a silent splice — so the model
     // is never confused about the gap: it directly sees why its context just resumed mid-thought.
+    // Stamped with the current time (the gap here can be real — hours, if the crash sat unnoticed)
+    // — same reasoning as runTask's own wakeStamp, just outside its closure since resume happens
+    // before runTask is even called.
+    const tz = getUserTimezone(userId) ?? undefined;
     messages.push({
       role: "user",
-      content: `(system) The server restarted (a redeploy or a crash) while you were mid-task. This is the exact same thread, same context, same taskId — nothing about your progress is lost.` +
+      content: `[${formatNow(undefined, tz)}] (system) The server restarted (a redeploy or a crash) while you were mid-task. This is the exact same thread, same context, same taskId — nothing about your progress is lost.` +
         (targetId ? ` Your browser tab is still open on the same box — reattach to it (a normal navigate/snapshot call will find it already there) rather than opening a new one.` : ` You had no browser tab open when this happened.`) +
         (lastUrl ? ` It was last on ${lastUrl}.` : ``) +
         ` Pick up exactly where you left off.`,
@@ -3448,6 +3452,21 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // right after a trim.
   const baseSystemPrompt = threadSystemPrompt(userId, taskId);
 
+  // A thread otherwise has NO notion of the current date/time anywhere — not in baseSystemPrompt
+  // above (deliberately: see mainAgentTurn's own turnContextLines for why a live clock baked into
+  // the system message, position 0, busts prompt caching for the whole prefix, confirmed directly
+  // as a real cost problem there) and not per-tool-call either (that would mean re-stamping the
+  // time before every single navigate/snapshot/click in a browsing chain — pure noise, and it grows
+  // the message list for no benefit since nothing about "now" changes meaningfully between two tool
+  // calls a second apart). Instead this stamps only the genuine wake/turn-boundary moments below —
+  // the thread's own brief starting, a mid-task message arriving (tell_thread), an idle-timeout
+  // nudge, a resume after a crash — the actual points where real wall-clock time may have passed
+  // and where a standing thread might reasonably need to reason about it (a deadline, "check back in
+  // an hour," what to pass set_heartbeat). Each stamp lands on a freshly appended tail message, same
+  // as mainAgentTurn's turnStamp, so it never touches the cached prefix either.
+  const tz = getUserTimezone(userId) ?? undefined;
+  const wakeStamp = () => `[${formatNow(undefined, tz)}] `;
+
   // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
   // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
   // is picking up its own reasoning exactly where it left off, not starting fresh from userPrompt.
@@ -3458,7 +3477,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
-      : [{ role: "user", content: userPrompt }]),
+      : [{ role: "user", content: wakeStamp() + userPrompt }]),
   ];
 
   // Checkpointed after every turn that leaves `messages` in a valid, resumable state (never
@@ -3522,7 +3541,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         await closePage(taskId).catch(() => {});
         messages.push({
           role: "user",
-          content: `(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
+          content: `${wakeStamp()}(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
             (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
             ` If you still have something to finish there (submitting a form, completing a checkout), reopen it and pick up where you left off. If there's genuinely nothing left to do, just park again (no_reply).`,
         });
@@ -3549,7 +3568,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // loop iteration so nothing is lost even if several arrived while this turn's tool calls
       // were still running.
       for (const m of drainTaskInbox(taskId)) {
-        messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
+        messages.push({ role: "user", content: `${wakeStamp()}(the user just said, mid-task): ${m}` });
       }
 
       // The main agent's kill_thread flags this and wakes a parked loop — break out here, the

@@ -267,6 +267,11 @@ function renderThreads(threads) {
     desc.textContent = t.description || t.thread_id;
     text.appendChild(desc);
 
+    // The row's own description is clamped to 2 lines (.thread-name) so a long brief gets cut
+    // off with an ellipsis — tapping the row just shows the whole thing, same overlay-on-tap
+    // pattern as a chat photo (openImgOverlay), not a full screen or a new route.
+    row.addEventListener("click", () => openThreadDescOverlay(t.description || t.thread_id));
+
     const status = document.createElement("div");
     status.className = `thread-status ${t.status}`;
     status.textContent = t.status === "parked" ? "Parked" : "Running";
@@ -647,6 +652,17 @@ function openImgOverlay(src) {
   const big = document.createElement("img");
   big.src = src;
   ov.appendChild(big);
+  ov.addEventListener("click", () => ov.remove());
+  document.body.appendChild(ov);
+}
+
+function openThreadDescOverlay(text) {
+  const ov = document.createElement("div");
+  ov.className = "thread-desc-overlay";
+  const card = document.createElement("div");
+  card.className = "thread-desc-card";
+  card.textContent = text;
+  ov.appendChild(card);
   ov.addEventListener("click", () => ov.remove());
   document.body.appendChild(ov);
 }

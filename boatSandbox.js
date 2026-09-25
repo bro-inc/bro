@@ -24,21 +24,55 @@ const RESUME_TIMEOUT_MS = 90 * 1000;
 let lastActiveAt = Date.now();
 let ensuring = null; // in-flight ensureBoatSandboxRunning() promise — dedupes a burst of concurrent callers
 
+// `boat info --json` prints exactly one JSON object, but `resume`/`stop`/`new` stream one JSON
+// line per lifecycle event (created/state/ready/...) and only the LAST line is the final result —
+// confirmed directly as a real, previously-untested bug: naively `JSON.parse`-ing the whole stdout
+// blob threw on every resume/stop call ("Unexpected non-whitespace character after JSON"), so
+// ensureBoatSandboxRunning's resume path had never actually completed successfully end to end
+// before now (every earlier resume in this project was done by hand, never through this code).
+// Splitting on newlines and parsing the last non-empty one handles both shapes the same way.
 async function boatJson(args) {
   const { stdout } = await execFileAsync("boat", [...args, "--json"], { timeout: 30000 });
-  return JSON.parse(stdout);
+  const lines = stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+  return JSON.parse(lines[lines.length - 1]);
 }
 
-// Docs only firmly commit to "stopped" as a real, stable state name (the rest of the state
-// machine — "ready", "running", whatever a mid-resume state is called — isn't guaranteed enough
-// to match exactly), so both directions here key off that one value rather than a specific
-// "it's definitely ready" string: resume whenever we see "stopped", and after resuming, just wait
-// until we stop seeing it. If the timeout below is hit anyway, this still returns rather than
-// throwing — an actually-not-ready sandbox will fail the real CDP connect right after with a clear
-// error, which is a fine fallback, better than hanging a thread's tool call forever on a guess.
+// Docs only firmly commit to "stopped" as a real, stable state name for the DOWN side — the full
+// state enum isn't documented (confirmed directly: neither the CLI reference nor the hosting docs
+// list it), and "archived" turned out to be a real state name too, not just wording on a fallback
+// page (see ensureBoatSandboxRunning below — a sandbox can apparently go further dormant than
+// plain "stopped", and the old code here never accounted for that, silently doing nothing for an
+// archived sandbox and leaving connectOverCDP to fail as the only symptom). So rather than listing
+// every DOWN state (a moving target this doesn't have visibility into), this keys off an allowlist
+// of known-UP states instead — anything not in it (and not "stopping", handled separately) is
+// treated as needing a resume attempt, whatever boat.dev happens to call it.
+const UP_STATES = new Set(["ready", "running", "idle"]);
+
+// `boat info --json`'s result nests everything under `.sandbox` (confirmed live:
+// {"sandbox":{"state":"idle",...}}, no top-level `state` at all — this alone explains an earlier
+// "is \"undefined\" — resuming" log line, a real bug, not a fluke). `resume`/`new`'s final event
+// line instead has `state` at the top level with no `.sandbox` wrapper. Checking both covers every
+// shape actually seen from this CLI so far.
 async function getState() {
   const info = await boatJson(["info", SANDBOX_ID]);
-  return info.state;
+  return info.state ?? info.sandbox?.state;
+}
+
+// Re-registers this sandbox's public preview route (boat-browser/setup.sh's own `boat host self
+// 9223 --public` — run there exactly once, at first creation, and never since). Confirmed live:
+// the sandbox's internal IP changes on every resume, and boat.dev's own hosting docs promise
+// "calling it again for the same sandbox and port returns the same URL" — so this is safe and
+// idempotent (REMOTE_CDP_URL in .env never needs to change), but re-running it is what actually
+// points the route at wherever the sandbox landed THIS time. Run via `boat ssh` (the sandbox's own
+// pre-authenticated `boat` CLI, same as setup.sh used originally) rather than assuming whatever
+// registered the route at creation time is still good indefinitely.
+async function reregisterHost() {
+  try {
+    await execFileAsync("boat", ["ssh", SANDBOX_ID, "--", "boat host self 9223 --public --json"], { timeout: 30000 });
+    console.log(`[boat-sandbox] ${SANDBOX_ID} host route re-registered`);
+  } catch (e) {
+    console.error(`[boat-sandbox] host re-register failed: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
+  }
 }
 
 // Call this on every real use of the boat browser (tools.js's resolvePage) — marks it active NOW,
@@ -69,18 +103,22 @@ export async function ensureBoatSandboxRunning() {
           state = await getState();
         }
       }
-      if (state !== "stopped") return;
-      console.log(`[boat-sandbox] ${SANDBOX_ID} is stopped — resuming`);
+      if (UP_STATES.has(state)) return; // already up — nothing to do
+      // Not up, not mid-stop — could be "stopped", "archived", or some other dormant state boat.dev
+      // hasn't documented; try to resume it regardless of the exact name, same call either way.
+      console.log(`[boat-sandbox] ${SANDBOX_ID} is "${state}" — resuming`);
       await boatJson(["resume", SANDBOX_ID, "--no-auto-stop"]);
       const deadline = Date.now() + RESUME_TIMEOUT_MS;
       while (Date.now() < deadline) {
-        if ((await getState()) !== "stopped") {
+        if (UP_STATES.has(await getState())) {
           console.log(`[boat-sandbox] ${SANDBOX_ID} resumed`);
+          await reregisterHost();
           return;
         }
         await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
       }
-      console.error(`[boat-sandbox] ${SANDBOX_ID} still reports stopped after ${RESUME_TIMEOUT_MS}ms — proceeding anyway, the CDP connect right after this will surface a real error if it's genuinely not up`);
+      console.error(`[boat-sandbox] ${SANDBOX_ID} still not up after ${RESUME_TIMEOUT_MS}ms — proceeding anyway, the CDP connect right after this will surface a real error if it's genuinely not up`);
+      await reregisterHost(); // best-effort even on a timeout — the sandbox may be up despite getState() not confirming it yet
     } catch (e) {
       // Best-effort: a transient `boat info`/`resume` failure (CLI auth hiccup, API blip) shouldn't
       // block using a sandbox that may already be fine — the real connectOverCDP attempt right
@@ -101,12 +139,14 @@ setInterval(async () => {
     if (hasAnyRemoteCdpBrowser()) { lastActiveAt = Date.now(); return; }
     if (Date.now() - lastActiveAt < IDLE_STOP_MS) return;
     const state = await getState();
-    // "stopped" — nothing to do. "stopping" — a stop is ALREADY in flight (snapshotting the whole
-    // disk, confirmed live to take multiple minutes) and boat.dev rejects a second concurrent stop
-    // on the same sandbox; without this check, every sweep tick during that window re-issued one
-    // anyway, logging a real, if harmless, error once a minute for as long as the stop took (seen
-    // directly: 20 straight `Command failed: boat stop ... --json` lines for one stop cycle).
-    if (state === "stopped" || state === "stopping") return;
+    // Not up (see UP_STATES's own comment — covers "stopped"/"archived"/whatever else boat.dev
+    // calls a down state) — nothing to stop. "stopping" specifically: a stop is ALREADY in flight
+    // (snapshotting the whole disk, confirmed live to take multiple minutes) and boat.dev rejects a
+    // second concurrent stop on the same sandbox; without this check, every sweep tick during that
+    // window re-issued one anyway, logging a real, if harmless, error once a minute for as long as
+    // the stop took (seen directly: 20 straight `Command failed: boat stop ... --json` lines for
+    // one stop cycle).
+    if (!UP_STATES.has(state)) return; // "stopping" is also not in UP_STATES, so this covers it too
     console.log(`[boat-sandbox] idle ${Math.round((Date.now() - lastActiveAt) / 60000)}m with no live browser — stopping ${SANDBOX_ID}`);
     await boatJson(["stop", SANDBOX_ID]);
   } catch (e) {

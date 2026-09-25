@@ -1470,6 +1470,17 @@ function deliverToThread(userId, taskId, message) {
     item.resolve(message);
     return { status: "resolved" };
   }
+  // Confirmed directly as a real, silent failure mode: sendToTaskInbox/wakeTask below happily
+  // queue a message and report success even when this taskId has no runningTasks entry at all —
+  // e.g. a thread orphaned by a server restart (SKIP_RESUME_THREADS, or a genuine crash mid-run).
+  // The old thread still looks alive in the model's own conversation history (it started it, it's
+  // in there talking about it), so with no check here every tell_thread to it reports
+  // "queued_for_task" and the model just waits forever on a reply nobody will ever send. Checking
+  // runningTasks (the one thing that's actually empty right after a restart, unlike the model's
+  // own persisted history) catches this and hands back a real, actionable result instead.
+  if (!runningTasks.get(userId)?.has(taskId)) {
+    return { status: "not_found", reason: `Thread ${taskId} isn't actually running anymore (it may have crashed or been lost in a restart) — don't wait on a reply from it. Start a new thread if the work still needs doing.` };
+  }
   sendToTaskInbox(taskId, message);
   return { status: "queued_for_task" };
 }

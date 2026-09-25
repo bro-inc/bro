@@ -2230,9 +2230,22 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // and the `.includes` guard no-ops.
   const spoke = reply && reply.trim() && reply.trim() !== NOT_FOR_ME;
   // Screenshots a thread attached to the item we voiced this turn ride out with the reply — the
-  // client resolves [HANDLE] tokens in `reply` against this map (see ui/src/app.js). Only
-  // when we actually spoke; the model is told (shotNote) to keep the tokens.
-  const replyShots = spoke && offeredItem?.shots && Object.keys(offeredItem.shots).length ? offeredItem.shots : undefined;
+  // client resolves [HANDLE] tokens in `reply` against this map (see ui/text/app.js's
+  // renderAgentChunk). Only when we actually spoke; the model is told (shotNote/describePendingItems'
+  // own shotHint) to keep the tokens.
+  //
+  // Merged across EVERY currently-pending item, not just `offeredItem` — confirmed directly as a
+  // real bug: describePendingItems explicitly tells the model it can raise ANY due item, not
+  // necessarily the one nudged as `offeredItem` (that's just "the oldest due one," a suggestion,
+  // not a constraint). When two fyi items were due the same turn and the model chose to voice the
+  // OTHER one — a designs thread's screenshots, while a plain text pulse update happened to be the
+  // nudged item — offeredItem.shots was empty, so the reply's real [design-*] tokens had nothing to
+  // resolve against and rendered as literal bracket text on the phone instead of images. Handles are
+  // thread-chosen strings, effectively unique across a user's live items, so merging every pending
+  // item's shots together is safe — whichever one(s) the reply's tokens actually match resolve, the
+  // rest are simply unused extra keys.
+  const mergedShots = spoke ? items.reduce((acc, it) => (it?.shots ? Object.assign(acc, it.shots) : acc), {}) : {};
+  const replyShots = Object.keys(mergedShots).length ? mergedShots : undefined;
   const liveItems = pendingItems.get(userId) ?? [];
   if (offeredItem && liveItems.includes(offeredItem)) {
     if (offeredItem.kind === "fyi") {

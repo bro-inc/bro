@@ -1173,6 +1173,8 @@ const FIELD_LABEL = { email: "Email", phone: "Phone number", username: "Username
 // --- wallet_collect_identity ---
 function handleCollectIdentity({ label, identityFields, secretFields, previousValues }) {
   return new Promise((resolve) => {
+    function finish(payload) { closeWalletSheet(); resolve(payload); }
+
     const fields = [...(identityFields || []), ...(secretFields || [])];
     const fieldsHtml = fields
       .map((f) => {
@@ -1185,13 +1187,21 @@ function handleCollectIdentity({ label, identityFields, secretFields, previousVa
       })
       .join("");
 
+    // Same tap-out-to-cancel shape as handlePickCard — a Cancel label in the header (onCancel
+    // fires it too, for a tap on the dark backdrop outside the sheet) resolving { cancelled: true }
+    // instead of just leaving the sheet with no way out short of a login the person doesn't have.
     openWalletSheet(`
-      <div class="sheet-header"><div class="title">Sign in to ${escapeHtml(label || "")}</div></div>
+      <div class="sheet-header">
+        <div class="title">Sign in to ${escapeHtml(label || "")}</div>
+        <div class="cancel" id="sheetCancel">Cancel</div>
+      </div>
       <div class="form-wrap">
         ${fieldsHtml}
         <button class="sheet-btn-primary" id="submitIdentity">Sign in</button>
       </div>
-    `);
+    `, { onCancel: () => finish({ cancelled: true }) });
+
+    document.getElementById("sheetCancel").onclick = () => finish({ cancelled: true });
 
     const inputs = [...walletSheetBody.querySelectorAll("[data-field]")];
     const submitBtn = document.getElementById("submitIdentity");
@@ -1203,8 +1213,7 @@ function handleCollectIdentity({ label, identityFields, secretFields, previousVa
       if (submitBtn.disabled) return;
       const values = {};
       inputs.forEach((i) => (values[i.dataset.field] = i.value.trim()));
-      closeWalletSheet();
-      resolve({ values });
+      finish({ values });
     };
   });
 }

@@ -303,12 +303,19 @@ async function resolveAskUserLogin(taskId, userId, { title, clickThrough, idFiel
   const site = domain;
   const idAlreadyKnown = idField?.value != null;
   const previousValues = last ? activeIdentity.get(taskId)?.identity : undefined;
-  const values = await collectIdentity(userId, {
+  const collected = await collectIdentity(userId, {
     label: title,
     identityFields: idAlreadyKnown ? [] : [idField.name],
     secretFields,
     previousValues,
   }, taskId);
+  // The person tapped Cancel/outside the sheet — same shape pickCard's own cancel already used.
+  // Nothing was collected, nothing to save; hand the thread back a real result instead of a
+  // fabricated "collected" one (or, previously, a silent crash on undefined field lookups below).
+  if (collected.cancelled) {
+    return { result: `They declined to sign in to ${title} right now — no credentials given. Don't retry ask_user_login for this same login unless they bring it up again; ask what they'd like to do instead (skip this step, try something else, or they may not actually have an account here).` };
+  }
+  const values = collected.values;
   // Deliberately NOT saved yet — see add_to_wallet below. A freshly-added identity only earns a
   // spot in the wallet (and a site link) once it's actually signed in successfully; until then
   // `key` is null and pendingAdd carries what add_to_wallet needs to persist it.

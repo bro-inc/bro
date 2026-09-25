@@ -57,7 +57,18 @@ export async function ensureBoatSandboxRunning() {
   if (ensuring) return ensuring;
   ensuring = (async () => {
     try {
-      const state = await getState();
+      let state = await getState();
+      // "stopping" means the idle sweep's own stop is still mid-flight (snapshotting, can take a
+      // few minutes) — resuming into that is a real race (confirmed as a plausible flakiness
+      // source alongside the sweep's own bug above), so wait it out to "stopped" first rather than
+      // firing `boat resume` at a sandbox still in the middle of shutting down.
+      if (state === "stopping") {
+        const stopDeadline = Date.now() + RESUME_TIMEOUT_MS;
+        while (state === "stopping" && Date.now() < stopDeadline) {
+          await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
+          state = await getState();
+        }
+      }
       if (state !== "stopped") return;
       console.log(`[boat-sandbox] ${SANDBOX_ID} is stopped — resuming`);
       await boatJson(["resume", SANDBOX_ID, "--no-auto-stop"]);
@@ -74,7 +85,7 @@ export async function ensureBoatSandboxRunning() {
       // Best-effort: a transient `boat info`/`resume` failure (CLI auth hiccup, API blip) shouldn't
       // block using a sandbox that may already be fine — the real connectOverCDP attempt right
       // after this is the actual source of truth.
-      console.error(`[boat-sandbox] ensure failed: ${e.message ?? e}`);
+      console.error(`[boat-sandbox] ensure failed: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
     } finally {
       ensuring = null;
     }
@@ -90,10 +101,18 @@ setInterval(async () => {
     if (hasAnyRemoteCdpBrowser()) { lastActiveAt = Date.now(); return; }
     if (Date.now() - lastActiveAt < IDLE_STOP_MS) return;
     const state = await getState();
-    if (state === "stopped") return; // already stopped — nothing to do, and don't re-log every tick
+    // "stopped" — nothing to do. "stopping" — a stop is ALREADY in flight (snapshotting the whole
+    // disk, confirmed live to take multiple minutes) and boat.dev rejects a second concurrent stop
+    // on the same sandbox; without this check, every sweep tick during that window re-issued one
+    // anyway, logging a real, if harmless, error once a minute for as long as the stop took (seen
+    // directly: 20 straight `Command failed: boat stop ... --json` lines for one stop cycle).
+    if (state === "stopped" || state === "stopping") return;
     console.log(`[boat-sandbox] idle ${Math.round((Date.now() - lastActiveAt) / 60000)}m with no live browser — stopping ${SANDBOX_ID}`);
     await boatJson(["stop", SANDBOX_ID]);
   } catch (e) {
-    console.error(`[boat-sandbox] idle sweep error: ${e.message ?? e}`);
+    // e.stderr/e.stdout (execFile's own rejection carries both) are what actually explains a
+    // real failure — e.message alone is just "Command failed: boat stop ... --json", uninformative
+    // on its own (confirmed directly: that's all the sweep ever logged before this).
+    console.error(`[boat-sandbox] idle sweep error: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
   }
 }, SWEEP_INTERVAL_MS).unref();

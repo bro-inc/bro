@@ -19,6 +19,10 @@ import {
   readPersona,
   writePersona,
   readGoals,
+  describeGoals,
+  addGoal,
+  updateGoal,
+  removeGoal,
   getOnboardingStage,
   setOnboardingStage,
 } from "./memory.js";
@@ -626,6 +630,38 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// $/1M tokens for cost logging (callLlm, below) — NOT fetched from anywhere live, just best-effort
+// defaults checked against each provider's own pricing page at the time this was written; prices
+// change (and DeepSeek's in particular has an off-peak discount window), so treat the logged dollar
+// figure as an estimate, not a bill. Override any of these per-provider via env if they drift —
+// DEEPSEEK_PRICE_INPUT_PER_M / DEEPSEEK_PRICE_CACHED_INPUT_PER_M / DEEPSEEK_PRICE_OUTPUT_PER_M (same
+// pattern for GROK_/DEEPINFRA_DEEPSEEK_/DEEPINFRA_QWEN_ prefixes). Cached-input pricing only applies
+// to providers whose usage object actually reports a cache-hit count (see callLlm) — DeepSeek's own
+// API does; a plain OpenAI-shaped `prompt_tokens_details.cached_tokens` is read the same way if a
+// provider ever sends one.
+const PRICING = {
+  deepseek: {
+    inputPerM: Number(process.env.DEEPSEEK_PRICE_INPUT_PER_M ?? 0.28),
+    cachedInputPerM: Number(process.env.DEEPSEEK_PRICE_CACHED_INPUT_PER_M ?? 0.028),
+    outputPerM: Number(process.env.DEEPSEEK_PRICE_OUTPUT_PER_M ?? 0.42),
+  },
+  grok: {
+    inputPerM: Number(process.env.GROK_PRICE_INPUT_PER_M ?? 0.2),
+    cachedInputPerM: Number(process.env.GROK_PRICE_CACHED_INPUT_PER_M ?? 0.05),
+    outputPerM: Number(process.env.GROK_PRICE_OUTPUT_PER_M ?? 0.5),
+  },
+  "deepinfra-deepseek": {
+    inputPerM: Number(process.env.DEEPINFRA_DEEPSEEK_PRICE_INPUT_PER_M ?? 0.3),
+    cachedInputPerM: 0,
+    outputPerM: Number(process.env.DEEPINFRA_DEEPSEEK_PRICE_OUTPUT_PER_M ?? 0.9),
+  },
+  "deepinfra-qwen": {
+    inputPerM: Number(process.env.DEEPINFRA_QWEN_PRICE_INPUT_PER_M ?? 0.1),
+    cachedInputPerM: 0,
+    outputPerM: Number(process.env.DEEPINFRA_QWEN_PRICE_OUTPUT_PER_M ?? 0.3),
+  },
+};
+
 // Every real completion call — mainAgentTurn's loop, runTask's loop, plainChat — goes through
 // this instead of calling `llm.chat.completions.create` directly. Used to also wrap each call in a
 // 15s timeout + one retry, added after a task sat stuck in total silence for 6+ minutes with no
@@ -659,13 +695,48 @@ const llm = new OpenAI({
 // whichever fires first wins.
 const LLM_CALL_TIMEOUT_MS = 60_000;
 const LLM_CALL_MAX_RETRIES = 3;
+// Pulls token counts out of whatever shape this provider's `usage` object actually is — DeepSeek's
+// own API reports cache hits as prompt_cache_hit_tokens/prompt_cache_miss_tokens (not the nested
+// prompt_tokens_details.cached_tokens OpenAI/xAI use), so both are checked rather than assuming one.
+// Returns null fields (not 0) when usage is entirely absent, so the log line can say so plainly
+// instead of a misleading "0 tokens, $0.00" that looks like a real free call.
+function extractUsage(res) {
+  const usage = res?.usage;
+  if (!usage) return { promptTokens: null, cachedTokens: null, completionTokens: null };
+  const cachedTokens = usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
+  return {
+    promptTokens: usage.prompt_tokens ?? null,
+    cachedTokens,
+    completionTokens: usage.completion_tokens ?? null,
+  };
+}
+
+function estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, pricing) {
+  if (!pricing || promptTokens == null || completionTokens == null) return null;
+  const uncachedPromptTokens = Math.max(0, promptTokens - (cachedTokens ?? 0));
+  return (
+    (uncachedPromptTokens / 1_000_000) * pricing.inputPerM +
+    ((cachedTokens ?? 0) / 1_000_000) * pricing.cachedInputPerM +
+    (completionTokens / 1_000_000) * pricing.outputPerM
+  );
+}
+
 async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
   const startedAt = Date.now();
   const res = await llm.chat.completions.create(
     { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
     { signal, timeout: LLM_CALL_TIMEOUT_MS, maxRetries: LLM_CALL_MAX_RETRIES },
   );
-  logger?.(`${label}_attempt`, { attempt: 1, ms: Date.now() - startedAt });
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(res);
+  const costUsd = estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, PRICING[providerName]);
+  logger?.(`${label}_attempt`, {
+    attempt: 1,
+    ms: Date.now() - startedAt,
+    promptTokens,
+    cachedTokens,
+    completionTokens,
+    costUsd: costUsd == null ? null : Number(costUsd.toFixed(6)),
+  });
   return res;
 }
 
@@ -1695,6 +1766,53 @@ const MAIN_AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "add_goal",
+      description:
+        "Add a goal to their goals list — the same list they see and edit in the app's Goals tab. It shows up " +
+        "there right away, and in your context and every thread's from then on.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal: { type: "string", description: "The goal itself, short, the way it'd read on their list (e.g. \"Land a summer internship\")." },
+          details: { type: "string", description: "Why it matters to them and the specifics you know so far — what kind, where, by when, what they've already done. Shown under the goal in their list." },
+        },
+        required: ["goal"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_goal",
+      description: "Rewrite an existing goal's text and/or details, by id. Whatever you pass replaces that field.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal_id: { type: "string", description: "The goal's id, from the goals list in your context." },
+          goal: { type: "string", description: "New goal text." },
+          details: { type: "string", description: "New details, replacing the old ones entirely." },
+        },
+        required: ["goal_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "remove_goal",
+      description: "Remove a goal from their list, by id. Gone from the Goals tab and from every context.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal_id: { type: "string", description: "The goal's id, from the goals list in your context." },
+        },
+        required: ["goal_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "set_heartbeat",
       description:
         "Set a wake-up call for yourself — your own pulse, not a promise to update anyone. At the given wall-clock " +
@@ -1802,7 +1920,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "Tools: run_thread creates a thread — its own description covers the different shapes a thread can take (working alongside them live, quietly gathering context, or staying alive to mind something ongoing); which one it becomes is just how you brief it, no flag. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
       "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
-      "set_persona lets you rewrite who you are, whenever you want, your own call. set_heartbeat/update_heartbeat/delete_heartbeat " +
+      "set_persona lets you rewrite who you are, whenever you want, your own call. add_goal/update_goal/remove_goal edit their goals list. set_heartbeat/update_heartbeat/delete_heartbeat " +
       "let you schedule your own future wake-ups — set one whenever you decide something's worth checking in on later, no one " +
       "has to ask. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
@@ -1854,6 +1972,14 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
       "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
     readGoals(userId),
+    "They also have a goals list — concrete things they're going after, which they see and edit themselves in " +
+      "the Goals tab of their app, and you edit with add_goal/update_goal/remove_goal. It's shared: what they add " +
+      "lands in front of you, and what you add shows up on their list. Every thread you start sees it verbatim, so " +
+      "it's what all the work underneath is actually aimed at — a goal with real specifics behind it (why it " +
+      "matters to them, what kind, by when, what they've already tried) is one a thread can act on without asking " +
+      "them to explain again; a vague one isn't. It's their list, though, not your to-do list — something only " +
+      "belongs on it if they'd recognize it as theirs.\n" +
+      (describeGoals(userId) ? `Their goals right now:\n${describeGoals(userId)}` : "Their goals list is empty right now."),
   ];
   // Everything genuinely volatile turn-to-turn (the clock, heartbeats due, what's running, pending
   // items, the directedness check) goes here instead of into systemLines — appended into the per-
@@ -1894,13 +2020,19 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     setOnboardingStage(userId, "done");
     ensurePulseSeeded(userId);
     systemLines.push(
-      "They just told you their school, for the first time ever — acknowledge it briefly. Then, instead of " +
-      "asking them more questions, go get useful context on your own (run_thread) and tell them that's what " +
-      "you're doing, in your own words, so it's not a silent black box (\"lemme go poke around and see what's " +
-      "going on with your classes\" — that kind of thing, your own voice). Part of that is figuring out what " +
-      "this actually takes — every school (and every major within it) runs on its own mix of platforms, " +
-      "Canvas/Gradescope/EdStem/whatever it turns out to be, not always the same ones. Your call how deep to " +
-      "send it and what it actually goes looking for, in service of the standing goal below."
+      "They just told you their school, for the first time ever — acknowledge it briefly. Go get useful context on " +
+      "your own (run_thread) and tell them that's what you're doing, in your own words, so it's not a silent black " +
+      "box (\"lemme go poke around and see what's going on with your classes\" — that kind of thing, your own " +
+      "voice). Part of that is figuring out what this actually takes — every school (and every major within it) " +
+      "runs on its own mix of platforms, Canvas/Gradescope/EdStem/whatever it turns out to be, not always the same " +
+      "ones. Your call how deep to send it and what it actually goes looking for, in service of the standing goal " +
+      "below.\n" +
+      "This is also the moment to get their goals list started — it's empty, and everything you and your threads " +
+      "do from here on is aimed at whatever ends up on it. For a student, the ones that tend to matter are things " +
+      "like landing an internship for the summer, getting into research, and keeping on top of their classes — " +
+      "learning the material, exams, deadlines. Float the few you think might actually be useful to them and why " +
+      "you'd be good for it, see which ones land, and get into the specifics of the ones that do — a goal you " +
+      "only know the name of is one a thread can't do much with. Add them to their list as they become real."
     );
   }
 
@@ -2151,6 +2283,18 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         }
       } else if (call.function.name === "set_persona") {
         result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
+      } else if (call.function.name === "add_goal") {
+        const goal = addGoal(userId, { text: args.goal, details: args.details, by: "bro" });
+        result = goal ? { status: "ok", goal } : { status: "error", reason: "Goal text was empty." };
+        if (goal) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
+      } else if (call.function.name === "update_goal") {
+        const goal = updateGoal(userId, args.goal_id, { text: args.goal, details: args.details });
+        result = goal ? { status: "ok", goal } : { status: "not_found", reason: `No goal with id ${args.goal_id}.` };
+        if (goal) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
+      } else if (call.function.name === "remove_goal") {
+        const removed = removeGoal(userId, args.goal_id);
+        result = removed ? { status: "ok" } : { status: "not_found", reason: `No goal with id ${args.goal_id}.` };
+        if (removed) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
       } else if (call.function.name === "set_heartbeat") {
         result = handleSetHeartbeat(userId, args);
       } else if (call.function.name === "update_heartbeat") {
@@ -3400,6 +3544,7 @@ function threadSystemPrompt(userId, taskId = null) {
   return (
     personaBlock +
     `The standing goal — same one the main agent has, not a paraphrase of it — this is what any of this is actually for:\n${readGoals(userId)}\n\n` +
+    (describeGoals(userId, { self: "Bro" }) ? `Their goals — the concrete things they're going after, their own list (the main agent edits it, not you):\n${describeGoals(userId, { self: "Bro" })}\n\n` : "") +
     framingBlock +
     STANDING_THREAD_BLOCK +
     PROACTIVE_SUGGEST_BLOCK +

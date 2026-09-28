@@ -123,10 +123,39 @@
       </div>
     </div>
 
-    <div class="voice-stage">
-      <div class="voice-avatar-wrap" id="voiceAvatarWrap" data-state="idle">
-        <span class="voice-ring"></span>
-        <img src="assets/bro-avatar.png" alt="" class="voice-avatar" />
+    <!-- Bro himself, cut into separately-moving pieces (assets/bro/*.png, all the same 280x320
+         frame so they stack exactly) plus an SVG face overlay for the parts that change shape —
+         eyelids and mouth. data-state (idle | listening | thinking | speaking) is set by
+         setVoiceState in app.js exactly as before; data-walking is the idle wander (see
+         broWalkTo in app.js). Every animation lives in styles.css under "Bro rig". -->
+    <div class="voice-stage" id="voiceStage">
+      <div class="bro-walker" id="broWalker">
+        <div class="bro-facer" id="broFacer">
+          <div class="voice-avatar-wrap bro-rig" id="voiceAvatarWrap" data-state="idle" data-walking="false">
+            <div class="bro-scale">
+              <div class="bro-shadow"></div>
+              <div class="bro-bob">
+                <img class="bro-layer bro-foot-l" src="assets/bro/foot-l.png" alt="" />
+                <img class="bro-layer bro-foot-r" src="assets/bro/foot-r.png" alt="" />
+                <svg class="bro-face" viewBox="0 0 280 320" aria-hidden="true"><circle class="bro-glow" cx="161" cy="26" r="20"/></svg>
+                <img class="bro-layer" src="assets/bro/body.png" alt="Bro" />
+                <svg class="bro-face" viewBox="0 0 280 320" aria-hidden="true">
+                  <rect class="bro-lid" x="102" y="156" width="34" height="40" rx="10"/>
+                  <rect class="bro-lid" x="189" y="146" width="32" height="40" rx="10"/>
+                  <path class="bro-lid-line" d="M107 184 Q119 190 131 184"/>
+                  <path class="bro-lid-line" d="M194 174 Q205 180 216 174"/>
+                  <path class="bro-smile" d="M153 188 Q162 204.75 175 184.5"/>
+                  <g class="bro-mouth"><path d="M152.5 186.5 Q164 183.5 176 184 Q175.5 201 164.5 202 Q153.5 201.5 152.5 186.5 Z"/><ellipse class="bro-tongue" cx="164.5" cy="197.5" rx="6.5" ry="3.2"/></g>
+                  <circle class="bro-dot bro-d1" cx="212" cy="54" r="5"/>
+                  <circle class="bro-dot bro-d2" cx="230" cy="38" r="7"/>
+                  <circle class="bro-dot bro-d3" cx="251" cy="20" r="9"/>
+                </svg>
+                <img class="bro-layer bro-hand bro-hand-l" src="assets/bro/hand-l.png" alt="" />
+                <img class="bro-layer bro-hand bro-hand-r" src="assets/bro/hand-r.png" alt="" />
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="voice-caption" id="voiceCaption"></div>
     </div>

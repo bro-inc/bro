@@ -88,6 +88,9 @@ const voiceScreen = document.getElementById("voiceScreen");
 const modeToggleBtn = document.getElementById("modeToggleBtn");
 const voiceModeToggleBtn = document.getElementById("voiceModeToggleBtn");
 const voiceAvatarWrap = document.getElementById("voiceAvatarWrap");
+const voiceStage = document.getElementById("voiceStage");
+const broWalker = document.getElementById("broWalker");
+const broFacer = document.getElementById("broFacer");
 const voiceCaption = document.getElementById("voiceCaption");
 const voiceStatus = document.getElementById("voiceStatus");
 const voiceMicBtn = document.getElementById("voiceMicBtn");
@@ -1582,6 +1585,134 @@ function resetVoiceIdle() {
   sendClientIdle();
 }
 
+// ---- Bro's idle wander. While nothing's happening he strolls around the stage on his own; the
+// moment a real turn starts (any non-idle state) he walks back to the middle and faces front.
+// broWalker slides (translateX), broFacer flips to face the way he's walking, and data-walking on
+// the rig swaps in the walk cycle (see "Bro rig" in styles.css). Off entirely under reduced motion.
+const broReduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+let broWanderTimer = null;
+let broArriveTimer = null;
+
+function broCurrentX() {
+  const t = getComputedStyle(broWalker).transform;
+  if (!t || t === "none") return 0;
+  try { return new DOMMatrixReadOnly(t).m41; } catch { return 0; }
+}
+
+function broWalkTo(x, speed, then) {
+  clearTimeout(broArriveTimer);
+  const from = broCurrentX();
+  const dx = x - from;
+  if (Math.abs(dx) < 2) { voiceAvatarWrap.dataset.walking = "false"; then?.(); return; }
+  const ms = Math.max(350, Math.round((Math.abs(dx) / speed) * 1000));
+  broFacer.style.transform = dx < 0 ? "scaleX(-1)" : "scaleX(1)";
+  voiceAvatarWrap.dataset.walking = "true";
+  // Pin the start to where he actually is right now (he may be mid-stride), then transition —
+  // otherwise an interrupted walk would restart from its old target instead of his real spot.
+  broWalker.style.transition = "none";
+  broWalker.style.transform = `translateX(${from}px)`;
+  void broWalker.offsetWidth;
+  broWalker.style.transition = `transform ${ms}ms linear`;
+  broWalker.style.transform = `translateX(${x}px)`;
+  broArriveTimer = setTimeout(() => { voiceAvatarWrap.dataset.walking = "false"; then?.(); }, ms);
+}
+
+function broScheduleWander() {
+  clearTimeout(broWanderTimer);
+  if (broReduceMotion?.matches) return;
+  broWanderTimer = setTimeout(() => {
+    if (mode !== "voice" || document.hidden || (voiceAvatarWrap.dataset.state || "idle") !== "idle") {
+      broScheduleWander();
+      return;
+    }
+    const range = Math.max(0, (voiceStage.clientWidth - broWalker.offsetWidth) / 2 - 16);
+    const here = broCurrentX();
+    let x = Math.random() < 0.25 ? 0 : (Math.random() * 2 - 1) * range;
+    if (Math.abs(x - here) < range * 0.4) x = (here > 0 ? -1 : 1) * range * (0.5 + Math.random() * 0.5);
+    broWalkTo(Math.round(x), 80, broScheduleWander);
+  }, 2500 + Math.random() * 3000);
+}
+
+new MutationObserver(() => {
+  if ((voiceAvatarWrap.dataset.state || "idle") === "idle") { broScheduleWander(); return; }
+  clearTimeout(broWanderTimer);
+  broWalkTo(0, 180, () => { broFacer.style.transform = "scaleX(1)"; });
+}).observe(voiceAvatarWrap, { attributes: true, attributeFilter: ["data-state"] });
+broScheduleWander();
+
+// ---- Lip-sync. When this page itself plays the spoken reply (the web/iOS press-to-talk path),
+// his mouth follows the real audio level instead of the canned flap: a captured copy of the
+// <audio> element's own stream feeds an analyser that only listens — it's never connected to the
+// speakers, so this can't mute or alter the reply. Browsers without captureStream() (Safari), a
+// context the browser won't start, or the native Android path (TTS plays where this page can't
+// hear it) all just keep the CSS flap from styles.css.
+let lipCtx = null;
+
+function primeLipsync() { // called from the mic tap — a real user gesture, so the context is allowed to start
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    lipCtx = lipCtx || new Ctx();
+    if (lipCtx.state === "suspended") lipCtx.resume().catch(() => {});
+  } catch { lipCtx = null; }
+}
+
+function attachLipsync(audio) {
+  let raf = 0;
+  let source = null;
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    cancelAnimationFrame(raf);
+    audio.removeEventListener("playing", start);
+    audio.removeEventListener("pause", stop);
+    audio.removeEventListener("ended", stop);
+    try { source?.disconnect(); } catch {}
+    voiceAvatarWrap.classList.remove("lipsync");
+    voiceAvatarWrap.style.removeProperty("--mouth");
+  };
+  function start() {
+    if (stopped || source || !lipCtx || lipCtx.state !== "running" || typeof audio.captureStream !== "function") return;
+    let analyser;
+    try {
+      const stream = audio.captureStream();
+      if (!stream.getAudioTracks().length) return;
+      source = lipCtx.createMediaStreamSource(stream);
+      analyser = lipCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+    } catch { source = null; return; }
+    const buf = new Uint8Array(analyser.fftSize);
+    const startedAt = performance.now();
+    let level = 0;
+    let loudest = 0;
+    voiceAvatarWrap.classList.add("lipsync");
+    const tick = () => {
+      if (stopped) return;
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+      const rms = Math.sqrt(sum / buf.length);
+      loudest = Math.max(loudest, rms);
+      // A full second of playback that reads as dead silence means this browser hands back an
+      // empty capture — give the mouth back to the CSS flap rather than leave it frozen shut.
+      if (loudest < 0.004 && performance.now() - startedAt > 1000) {
+        voiceAvatarWrap.classList.remove("lipsync");
+        return;
+      }
+      level += (Math.min(1, rms * 7) - level) * 0.45;
+      voiceAvatarWrap.style.setProperty("--mouth", (0.12 + level * 0.88).toFixed(3));
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+  audio.addEventListener("playing", start);
+  audio.addEventListener("pause", stop);
+  audio.addEventListener("ended", stop);
+  return stop;
+}
+
 async function startVoiceTurn() {
   if (voiceListening) return;
   if (!voiceMicStream) {
@@ -1715,6 +1846,7 @@ async function handleVoiceReplyError(msg) {
 }
 
 voiceMicBtn.addEventListener("click", () => {
+  primeLipsync();
   const state = voiceAvatarWrap.dataset.state || "idle";
   if (state === "idle") startVoiceTurn();
   else if (state === "listening") voiceFinishListening?.(true);
@@ -1750,33 +1882,38 @@ async function speakVoiceStreamed(text) {
   const audio = new Audio();
   audio.src = URL.createObjectURL(mediaSource);
   voiceCurrentAudio = audio;
+  const stopLipsync = attachLipsync(audio);
   const playbackEnded = new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; });
 
-  await new Promise((resolve) => mediaSource.addEventListener("sourceopen", resolve, { once: true }));
-  const sourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
-  const waitIdle = () => (sourceBuffer.updating
-    ? new Promise((r) => sourceBuffer.addEventListener("updateend", r, { once: true }))
-    : Promise.resolve());
-  async function appendSafe(value) {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await waitIdle();
-      try { sourceBuffer.appendBuffer(value); return; }
-      catch (e) { if (e.name !== "InvalidStateError" || attempt === 9) throw e; }
+  try {
+    await new Promise((resolve) => mediaSource.addEventListener("sourceopen", resolve, { once: true }));
+    const sourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
+    const waitIdle = () => (sourceBuffer.updating
+      ? new Promise((r) => sourceBuffer.addEventListener("updateend", r, { once: true }))
+      : Promise.resolve());
+    async function appendSafe(value) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await waitIdle();
+        try { sourceBuffer.appendBuffer(value); return; }
+        catch (e) { if (e.name !== "InvalidStateError" || attempt === 9) throw e; }
+      }
     }
-  }
 
-  let started = false;
-  const reader = res.body.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    await appendSafe(value);
-    if (!started) { started = true; audio.play().catch(() => {}); }
+    let started = false;
+    const reader = res.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      await appendSafe(value);
+      if (!started) { started = true; audio.play().catch(() => {}); }
+    }
+    await waitIdle();
+    if (mediaSource.readyState === "open") mediaSource.endOfStream();
+    await playbackEnded;
+    voiceCurrentAudio = null;
+  } finally {
+    stopLipsync();
   }
-  await waitIdle();
-  if (mediaSource.readyState === "open") mediaSource.endOfStream();
-  await playbackEnded;
-  voiceCurrentAudio = null;
 }
 
 async function speakVoiceBuffered(text) {
@@ -1790,7 +1927,12 @@ async function speakVoiceBuffered(text) {
   const url = URL.createObjectURL(blob);
   const audio = new Audio(url);
   voiceCurrentAudio = audio;
-  await new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; audio.play().catch(resolve); });
+  const stopLipsync = attachLipsync(audio);
+  try {
+    await new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; audio.play().catch(resolve); });
+  } finally {
+    stopLipsync();
+  }
   URL.revokeObjectURL(url);
   voiceCurrentAudio = null;
 }

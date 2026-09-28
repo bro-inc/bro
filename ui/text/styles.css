@@ -970,65 +970,139 @@ html, body {
   min-height: 0;
 }
 
-.voice-avatar-wrap {
-  position: relative;
-  width: 168px;
-  height: 168px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+/* ---- Bro rig (voice mode) ----
+   Everything inside .bro-scale is laid out in the character's own 280x320 art frame (every
+   assets/bro/*.png layer is that exact frame, so they stack pixel-for-pixel) and scaled down to
+   --bro-scale as one unit. Pivots below are points in that frame: where each piece swings from.
+   Walker/facer are the idle wander (app.js's broWalkTo): the walker slides, the facer flips. */
+.bro-walker {
+  --bro-scale: 0.6;
+  width: calc(280px * var(--bro-scale));
+  height: calc(320px * var(--bro-scale));
   flex-shrink: 0;
+  will-change: transform;
 }
-.voice-avatar {
-  width: 140px;
-  height: 140px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--purple-pale);
-  position: relative;
-  z-index: 1;
-  transition: transform 0.25s ease;
+.bro-facer {
+  width: 100%;
+  height: 100%;
+  transition: transform 0.2s ease;
 }
-.voice-ring {
+.bro-rig { position: relative; width: 100%; height: 100%; }
+.bro-scale {
   position: absolute;
-  inset: 0;
+  left: 0;
+  top: 0;
+  width: 280px;
+  height: 320px;
+  transform: scale(var(--bro-scale));
+  transform-origin: 0 0;
+}
+.bro-bob { position: absolute; inset: 0; transform-origin: 140px 300px; }
+.bro-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 280px;
+  height: 320px;
+  max-width: none;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.bro-hand { transition: transform 0.35s ease; }
+.bro-hand-l { transform-origin: 50px 222px; }
+.bro-hand-r { transform-origin: 246px 212px; }
+.bro-foot-l { transform-origin: 106px 290px; }
+.bro-foot-r { transform-origin: 180px 285px; }
+.bro-shadow {
+  position: absolute;
+  left: 58px;
+  top: 290px;
+  width: 168px;
+  height: 34px;
   border-radius: 50%;
-  border: 3px solid var(--purple);
-  opacity: 0;
+  background: radial-gradient(closest-side, rgba(52, 30, 110, 0.24), rgba(52, 30, 110, 0));
 }
+.bro-face { position: absolute; left: 0; top: 0; width: 280px; height: 320px; overflow: visible; pointer-events: none; }
+.bro-smile { fill: none; stroke: #492e65; stroke-width: 3.6px; stroke-linecap: round; transition: opacity 0.12s; }
+.bro-mouth { fill: #492e65; opacity: 0; transform-box: fill-box; transform-origin: 50% 0%; transition: opacity 0.12s; }
+.bro-tongue { fill: #e98aa6; }
+.bro-lid { fill: #f4ece3; transform-box: fill-box; transform-origin: 50% 0%; transform: scaleY(0); animation: bro-blink 4.8s infinite; }
+.bro-lid-line { fill: none; stroke: #492e65; stroke-width: 3px; stroke-linecap: round; opacity: 0; animation: bro-blink-line 4.8s infinite; }
+.bro-glow { fill: var(--purple); opacity: 0; transform-box: fill-box; transform-origin: 50% 50%; }
+.bro-dot { fill: #c4b8f6; opacity: 0; transform-box: fill-box; transform-origin: 50% 50%; }
 
-/* idle: still, no ring */
-.voice-avatar-wrap[data-state="idle"] .voice-avatar { transform: scale(1); }
+/* idle: breathing, hands drifting */
+.bro-rig[data-state="idle"] .bro-bob { animation: bro-breathe 3.2s ease-in-out infinite; }
+.bro-rig[data-state="idle"] .bro-hand-l { animation: bro-sway-l 3.2s ease-in-out infinite; }
+.bro-rig[data-state="idle"] .bro-hand-r { animation: bro-sway-r 3.2s ease-in-out infinite; }
 
-/* listening: gentle pulsing ring — you're being heard */
-.voice-avatar-wrap[data-state="listening"] .voice-ring {
-  opacity: 1;
-  animation: voice-pulse 1.4s ease-out infinite;
-}
+/* listening: head tilt, antenna pulsing — you're being heard */
+.bro-rig[data-state="listening"] .bro-bob { animation: bro-listen 1.8s ease-in-out infinite; }
+.bro-rig[data-state="listening"] .bro-glow { animation: bro-glow 1.3s ease-out infinite; }
+.bro-rig[data-state="listening"] .bro-hand-l { transform: rotate(6deg); }
+.bro-rig[data-state="listening"] .bro-hand-r { transform: rotate(-6deg); }
 
-/* thinking: soft breathing scale on the avatar itself */
-.voice-avatar-wrap[data-state="thinking"] .voice-avatar {
-  animation: voice-breathe 1.2s ease-in-out infinite;
-}
+/* thinking: rocking, hand up, thought dots */
+.bro-rig[data-state="thinking"] .bro-bob { animation: bro-ponder 2.2s ease-in-out infinite; }
+.bro-rig[data-state="thinking"] .bro-hand-r { transform: rotate(-26deg); }
+.bro-rig[data-state="thinking"] .bro-dot { animation: bro-dot 1.4s ease-in-out infinite; }
+.bro-rig[data-state="thinking"] .bro-d2 { animation-delay: 0.2s; }
+.bro-rig[data-state="thinking"] .bro-d3 { animation-delay: 0.4s; }
 
-/* speaking: brighter, faster ring — bro is talking */
-.voice-avatar-wrap[data-state="speaking"] .voice-ring {
-  opacity: 1;
-  border-color: var(--online);
-  animation: voice-pulse 0.9s ease-out infinite;
-}
-.voice-avatar-wrap[data-state="speaking"] .voice-avatar {
-  animation: voice-breathe 0.6s ease-in-out infinite;
-}
+/* speaking: mouth open + moving, one hand waving, the other gesturing. The mouth flaps on its own
+   by default (the native Android path plays TTS where this page can't hear it); when app.js can
+   hear the real reply audio it adds .lipsync and drives --mouth from the audio level instead. */
+.bro-rig[data-state="speaking"] .bro-bob { animation: bro-talk 0.62s ease-in-out infinite; }
+.bro-rig[data-state="speaking"] .bro-smile { opacity: 0; }
+.bro-rig[data-state="speaking"] .bro-mouth { opacity: 1; animation: bro-jaw 1.36s linear infinite; }
+.bro-rig[data-state="speaking"].lipsync .bro-mouth { animation: none; transform: scaleY(var(--mouth, 0.3)); }
+.bro-rig[data-state="speaking"] .bro-hand-r { animation: bro-wave 1.15s ease-in-out infinite; }
+.bro-rig[data-state="speaking"] .bro-hand-l { animation: bro-gesture 1.7s ease-in-out infinite; }
 
-@keyframes voice-pulse {
-  0% { transform: scale(0.92); opacity: 0.7; }
-  70% { transform: scale(1.22); opacity: 0; }
-  100% { transform: scale(1.22); opacity: 0; }
+/* walking (idle wander, or heading back to the middle when a turn starts) — after the state rules
+   on purpose so it wins while his feet are moving */
+.bro-rig[data-walking="true"] .bro-bob { animation: bro-walk 1.04s ease-in-out infinite; }
+.bro-rig[data-walking="true"] .bro-foot-l { animation: bro-step 1.04s ease-in-out infinite; }
+.bro-rig[data-walking="true"] .bro-foot-r { animation: bro-step 1.04s ease-in-out -0.52s infinite; }
+.bro-rig[data-walking="true"] .bro-hand-l { animation: bro-swing-l 1.04s ease-in-out infinite; }
+.bro-rig[data-walking="true"] .bro-hand-r { animation: bro-swing-r 1.04s ease-in-out infinite; }
+.bro-rig[data-walking="true"] .bro-shadow { animation: bro-shadow 0.52s ease-in-out infinite; }
+
+@keyframes bro-breathe { 0%, 100% { transform: translateY(0) scale(1, 1); } 50% { transform: translateY(-3px) scale(1.012, 0.996); } }
+@keyframes bro-sway-l { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(4deg); } }
+@keyframes bro-sway-r { 0%, 100% { transform: rotate(3deg); } 50% { transform: rotate(-4deg); } }
+@keyframes bro-listen { 0%, 100% { transform: translateY(0) rotate(0); } 50% { transform: translateY(-2px) rotate(-3.5deg); } }
+@keyframes bro-glow { 0% { opacity: 0.42; transform: scale(1); } 100% { opacity: 0; transform: scale(2.4); } }
+@keyframes bro-ponder { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(3deg); } }
+@keyframes bro-dot { 0%, 100% { opacity: 0.25; transform: translateY(0); } 35% { opacity: 1; transform: translateY(-4px); } }
+@keyframes bro-talk { 0%, 100% { transform: translateY(0) scale(1, 1); } 50% { transform: translateY(-3px) scale(1.01, 0.994); } }
+@keyframes bro-jaw {
+  0% { transform: scaleY(0.25); } 9% { transform: scaleY(0.95); } 18% { transform: scaleY(0.4); }
+  27% { transform: scaleY(1); } 36% { transform: scaleY(0.3); } 45% { transform: scaleY(0.75); }
+  54% { transform: scaleY(0.18); } 63% { transform: scaleY(0.9); } 72% { transform: scaleY(0.45); }
+  81% { transform: scaleY(0.85); } 90% { transform: scaleY(0.3); } 100% { transform: scaleY(0.25); }
 }
-@keyframes voice-breathe {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.04); }
+@keyframes bro-wave { 0%, 100% { transform: rotate(-8deg); } 25%, 75% { transform: rotate(-50deg); } 50% { transform: rotate(-28deg); } }
+@keyframes bro-gesture { 0%, 100% { transform: rotate(0); } 40% { transform: rotate(18deg); } 70% { transform: rotate(6deg); } }
+@keyframes bro-walk {
+  0%, 100% { transform: translateY(0) rotate(-2deg); } 25%, 75% { transform: translateY(-7px) rotate(0); }
+  50% { transform: translateY(0) rotate(2deg); }
+}
+@keyframes bro-step { 0%, 50%, 100% { transform: translate(0, 0); } 25% { transform: translate(4px, -9px); } }
+@keyframes bro-swing-l { 0%, 100% { transform: rotate(-10deg); } 50% { transform: rotate(12deg); } }
+@keyframes bro-swing-r { 0%, 100% { transform: rotate(10deg); } 50% { transform: rotate(-12deg); } }
+@keyframes bro-shadow { 0%, 100% { transform: scale(1); } 50% { transform: scale(0.9); } }
+@keyframes bro-blink { 0%, 90%, 97%, 100% { transform: scaleY(0); } 93.5% { transform: scaleY(1); } }
+@keyframes bro-blink-line { 0%, 91.5%, 95.5%, 100% { opacity: 0; } 93.5% { opacity: 1; } }
+
+/* Reduced motion: no wandering (app.js checks the same query), no looping body/hand motion —
+   state still reads through the face (open mouth while talking, thought dots, antenna). */
+@media (prefers-reduced-motion: reduce) {
+  .bro-rig *, .bro-rig { animation: none !important; }
+  .bro-rig[data-state="speaking"] .bro-mouth { transform: scaleY(0.6); }
+  .bro-rig[data-state="thinking"] .bro-dot { opacity: 0.8; }
+  .bro-rig[data-state="listening"] .bro-glow { opacity: 0.25; transform: scale(1.6); }
 }
 
 .voice-caption {

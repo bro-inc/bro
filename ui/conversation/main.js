@@ -164,7 +164,7 @@ function isEndpointingMode() {
 // transcribed (interim included) for this long, fire — the existing speculative-commit/supersede
 // machinery in handleCheckpoint already makes an early/premature fire harmless (more speech before a
 // reply lands just supersedes it, same as it always has for a noisy is_final).
-const QUIET_MS = 1100;
+const QUIET_MS = 1500;
 const NOT_FOR_ME = "NOT_FOR_ME";
 
 // --- Real task execution, over the same /bridge socket bridge.js/server.js already use for the

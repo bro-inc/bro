@@ -267,6 +267,11 @@ function renderThreads(threads) {
     desc.textContent = t.description || t.thread_id;
     text.appendChild(desc);
 
+    // The row's own description is clamped to 2 lines (.thread-name) so a long brief gets cut
+    // off with an ellipsis — tapping the row just shows the whole thing, same overlay-on-tap
+    // pattern as a chat photo (openImgOverlay), not a full screen or a new route.
+    row.addEventListener("click", () => openThreadDescOverlay(t.description || t.thread_id));
+
     const status = document.createElement("div");
     status.className = `thread-status ${t.status}`;
     status.textContent = t.status === "parked" ? "Parked" : "Running";
@@ -647,6 +652,17 @@ function openImgOverlay(src) {
   const big = document.createElement("img");
   big.src = src;
   ov.appendChild(big);
+  ov.addEventListener("click", () => ov.remove());
+  document.body.appendChild(ov);
+}
+
+function openThreadDescOverlay(text) {
+  const ov = document.createElement("div");
+  ov.className = "thread-desc-overlay";
+  const card = document.createElement("div");
+  card.className = "thread-desc-card";
+  card.textContent = text;
+  ov.appendChild(card);
   ov.addEventListener("click", () => ov.remove());
   document.body.appendChild(ov);
 }
@@ -1157,6 +1173,8 @@ const FIELD_LABEL = { email: "Email", phone: "Phone number", username: "Username
 // --- wallet_collect_identity ---
 function handleCollectIdentity({ label, identityFields, secretFields, previousValues }) {
   return new Promise((resolve) => {
+    function finish(payload) { closeWalletSheet(); resolve(payload); }
+
     const fields = [...(identityFields || []), ...(secretFields || [])];
     const fieldsHtml = fields
       .map((f) => {
@@ -1169,13 +1187,21 @@ function handleCollectIdentity({ label, identityFields, secretFields, previousVa
       })
       .join("");
 
+    // Same tap-out-to-cancel shape as handlePickCard — a Cancel label in the header (onCancel
+    // fires it too, for a tap on the dark backdrop outside the sheet) resolving { cancelled: true }
+    // instead of just leaving the sheet with no way out short of a login the person doesn't have.
     openWalletSheet(`
-      <div class="sheet-header"><div class="title">Sign in to ${escapeHtml(label || "")}</div></div>
+      <div class="sheet-header">
+        <div class="title">Sign in to ${escapeHtml(label || "")}</div>
+        <div class="cancel" id="sheetCancel">Cancel</div>
+      </div>
       <div class="form-wrap">
         ${fieldsHtml}
         <button class="sheet-btn-primary" id="submitIdentity">Sign in</button>
       </div>
-    `);
+    `, { onCancel: () => finish({ cancelled: true }) });
+
+    document.getElementById("sheetCancel").onclick = () => finish({ cancelled: true });
 
     const inputs = [...walletSheetBody.querySelectorAll("[data-field]")];
     const submitBtn = document.getElementById("submitIdentity");
@@ -1187,8 +1213,7 @@ function handleCollectIdentity({ label, identityFields, secretFields, previousVa
       if (submitBtn.disabled) return;
       const values = {};
       inputs.forEach((i) => (values[i.dataset.field] = i.value.trim()));
-      closeWalletSheet();
-      resolve({ values });
+      finish({ values });
     };
   });
 }

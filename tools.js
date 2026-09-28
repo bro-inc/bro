@@ -9,6 +9,7 @@ import { siteMemoryForUrl } from "./memory.js";
 import { browserView } from "./bridge.js";
 import { saveShot, clearShots } from "./media.js";
 import { resolveBrowserForUser } from "./browserAssignments.js";
+import { ensureBoatSandboxRunning, markBoatSandboxActive } from "./boatSandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -344,6 +345,11 @@ const taskOwner = new Map();     // taskId -> userId
 const liveViewUrls = new Map();  // taskId -> live view URL
 export function hasLiveBrowser(taskId) { return liveViewUrls.has(taskId); }
 
+// Whether ANY task currently has a live remoteCdp tab open (taskTargetId, below, is only ever set
+// on that path) — boatSandbox.js's idle sweep uses this as its "still in use" signal so it never
+// stops the shared boat.dev sandbox out from under an active thread.
+export function hasAnyRemoteCdpBrowser() { return taskTargetId.size > 0; }
+
 // Which CDP target (tab) a remoteCdp-path task is currently on — set the moment resolvePage opens
 // one (see below), read back by agent.js on every turn so threadStateStore.js can persist it
 // alongside the thread's own messages. A resumed thread reattaches to this SAME tab (see
@@ -419,6 +425,10 @@ function sanitizeDownloadName(suggested) {
 }
 
 async function resolvePage(taskId, userId) {
+  // Cheap in-memory timestamp bump, every call — keeps boatSandbox.js's idle clock honest for the
+  // whole life of an existing tab too, not just the moment a fresh one opens (that path, below,
+  // pays for an actual `boat info` call; this one doesn't need to).
+  markBoatSandboxActive();
   if (pages.has(taskId)) return pages.get(taskId);
   // This thread was stopped — don't open (and start billing) a fresh browser for it. Its loop
   // is about to break on the killedTasks check; this just makes any tool call that raced past
@@ -466,6 +476,10 @@ async function resolvePage(taskId, userId) {
     // tabs, not isolated sessions — fine for one user iterating, not a multi-tenant story, which
     // is exactly what remoteCdp's per-user resolution above exists to carve a specific person out
     // of, rather than everyone landing in the same shared container.
+    // A no-op unless BOAT_SANDBOX_ID is set (see boatSandbox.js) — on a boat.dev deployment this
+    // is what resumes the sandbox from stopped before the connect below, since that's the only
+    // real way boat.dev's own idle billing gets avoided (its own comment has the full reasoning).
+    await ensureBoatSandboxRunning();
     const browser = await chromium.connectOverCDP(remoteCdp.url, {
       headers: remoteCdp.token
         ? { Authorization: `Bearer ${remoteCdp.token}` }

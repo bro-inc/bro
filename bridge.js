@@ -196,8 +196,9 @@ function request(userId, type, payload, taskId) {
 // at all any more (see agent.js's resolveAddToWallet), the reason is just spoken by the main
 // agent as whatever `context` the model's next ask_user_login call supplied, not shown here.
 export async function collectIdentity(userId, { label, identityFields, secretFields, previousValues }, taskId) {
-  const { values } = await request(userId, "wallet_collect_identity", { label, identityFields, secretFields, previousValues }, taskId);
-  return values;
+  return request(userId, "wallet_collect_identity", { label, identityFields, secretFields, previousValues }, taskId);
+  // -> { cancelled: true } | { values: {...} } — same shape pickCard already returns whole,
+  // rather than unwrapping to just `.values` here and losing a cancel on the way past.
 }
 
 // --- wallet sheet: load_saved_card's two steps (see agent.js's resolveLoadSavedCard) ---

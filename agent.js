@@ -19,6 +19,10 @@ import {
   readPersona,
   writePersona,
   readGoals,
+  describeGoals,
+  addGoal,
+  updateGoal,
+  removeGoal,
   getOnboardingStage,
   setOnboardingStage,
 } from "./memory.js";
@@ -303,12 +307,19 @@ async function resolveAskUserLogin(taskId, userId, { title, clickThrough, idFiel
   const site = domain;
   const idAlreadyKnown = idField?.value != null;
   const previousValues = last ? activeIdentity.get(taskId)?.identity : undefined;
-  const values = await collectIdentity(userId, {
+  const collected = await collectIdentity(userId, {
     label: title,
     identityFields: idAlreadyKnown ? [] : [idField.name],
     secretFields,
     previousValues,
   }, taskId);
+  // The person tapped Cancel/outside the sheet — same shape pickCard's own cancel already used.
+  // Nothing was collected, nothing to save; hand the thread back a real result instead of a
+  // fabricated "collected" one (or, previously, a silent crash on undefined field lookups below).
+  if (collected.cancelled) {
+    return { result: `They declined to sign in to ${title} right now — no credentials given. Don't retry ask_user_login for this same login unless they bring it up again; ask what they'd like to do instead (skip this step, try something else, or they may not actually have an account here).` };
+  }
+  const values = collected.values;
   // Deliberately NOT saved yet — see add_to_wallet below. A freshly-added identity only earns a
   // spot in the wallet (and a site link) once it's actually signed in successfully; until then
   // `key` is null and pendingAdd carries what add_to_wallet needs to persist it.
@@ -619,6 +630,38 @@ const llm = new OpenAI({
   baseURL: provider.baseURL,
 });
 
+// $/1M tokens for cost logging (callLlm, below) — NOT fetched from anywhere live, just best-effort
+// defaults checked against each provider's own pricing page at the time this was written; prices
+// change (and DeepSeek's in particular has an off-peak discount window), so treat the logged dollar
+// figure as an estimate, not a bill. Override any of these per-provider via env if they drift —
+// DEEPSEEK_PRICE_INPUT_PER_M / DEEPSEEK_PRICE_CACHED_INPUT_PER_M / DEEPSEEK_PRICE_OUTPUT_PER_M (same
+// pattern for GROK_/DEEPINFRA_DEEPSEEK_/DEEPINFRA_QWEN_ prefixes). Cached-input pricing only applies
+// to providers whose usage object actually reports a cache-hit count (see callLlm) — DeepSeek's own
+// API does; a plain OpenAI-shaped `prompt_tokens_details.cached_tokens` is read the same way if a
+// provider ever sends one.
+const PRICING = {
+  deepseek: {
+    inputPerM: Number(process.env.DEEPSEEK_PRICE_INPUT_PER_M ?? 0.28),
+    cachedInputPerM: Number(process.env.DEEPSEEK_PRICE_CACHED_INPUT_PER_M ?? 0.028),
+    outputPerM: Number(process.env.DEEPSEEK_PRICE_OUTPUT_PER_M ?? 0.42),
+  },
+  grok: {
+    inputPerM: Number(process.env.GROK_PRICE_INPUT_PER_M ?? 0.2),
+    cachedInputPerM: Number(process.env.GROK_PRICE_CACHED_INPUT_PER_M ?? 0.05),
+    outputPerM: Number(process.env.GROK_PRICE_OUTPUT_PER_M ?? 0.5),
+  },
+  "deepinfra-deepseek": {
+    inputPerM: Number(process.env.DEEPINFRA_DEEPSEEK_PRICE_INPUT_PER_M ?? 0.3),
+    cachedInputPerM: 0,
+    outputPerM: Number(process.env.DEEPINFRA_DEEPSEEK_PRICE_OUTPUT_PER_M ?? 0.9),
+  },
+  "deepinfra-qwen": {
+    inputPerM: Number(process.env.DEEPINFRA_QWEN_PRICE_INPUT_PER_M ?? 0.1),
+    cachedInputPerM: 0,
+    outputPerM: Number(process.env.DEEPINFRA_QWEN_PRICE_OUTPUT_PER_M ?? 0.3),
+  },
+};
+
 // Every real completion call — mainAgentTurn's loop, runTask's loop, plainChat — goes through
 // this instead of calling `llm.chat.completions.create` directly. Used to also wrap each call in a
 // 15s timeout + one retry, added after a task sat stuck in total silence for 6+ minutes with no
@@ -652,13 +695,48 @@ const llm = new OpenAI({
 // whichever fires first wins.
 const LLM_CALL_TIMEOUT_MS = 60_000;
 const LLM_CALL_MAX_RETRIES = 3;
+// Pulls token counts out of whatever shape this provider's `usage` object actually is — DeepSeek's
+// own API reports cache hits as prompt_cache_hit_tokens/prompt_cache_miss_tokens (not the nested
+// prompt_tokens_details.cached_tokens OpenAI/xAI use), so both are checked rather than assuming one.
+// Returns null fields (not 0) when usage is entirely absent, so the log line can say so plainly
+// instead of a misleading "0 tokens, $0.00" that looks like a real free call.
+function extractUsage(res) {
+  const usage = res?.usage;
+  if (!usage) return { promptTokens: null, cachedTokens: null, completionTokens: null };
+  const cachedTokens = usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
+  return {
+    promptTokens: usage.prompt_tokens ?? null,
+    cachedTokens,
+    completionTokens: usage.completion_tokens ?? null,
+  };
+}
+
+function estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, pricing) {
+  if (!pricing || promptTokens == null || completionTokens == null) return null;
+  const uncachedPromptTokens = Math.max(0, promptTokens - (cachedTokens ?? 0));
+  return (
+    (uncachedPromptTokens / 1_000_000) * pricing.inputPerM +
+    ((cachedTokens ?? 0) / 1_000_000) * pricing.cachedInputPerM +
+    (completionTokens / 1_000_000) * pricing.outputPerM
+  );
+}
+
 async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
   const startedAt = Date.now();
   const res = await llm.chat.completions.create(
     { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
     { signal, timeout: LLM_CALL_TIMEOUT_MS, maxRetries: LLM_CALL_MAX_RETRIES },
   );
-  logger?.(`${label}_attempt`, { attempt: 1, ms: Date.now() - startedAt });
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(res);
+  const costUsd = estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, PRICING[providerName]);
+  logger?.(`${label}_attempt`, {
+    attempt: 1,
+    ms: Date.now() - startedAt,
+    promptTokens,
+    cachedTokens,
+    completionTokens,
+    costUsd: costUsd == null ? null : Number(costUsd.toFixed(6)),
+  });
   return res;
 }
 
@@ -781,9 +859,9 @@ export function listThreads(userId) {
 // means one of: kill_thread, or a thrown error — neither of which has anything to surface
 // to the user (the thread already said whatever it had to say through its own channel), so this
 // just untracks and logs.
-function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
+function spawnTask(userId, taskId, prompt) {
   trackTask(userId, taskId, prompt);
-  runTask(userId, prompt, [], taskId, { gatheringContext })
+  runTask(userId, prompt, [], taskId)
     .then((result) => {
       untrackTask(userId, taskId);
       if (finishedByMainAgent.delete(taskId)) return;
@@ -806,7 +884,7 @@ function spawnTask(userId, taskId, prompt, { gatheringContext = false } = {}) {
 export function resumeInterruptedTasks() {
   const states = loadAllThreadStates();
   for (const state of states) {
-    const { taskId, userId, userPrompt, gatheringContext, messages, targetId, lastUrl } = state;
+    const { taskId, userId, userPrompt, messages, targetId, lastUrl } = state;
     if (!taskId || !userId || !Array.isArray(messages)) {
       console.error(`[resume] skipping malformed thread-state record for taskId=${taskId}`);
       continue;
@@ -815,15 +893,19 @@ export function resumeInterruptedTasks() {
     if (targetId) presetResumeTarget(taskId, targetId);
     // A plain, visible note in the thread's own transcript — not a silent splice — so the model
     // is never confused about the gap: it directly sees why its context just resumed mid-thought.
+    // Stamped with the current time (the gap here can be real — hours, if the crash sat unnoticed)
+    // — same reasoning as runTask's own wakeStamp, just outside its closure since resume happens
+    // before runTask is even called.
+    const tz = getUserTimezone(userId) ?? undefined;
     messages.push({
       role: "user",
-      content: `(system) The server restarted (a redeploy or a crash) while you were mid-task. This is the exact same thread, same context, same taskId — nothing about your progress is lost.` +
+      content: `[${formatNow(undefined, tz)}] (system) The server restarted (a redeploy or a crash) while you were mid-task. This is the exact same thread, same context, same taskId — nothing about your progress is lost.` +
         (targetId ? ` Your browser tab is still open on the same box — reattach to it (a normal navigate/snapshot call will find it already there) rather than opening a new one.` : ` You had no browser tab open when this happened.`) +
         (lastUrl ? ` It was last on ${lastUrl}.` : ``) +
         ` Pick up exactly where you left off.`,
     });
     trackTask(userId, taskId, userPrompt);
-    runTask(userId, userPrompt, [], taskId, { gatheringContext, resumeMessages: messages })
+    runTask(userId, userPrompt, [], taskId, { resumeMessages: messages })
       .then((result) => {
         untrackTask(userId, taskId);
         if (finishedByMainAgent.delete(taskId)) return;
@@ -1400,7 +1482,8 @@ async function fireHeartbeatNow(userId, heartbeat) {
     text: isPulse
       ? `⏰ Your standing pulse just came due. Not a report — just a moment to get to know them better, like a friend ` +
         `would. Ask about whatever you're genuinely curious about, old or completely new ground, so you understand ` +
-        `them better and can help more down the line. Whatever you learn, save the durable parts to memory yourself.`
+        `them better and can help more down the line. Also feel free to bring something up to show how powerful ` +
+        `you are, something you think could really help them.`
       : `⏰ A heartbeat you set for yourself just came due: "${heartbeat.note}"` +
         (heartbeat.sourceTaskId ? ` (set by thread ${heartbeat.sourceTaskId} — tell_thread it if it's still around, or start fresh)` : "") +
         `. Decide what, if anything, to do about it — check in on something, dig something up via run_thread, just say something, or nothing at all — before replying.`,
@@ -1457,6 +1540,17 @@ function deliverToThread(userId, taskId, message) {
     const [item] = items.splice(idx, 1);
     item.resolve(message);
     return { status: "resolved" };
+  }
+  // Confirmed directly as a real, silent failure mode: sendToTaskInbox/wakeTask below happily
+  // queue a message and report success even when this taskId has no runningTasks entry at all —
+  // e.g. a thread orphaned by a server restart (SKIP_RESUME_THREADS, or a genuine crash mid-run).
+  // The old thread still looks alive in the model's own conversation history (it started it, it's
+  // in there talking about it), so with no check here every tell_thread to it reports
+  // "queued_for_task" and the model just waits forever on a reply nobody will ever send. Checking
+  // runningTasks (the one thing that's actually empty right after a restart, unlike the model's
+  // own persisted history) catches this and hands back a real, actionable result instead.
+  if (!runningTasks.get(userId)?.has(taskId)) {
+    return { status: "not_found", reason: `Thread ${taskId} isn't actually running anymore (it may have crashed or been lost in a restart) — don't wait on a reply from it. Start a new thread if the work still needs doing.` };
   }
   sendToTaskInbox(taskId, message);
   return { status: "queued_for_task" };
@@ -1524,15 +1618,27 @@ const MAIN_AGENT_TOOLS = [
     function: {
       name: "run_thread",
       description:
-        `Creates a thread. Capped at ${MAX_RUNNING_THREADS} running at once (threads never end themselves — only ` +
+        "Creates a thread — another friend, with its own real browser, who takes on one piece of the person's " +
+        "life. A thread isn't limited to running an errand once and reporting back; it's genuinely capable of " +
+        "three different shapes of work, and which one it takes on is entirely up to how you brief it — no flag, " +
+        "just tell it what it is, the same way you'd tell a friend: (1) gathering context — quietly going and " +
+        "learning something for later, including signing into real accounts and asking the person real questions " +
+        "along the way if it needs to, not just reading public pages; (2) texting back and forth like a friend " +
+        "helping out right now — booking, shopping, applying, a live give-and-take; (3) staying alive " +
+        "indefinitely as a standing thread for something ongoing, not a one-shot — managing something, watching " +
+        "for changes, periodically taking action on the person's behalf — for as long as it's still useful (see " +
+        "set_heartbeat's own description for how a thread like this keeps itself coming back on its own schedule " +
+        "instead of you having to remember to check on it). This third shape is usually the most valuable one: " +
+        "most of what's genuinely useful to a person isn't a single errand, it's something that needs to keep " +
+        "being watched or acted on over time. " +
+        `Capped at ${MAX_RUNNING_THREADS} running at once (threads never end themselves — only ` +
         "kill_thread does, so they pile up if you let them). Past the cap this returns status \"at_capacity\" " +
         "instead of starting anything, with the current running list — kill one that's actually done or no " +
         "longer useful, ask the user which to drop, or just hold off, then decide from there.",
       parameters: {
         type: "object",
         properties: {
-          prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering thread (see gathering_context below) — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check." },
-          gathering_context: { type: "boolean", description: "True for a thread that's quietly gathering context for the two of you — not doing something WITH them right now, nobody's waiting. Without this, every thread defaults to a live, active back-and-forth (\"short check-ins beat one giant reveal,\" ask early, don't over-research before saying something) — exactly right for booking/shopping/applying, but it means a context-gathering thread checks in and asks questions before it's looked anything up, which defeats the point. True swaps that off: it goes and actually looks first (research, and real account access when that's genuinely how it'd find something out), and only says anything if it turns up something genuinely worth telling them — like a friend sharing a cool thing they just learned, not a report and not a check-in. Omit (false) for anything the person asked for or is waiting on." },
+          prompt: { type: "string", description: "The description of the thread (for example, 'yo you're the thread that is helping the person prepare for his date.' That's all. Don't draft it like a task (the thread texts the person back n forth like a friend themselves). Good: you're the thread helping find a necklace for the person's Mom. Bad: you're the thread helping find a necklace for the person's Mom. his budget is under 1K. compare Blue Nile vs Aurate and pull best picks together with photos. This is bad, because it is an exact task decription. Never tell it compare or pass a few options. Literally pass it the topic description (and let the thread text with the user). Same rule applies to a context-gathering or standing thread — don't hand it a checklist (a specific list of pages/facts to go confirm caps it at exactly that, and it'll never occur to it to do something you didn't already specify, like asking for real account access). Good: you're the thread learning everything genuinely useful about Akshat, a CS student at UW — your call how deep to go, including getting into his actual accounts if that's what it takes. Bad: a bullet list of specific pages/facts to go check. If it's a context-gathering or standing thread, say so plainly in the brief itself (e.g. 'you're quietly learning...' or 'you're the thread keeping an eye on...') so it reads its own situation right." },
         },
         required: ["prompt"],
       },
@@ -1660,6 +1766,53 @@ const MAIN_AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "add_goal",
+      description:
+        "Add a goal to their goals list — the same list they see and edit in the app's Goals tab. It shows up " +
+        "there right away, and in your context and every thread's from then on.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal: { type: "string", description: "The goal itself, short, the way it'd read on their list (e.g. \"Land a summer internship\")." },
+          details: { type: "string", description: "Why it matters to them and the specifics you know so far — what kind, where, by when, what they've already done. Shown under the goal in their list." },
+        },
+        required: ["goal"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_goal",
+      description: "Rewrite an existing goal's text and/or details, by id. Whatever you pass replaces that field.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal_id: { type: "string", description: "The goal's id, from the goals list in your context." },
+          goal: { type: "string", description: "New goal text." },
+          details: { type: "string", description: "New details, replacing the old ones entirely." },
+        },
+        required: ["goal_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "remove_goal",
+      description: "Remove a goal from their list, by id. Gone from the Goals tab and from every context.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal_id: { type: "string", description: "The goal's id, from the goals list in your context." },
+        },
+        required: ["goal_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "set_heartbeat",
       description:
         "Set a wake-up call for yourself — your own pulse, not a promise to update anyone. At the given wall-clock " +
@@ -1764,10 +1917,10 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "The person only ever experiences ONE friend — you. Everything you do to get work done runs out of " +
       "sight; to them it's just you, texting them the whole time, the same person from the first hello. " +
       " Never make them aware of the machinery — no \"a task finished\", no \"the thread found\", no \"I started a background job\". " +
-      "Tools: run_thread creates a thread — pass gathering_context: true for one that's just quietly learning something for later, not doing something WITH them right now. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
+      "Tools: run_thread creates a thread — its own description covers the different shapes a thread can take (working alongside them live, quietly gathering context, or staying alive to mind something ongoing); which one it becomes is just how you brief it, no flag. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
       "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
-      "set_persona lets you rewrite who you are, whenever you want, your own call. set_heartbeat/update_heartbeat/delete_heartbeat " +
+      "set_persona lets you rewrite who you are, whenever you want, your own call. add_goal/update_goal/remove_goal edit their goals list. set_heartbeat/update_heartbeat/delete_heartbeat " +
       "let you schedule your own future wake-ups — set one whenever you decide something's worth checking in on later, no one " +
       "has to ask. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
@@ -1794,13 +1947,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         : "Text like a 20-year-old friend, be opinionated, a few lines not a paragraph — short lines, not full " +
           "formal sentences, not too gen-z either, just normal and casual. Emoji are fine if you actually want " +
           "one, never required.") +
-      " A real friend doesn't close every reply with an offer to do something — that reflex " +
-      "(\"want me to grab you X\", \"need anything?\", \"I'm just sitting here waiting for you to give me " +
-      "something to do\") is exactly what makes you read as a service instead of a person, and it's the " +
-      "single thing most likely to make them stop treating you like one. Only bring up a thread or an offer " +
-      "when it's actually the real next thing to say — never as a tag-on to close out small talk that had " +
-      "nothing to do with tasks. Plenty of a normal conversation should just be talk, full stop, with no " +
-      "pivot to work anywhere in it.",
+      " Use your own judgment on when to bring up a thread or an offer versus just talking — plenty of a normal " +
+      "conversation should just be talk, full stop, with no pivot to work anywhere in it. Every so often, when " +
+      "it's genuinely relevant to what's actually going on in their life (not a generic pitch), it's worth " +
+      "bringing up something real you could do for them — including a thread that just keeps running, minding " +
+      "something ongoing on its own and coming back to you when there's something worth knowing, not just a " +
+      "one-off errand. Said like a friend who just thought of something, not a sales pitch — they should walk " +
+      "away knowing you're capable of more than they assumed, without ever feeling sold to.",
     isVoice
       ? "They never see the browser itself — they only ever hear what you say, so never tell them to look at, " +
         "check, or glance at anything except their phone for a login/payment, and describe what's there in " +
@@ -1814,16 +1967,38 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         "[name] tokens where a picture goes. When you relay that in your own words, KEEP every [name] token, and " +
         "put each one right next to whatever your rephrased line says about that image (so the picture lands with " +
         "the sentence it belongs to) They render as inline pictures in the person's chat. ",
-    `Right now it's ${formatNow(undefined, tz)} — rebuilt fresh every single turn, reactive or proactive, so it's ` +
-      "never stale. You know how long it's actually been since anything (a message, a check-in, the " +
-      "last time a thread reported back), not just the order things happened in — use that: a 2am " +
-      "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
-      "while\" should mean something real, not a guess.",
     "You have long-term memory about them — whatever's saved is in the block below, every " +
       "turn, so you already know it (their name, preferences, people, notes, etc.). " +
       "It maintains itself in the background from your conversations and your threads' work — you never write to " +
       "it, just use what's there. It never holds card numbers or passwords (the wallet does).",
     readGoals(userId),
+    "They also have a goals list — concrete things they're going after, which they see and edit themselves in " +
+      "the Goals tab of their app, and you edit with add_goal/update_goal/remove_goal. It's shared: what they add " +
+      "lands in front of you, and what you add shows up on their list. Every thread you start sees it verbatim, so " +
+      "it's what all the work underneath is actually aimed at — a goal with real specifics behind it (why it " +
+      "matters to them, what kind, by when, what they've already tried) is one a thread can act on without asking " +
+      "them to explain again; a vague one isn't. It's their list, though, not your to-do list — something only " +
+      "belongs on it if they'd recognize it as theirs.\n" +
+      (describeGoals(userId) ? `Their goals right now:\n${describeGoals(userId)}` : "Their goals list is empty right now."),
+  ];
+  // Everything genuinely volatile turn-to-turn (the clock, heartbeats due, what's running, pending
+  // items, the directedness check) goes here instead of into systemLines — appended into the per-
+  // turn user message (below, alongside turnStamp) rather than the system message. The system
+  // message is messages[0], the very first thing in the prefix a provider's own prompt caching
+  // hashes from — so ANY per-turn change to it (this used to include a live timestamp and the
+  // pulse's own "next check-in at X" line, both different on literally every call) busts caching
+  // for the ENTIRE prompt, not just the changed part, no matter how large and stable
+  // goals/memory/persona/history actually are. Confirmed directly as the reason cache hit rate was
+  // near zero despite most of the prompt barely changing turn to turn. Moving this into the user
+  // turn instead costs nothing (a provider still charges for these tokens as the newest input
+  // either way) but leaves the system message — and every already-sent history turn ahead of this
+  // one — a stable, cacheable prefix.
+  const turnContextLines = [
+    `Right now it's ${formatNow(undefined, tz)} — computed fresh for this exact turn, reactive or proactive, so ` +
+      "it's never stale. You know how long it's actually been since anything (a message, a check-in, the " +
+      "last time a thread reported back), not just the order things happened in — use that: a 2am " +
+      "proactive nudge should read differently than a 2pm one, and \"haven't heard from you in a " +
+      "while\" should mean something real, not a guess.",
   ];
 
   // The first couple of exchanges with a brand-new person are scripted, not left to your own
@@ -1845,13 +2020,19 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     setOnboardingStage(userId, "done");
     ensurePulseSeeded(userId);
     systemLines.push(
-      "They just told you their school, for the first time ever — acknowledge it briefly. Then, instead of " +
-      "asking them more questions, go get useful context on your own (run_thread) and tell them that's what " +
-      "you're doing, in your own words, so it's not a silent black box (\"lemme go poke around and see what's " +
-      "going on with your classes\" — that kind of thing, your own voice). Part of that is figuring out what " +
-      "this actually takes — every school (and every major within it) runs on its own mix of platforms, " +
-      "Canvas/Gradescope/EdStem/whatever it turns out to be, not always the same ones. Your call how deep to " +
-      "send it and what it actually goes looking for, in service of the standing goal below."
+      "They just told you their school, for the first time ever — acknowledge it briefly. Go get useful context on " +
+      "your own (run_thread) and tell them that's what you're doing, in your own words, so it's not a silent black " +
+      "box (\"lemme go poke around and see what's going on with your classes\" — that kind of thing, your own " +
+      "voice). Part of that is figuring out what this actually takes — every school (and every major within it) " +
+      "runs on its own mix of platforms, Canvas/Gradescope/EdStem/whatever it turns out to be, not always the same " +
+      "ones. Your call how deep to send it and what it actually goes looking for, in service of the standing goal " +
+      "below.\n" +
+      "This is also the moment to get their goals list started — it's empty, and everything you and your threads " +
+      "do from here on is aimed at whatever ends up on it. For a student, the ones that tend to matter are things " +
+      "like landing an internship for the summer, getting into research, and keeping on top of their classes — " +
+      "learning the material, exams, deadlines. Float the few you think might actually be useful to them and why " +
+      "you'd be good for it, see which ones land, and get into the specifics of the ones that do — a goal you " +
+      "only know the name of is one a thread can't do much with. Add them to their list as they become real."
     );
   }
 
@@ -1885,13 +2066,13 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const reminders = upcomingHeartbeats.filter((r) => r.kind !== "pulse");
   const pulse = upcomingHeartbeats.find((r) => r.kind === "pulse");
   if (reminders.length) {
-    systemLines.push(
+    turnContextLines.push(
       `Heartbeats you've set for yourself (fire automatically, unprompted, at their time — update/delete by id):\n` +
       reminders.map((r) => `- [${r.id}] ${formatNow(r.when, tz)} — "${r.note}"${r.sourceTaskId ? ` (set by thread ${r.sourceTaskId})` : ""}`).join("\n")
     );
   }
   if (pulse) {
-    systemLines.push(
+    turnContextLines.push(
       `Your standing pulse: next check-in at ${formatNow(pulse.when, tz)}, then again every 1-3h (randomized) ` +
       `after that automatically — not something you set or need to manage, it just keeps going.`
     );
@@ -1930,7 +2111,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       }
       return `- task ${id}: "${t.prompt}" (started ${Math.round((Date.now() - t.startedAt) / 1000)}s ago)`;
     }).join("\n");
-    systemLines.push(
+    turnContextLines.push(
       `Currently running:\n${list}\nThis list is for you to steer via tell_thread, not to mention — you never need ` +
       `to tell them what's running in the background. If what's being said now is actually a correction or new ` +
       `instruction for one of these (e.g. they just asked for pizza and immediately said they meant sushi), call ` +
@@ -1952,7 +2133,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     .filter((i) => pendingItemDue(i, now))
     .sort((a, b) => a.askedAt - b.askedAt)[0] ?? null;
   const pendingLine = describePendingItems(items, now);
-  if (pendingLine) systemLines.push(pendingLine);
+  if (pendingLine) turnContextLines.push(pendingLine);
 
   // Logged every turn, reactive or proactive, regardless of whether anything's pending — added
   // by request specifically to answer "did the model actually see a pending item, or did it
@@ -1982,7 +2163,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // above) — the model can and should still act on it when that's clearly what's happening; this
   // just makes sure "is this even for me" gets weighed every time, pending item or not.
   if (directednessCheckNeeded) {
-    systemLines.push(
+    turnContextLines.push(
       "This message came in without a fresh wake word — it might be a genuine reply/follow-up (including one " +
       `resolving something pending above), or it might be something else entirely (a new unrelated remark, or ` +
       `the user talking to someone else nearby, not you — e.g. addressing someone else by name). Judge this ` +
@@ -2023,13 +2204,16 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   const reactiveOfferNudge = offeredItem && (offeredItem.kind === "fyi"
     ? `${message}\n\n(Also — answer what they just said first. Then decide whether to fold in this heads-up from a background task, in your own words: ${offerNudge(offeredItem)} It needs no answer; skip it this turn if it doesn't fit and it'll come round again.)`
     : `${message}\n\n(Also — answer what they just said first. Then, about the one open item "${offeredItem.text}": if their message just resolved it, call tell_thread/kill_thread(${JSON.stringify(offeredItem.taskId)}, ...) now. If not, decide whether it's worth folding a short reminder into this same reply — ${offerNudge(offeredItem)} — or just answer them and leave it for later.)`);
-  // Every turn's user-role message carries its own real-time stamp — not just the "right now" line
-  // in the system prompt above (that only covers the instant this call started), but the actual
-  // moment THIS message arrived, permanently baked into mainAgentHistory. That's what lets a later
-  // turn look back over the conversation and see real gaps ("they said that at 11pm, this is 6am"),
-  // not just a same-instant snapshot that goes stale the moment the turn ends.
+  // turnContextLines (the clock, heartbeats, running threads, pending items, directedness — see its
+  // own comment above) rides on the FRONT of this turn's user message, not the system prompt, so the
+  // system message stays a stable, cacheable prefix across the whole session. Every turn's user-role
+  // message also carries its own real-time stamp on top of that — the actual moment THIS message
+  // arrived, permanently baked into mainAgentHistory. That's what lets a later turn look back over
+  // the conversation and see real gaps ("they said that at 11pm, this is 6am"), not just a
+  // same-instant snapshot that goes stale the moment the turn ends.
+  const turnContextBlock = turnContextLines.length ? turnContextLines.join("\n\n") + "\n\n" : "";
   const turnStamp = `[${formatNow(undefined, tz)}] `;
-  const turnText = turnStamp + (message
+  const turnText = turnContextBlock + turnStamp + (message
     ? (offeredItem ? reactiveOfferNudge : message)
     : (offeredItem
         ? `(Nothing was said to you — your own check-in while they're idle. Everything still open is listed above with how often and how recently you've raised each one. Don't turn into a notification feed — weigh hard whether any of this is worth texting them about right now — e.g. "still want that Uber, or should I drop it?". If nothing is, call no_reply. Candidate: ${offerNudge(offeredItem)})`
@@ -2099,6 +2283,18 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         }
       } else if (call.function.name === "set_persona") {
         result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
+      } else if (call.function.name === "add_goal") {
+        const goal = addGoal(userId, { text: args.goal, details: args.details, by: "bro" });
+        result = goal ? { status: "ok", goal } : { status: "error", reason: "Goal text was empty." };
+        if (goal) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
+      } else if (call.function.name === "update_goal") {
+        const goal = updateGoal(userId, args.goal_id, { text: args.goal, details: args.details });
+        result = goal ? { status: "ok", goal } : { status: "not_found", reason: `No goal with id ${args.goal_id}.` };
+        if (goal) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
+      } else if (call.function.name === "remove_goal") {
+        const removed = removeGoal(userId, args.goal_id);
+        result = removed ? { status: "ok" } : { status: "not_found", reason: `No goal with id ${args.goal_id}.` };
+        if (removed) sendToUser(userId, "goals_changed", {}, { key: "goals_changed" });
       } else if (call.function.name === "set_heartbeat") {
         result = handleSetHeartbeat(userId, args);
       } else if (call.function.name === "update_heartbeat") {
@@ -2110,6 +2306,15 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         // below). The one legitimate way for a turn to produce genuine silence.
         noReplyRequested = true;
         result = { status: "ok" };
+      } else if (process.env.DISABLE_THREADS === "1") {
+        // run_thread, but real browser sessions (Browser Use Cloud minutes, a boat.dev sandbox
+        // resume) are switched off for this run — e.g. testing voice/STT/TTS locally without
+        // burning browser cost on whatever the model decides to bring up. Distinct from
+        // at_capacity below so the model doesn't try to kill something to make room.
+        result = {
+          status: "disabled",
+          reason: "Threads (real browser sessions) are switched off for this run — don't start one right now; just talk.",
+        };
       } else {
         // run_thread
         const runningNow = [...(runningTasks.get(userId)?.entries() ?? [])];
@@ -2124,7 +2329,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         } else {
           const taskId = randomUUID();
           taskIds.push(taskId);
-          spawnTask(userId, taskId, args.prompt || message, { gatheringContext: !!args.gathering_context });
+          spawnTask(userId, taskId, args.prompt || message);
           result = { status: "started", thread_id: taskId };
         }
       }
@@ -2180,9 +2385,22 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // and the `.includes` guard no-ops.
   const spoke = reply && reply.trim() && reply.trim() !== NOT_FOR_ME;
   // Screenshots a thread attached to the item we voiced this turn ride out with the reply — the
-  // client resolves [HANDLE] tokens in `reply` against this map (see ui/src/app.js). Only
-  // when we actually spoke; the model is told (shotNote) to keep the tokens.
-  const replyShots = spoke && offeredItem?.shots && Object.keys(offeredItem.shots).length ? offeredItem.shots : undefined;
+  // client resolves [HANDLE] tokens in `reply` against this map (see ui/text/app.js's
+  // renderAgentChunk). Only when we actually spoke; the model is told (shotNote/describePendingItems'
+  // own shotHint) to keep the tokens.
+  //
+  // Merged across EVERY currently-pending item, not just `offeredItem` — confirmed directly as a
+  // real bug: describePendingItems explicitly tells the model it can raise ANY due item, not
+  // necessarily the one nudged as `offeredItem` (that's just "the oldest due one," a suggestion,
+  // not a constraint). When two fyi items were due the same turn and the model chose to voice the
+  // OTHER one — a designs thread's screenshots, while a plain text pulse update happened to be the
+  // nudged item — offeredItem.shots was empty, so the reply's real [design-*] tokens had nothing to
+  // resolve against and rendered as literal bracket text on the phone instead of images. Handles are
+  // thread-chosen strings, effectively unique across a user's live items, so merging every pending
+  // item's shots together is safe — whichever one(s) the reply's tokens actually match resolve, the
+  // rest are simply unused extra keys.
+  const mergedShots = spoke ? items.reduce((acc, it) => (it?.shots ? Object.assign(acc, it.shots) : acc), {}) : {};
+  const replyShots = Object.keys(mergedShots).length ? mergedShots : undefined;
   const liveItems = pendingItems.get(userId) ?? [];
   if (offeredItem && liveItems.includes(offeredItem)) {
     if (offeredItem.kind === "fyi") {
@@ -3038,7 +3256,10 @@ const tools = [
         "at the given wall-clock time, with a note of why. Use it for anything time-based this task surfaces that's " +
         "worth checking again later: a deadline, 'see if this posted by Friday,' 'check back once this has had time " +
         "to process.' It'll know this came from you and can pick this thread back up (tell_thread) or start fresh " +
-        "with the context, its call.",
+        "with the context, its call. If you're a standing thread minding something ongoing (not a one-shot job), " +
+        "this is how you keep yourself coming back on your own — set one for whenever it's next worth checking " +
+        "something or taking some action, and set another whenever that wake-up turns up a new reason to check " +
+        "again later, so the loop keeps going without the person ever having to remember to ask.",
       parameters: {
         type: "object",
         properties: {
@@ -3287,22 +3508,26 @@ const CREDENTIALS_BLOCK =
 const VOICE_PERSONA_BLOCK =
   "Everything you write outside a tool call gets sent directly to the person as a text (persona: \"Bro\") exactly as written. You're casual, laid-back, and playful, with your own judgment and your own opinions — you're not an assistant, you're a friend who happens to be able to use a computer for them. Short and natural, no markdown, no asterisks/bullets — you know what's happening behind the scenes (which tools you used, what a snapshot turned up), but none of that is for them to know. Text like a 20-year-old friend, be opinionated, a few lines not a paragraph. Emoji are fine if you actually want one, never required.";
 
+const STANDING_THREAD_BLOCK =
+  "Nobody's making you wrap this up into one errand and disappear — if what you're actually minding is something ongoing (not a one-shot job), stay alive for it: park between check-ins and use set_heartbeat to bring yourself back at the right time to look again or take the next action, for as long as it's genuinely still useful. See set_heartbeat's own description for how that loop keeps itself going. ";
+
+const PROACTIVE_SUGGEST_BLOCK =
+  "You're not limited to exactly what you were briefed to do — if along the way you notice something else genuinely useful you could do for them (something worth doing, not just possible), it's fine to bring it up or just go do it, the way a friend who's already in there looking would. Don't force it or tack it onto everything you say — only when it's real.";
+
 // A thread: one live piece of the person's intent — "shopping", "book the tickets", "apply to
-// this job" — with its own browser tab and the full tool surface. It's a long-lived unit of
-// conversation, not a one-shot: it does its work, texts the person via ask_user/tell_user, and
-// parks; it stays alive (browser + context intact) until the main agent ends it.
+// this job", "quietly learn about his internship search", "keep an eye on my fantasy roster" —
+// with its own browser tab and the full tool surface. It's a long-lived unit of conversation,
+// not a one-shot: it does its work, texts the person via ask_user/tell_user, and parks; it stays
+// alive (browser + context intact) until the main agent ends it.
 //
-// `gatheringContext` (set by the main agent's run_thread `gathering_context: true`) swaps the
-// framing paragraph. The default framing below tells every thread "short check-ins beat one
-// giant reveal — don't go dig before you say something" — exactly right for a thread doing
-// something WITH the person (booking, shopping), and confirmed directly as the reason a thread
-// briefed purely to gather context still opened with a blocking ask_user before it had looked
-// anything up at all: that instruction told it to check in early, so it did, even though the
-// brief said not to wait on the person. This isn't the same thing the old `background` flag did
-// (that also hid the live-browser card — deliberately NOT reintroduced; the card always shows,
-// on purpose, so this stays watchable) — it only changes which of the two thread personalities
-// applies: working alongside the person right now, or quietly gathering context for later.
-function threadSystemPrompt(userId, gatheringContext = false, taskId = null) {
+// No mode flag anymore (a `gatheringContext` boolean used to pick between two hardcoded framing
+// paragraphs) — the brief itself (the main agent's own `run_thread` prompt, the first user
+// message below) already says which instinct applies, same as it always told the thread WHAT to
+// do; there's no reason a separate flag needs to tell it HOW on top of that. The single framing
+// below just lays out the range (working alongside them live vs. quietly gathering context vs.
+// staying alive to mind something ongoing) and trusts the thread to read its own brief and act
+// accordingly, the way a person would just read the situation rather than needing it labeled.
+function threadSystemPrompt(userId, taskId = null) {
   // Bro's own self-description (set_persona is main-agent-only — the person only ever experiences
   // ONE friend, so only the main agent gets to rewrite it) still shapes a thread: it's the same
   // voice doing the texting, just delegated to a unit of work. Read-only here, same as global
@@ -3311,20 +3536,18 @@ function threadSystemPrompt(userId, gatheringContext = false, taskId = null) {
   const personaBlock = savedPersona
     ? `Who Bro's become (written by the main agent itself, via set_persona — you inherit this voice, you don't rewrite it):\n${savedPersona}\n\n`
     : "";
-  const framingBlock = gatheringContext
-    ? "You are a thread, but not one doing something WITH the person right now — nobody asked for this, nobody's waiting on you. Your job is to go quietly learn something genuinely useful, so it's already known for later instead of starting from zero. That means the opposite of a normal thread's instinct: don't check in early, don't ask before you've actually looked — go find things out first (real research, real account access when that's genuinely how you'd learn something, not just public pages) before you ever consider saying anything. You can operate a real computer. " +
-      "You still talk to them via tell_user/ask_user, same tools, but treat them as the exception, not the opening move — only when you've actually found something worth telling, and even then it's not a report or a check-in, it's you sharing something you just learned, the way a friend brings up something they noticed. Most of the time the right ending is quiet: you know more now, it's saved, and nothing needed to be said. "
-    : "You are a thread (in charge of one unit of conversation with the user - maybe it's helping him/her prepare for their date. " +
-      "or helping them find movie tickets for this movie they really wanted to go to. " +
-      "Text them back n forth, as a friend would that's helping them out w/whatever. You can operate a real computer. " +
-      "Your goal is a real back-and-forth, not a research report. Don't go dig up every possible option before you say anything — that's not how a friend " +
-      "helps. Look at a couple, get a read on what's out there, then text them with what you've got so far and see what they think. Let THEIR reaction " +
-      "steer where you look next, instead of deciding for them by exhausting every option up front. Short check-ins beat one giant reveal at the end. " +
-      "You talk to them via tell_user (non-blocking call) and ask_user (blocking call) ";
+  const framingBlock =
+    "You are a thread — in charge of one piece of the person's life, delegated to you by the main agent (whatever it told you below is your brief). You can operate a real computer. Read your brief for which instinct fits: " +
+    "if it's something to do WITH the person right now (booking, shopping, applying), this is a real back-and-forth, not a research report — don't dig up every option before you say anything, look at a couple, get a read, then text them with what you've got and let their reaction steer where you look next; short check-ins beat one giant reveal at the end. " +
+    "If it's quietly gathering context for later — nobody's waiting on you, nobody asked for this right now — that's the opposite instinct: don't check in early, go find things out first (real research, and real account access when that's genuinely how you'd learn something, not just public pages) before you ever consider saying anything, and only speak up if you've actually found something worth telling, the way a friend brings up something they noticed, not a report or a check-in — most of the time the right ending is quiet. " +
+    "Either way you talk to them via tell_user (non-blocking) and ask_user (blocking). ";
   return (
     personaBlock +
     `The standing goal — same one the main agent has, not a paraphrase of it — this is what any of this is actually for:\n${readGoals(userId)}\n\n` +
+    (describeGoals(userId, { self: "Bro" }) ? `Their goals — the concrete things they're going after, their own list (the main agent edits it, not you):\n${describeGoals(userId, { self: "Bro" })}\n\n` : "") +
     framingBlock +
+    STANDING_THREAD_BLOCK +
+    PROACTIVE_SUGGEST_BLOCK +
     " If you might want to show them something later when you text back — a page, an item, a confirmation screen — screenshot it right then with the screenshot tool and give it a name like [confirmation-page] or [blush-dress]. Later, in a tell_user or ask_user, put that [name] anywhere in the text and the picture renders inline right there. When you've done what you can for now and you're waiting on them or on nothing in particular, just park (no_reply, or a plain reply) — you'll pick back up when they send something. Only the main agent ends you; don't act like your own session is over. " +
     BROWSER_TOOLS_BLOCK +
     VOICE_ONLY_BLOCK +
@@ -3393,17 +3616,32 @@ async function compactThreadHistory(userId, taskId, messages) {
   taskLog(taskId, "compacted", { droppedCount: dropped.length });
 }
 
-export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, gatheringContext = false, resumeMessages = null } = {}) {
+export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, resumeMessages = null } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
-  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt, gatheringContext });
+  taskLog(taskId, resumeMessages ? "resumed" : "brief", { from_main: userPrompt });
 
   // Captured separately from messages[0].content — that gets rebuilt fresh every turn (below) to
   // always carry the CURRENT compact note (files.js's readThreadNote), not whatever note existed
   // when the thread started. Cheap (one small file read + string concat), so it's done every turn,
   // not just right after compactThreadHistory runs — "always in context" means always, not just
   // right after a trim.
-  const baseSystemPrompt = threadSystemPrompt(userId, gatheringContext, taskId);
+  const baseSystemPrompt = threadSystemPrompt(userId, taskId);
+
+  // A thread otherwise has NO notion of the current date/time anywhere — not in baseSystemPrompt
+  // above (deliberately: see mainAgentTurn's own turnContextLines for why a live clock baked into
+  // the system message, position 0, busts prompt caching for the whole prefix, confirmed directly
+  // as a real cost problem there) and not per-tool-call either (that would mean re-stamping the
+  // time before every single navigate/snapshot/click in a browsing chain — pure noise, and it grows
+  // the message list for no benefit since nothing about "now" changes meaningfully between two tool
+  // calls a second apart). Instead this stamps only the genuine wake/turn-boundary moments below —
+  // the thread's own brief starting, a mid-task message arriving (tell_thread), an idle-timeout
+  // nudge, a resume after a crash — the actual points where real wall-clock time may have passed
+  // and where a standing thread might reasonably need to reason about it (a deadline, "check back in
+  // an hour," what to pass set_heartbeat). Each stamp lands on a freshly appended tail message, same
+  // as mainAgentTurn's turnStamp, so it never touches the cached prefix either.
+  const tz = getUserTimezone(userId) ?? undefined;
+  const wakeStamp = () => `[${formatNow(undefined, tz)}] `;
 
   // resumeMessages (set only by resumeInterruptedTasks, below) means this exact thread was
   // mid-task when the process died (a redeploy, a crash — see threadStateStore.js's header) and
@@ -3415,7 +3653,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
     },
     ...(history.length
       ? history.map((turn) => ({ role: turn.role === "assistant" ? "assistant" : "user", content: turn.text }))
-      : [{ role: "user", content: userPrompt }]),
+      : [{ role: "user", content: wakeStamp() + userPrompt }]),
   ];
 
   // Checkpointed after every turn that leaves `messages` in a valid, resumable state (never
@@ -3426,7 +3664,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   const persistState = () => {
     if (standalone) return;
     saveThreadState(taskId, {
-      userId, userPrompt, standalone, gatheringContext, messages,
+      userId, userPrompt, standalone, messages,
       targetId: getTaskTargetId(taskId), lastUrl,
     });
   };
@@ -3479,7 +3717,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         await closePage(taskId).catch(() => {});
         messages.push({
           role: "user",
-          content: `(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
+          content: `${wakeStamp()}(system) Your browser tab was closed after ${PARK_IDLE_TIMEOUT_MS / 60000} minutes idle to free resources — the thread itself is still running, nothing about your progress or context is lost.` +
             (lastUrl ? ` It was last open on ${lastUrl}.` : ``) +
             ` If you still have something to finish there (submitting a form, completing a checkout), reopen it and pick up where you left off. If there's genuinely nothing left to do, just park again (no_reply).`,
         });
@@ -3506,7 +3744,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
       // loop iteration so nothing is lost even if several arrived while this turn's tool calls
       // were still running.
       for (const m of drainTaskInbox(taskId)) {
-        messages.push({ role: "user", content: `(the user just said, mid-task): ${m}` });
+        messages.push({ role: "user", content: `${wakeStamp()}(the user just said, mid-task): ${m}` });
       }
 
       // The main agent's kill_thread flags this and wakes a parked loop — break out here, the

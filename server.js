@@ -43,6 +43,7 @@ import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay } from "./files.js";
+import { listGoals, addGoal, removeGoal } from "./memory.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { setUserTimezone } from "./userSettings.js";
 import tzlookup from "tz-lookup";
@@ -323,6 +324,42 @@ httpServer.on("request", (req, res) => {
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ threads: listThreads(userId) }));
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  // Goals tab (phone app) — the person's own goals list (memory.js goals.json), the same one the
+  // main agent reads every turn and edits with add_goal/update_goal/remove_goal. Every route
+  // returns the full list after the change so the client just re-renders it.
+  if ((pathname === "/goals/list" || pathname === "/goals/add" || pathname === "/goals/remove") && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if ((pathname === "/goals/list" || pathname === "/goals/add" || pathname === "/goals/remove") && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token, text, id }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (pathname === "/goals/add" && !addGoal(userId, { text, by: "them" })) {
+          res.writeHead(400);
+          res.end();
+          return;
+        }
+        if (pathname === "/goals/remove") removeGoal(userId, id);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ goals: listGoals(userId) }));
       })
       .catch(() => {
         res.writeHead(400);
@@ -776,6 +813,14 @@ bridgeWss.on("connection", (ws, userId) => {
     }
 
     if (msg.type === "cancel_user_message") {
+      // Logged unconditionally (found or not) — added specifically to diagnose a real, confirmed
+      // bug: a checkpoint sent to the main agent occasionally never gets any reply AND never gets
+      // a main_reply_error either, with zero trace of why in diag.log (see the .catch below — an
+      // aborted call is deliberately silent, so if `aborted` is ever true for a call that wasn't
+      // ACTUALLY superseded, or a cancel arrives for an id that's already gone, this is invisible
+      // without a log line at the cancel site itself).
+      const hadController = inFlight.has(msg.id);
+      diagLog(`[server] cancel_user_message id=${msg.id} found_in_flight=${hadController}`);
       inFlight.get(msg.id)?.abort();
       inFlight.delete(msg.id);
       return;
@@ -792,6 +837,7 @@ bridgeWss.on("connection", (ws, userId) => {
 
     const controller = new AbortController();
     if (msg.id) inFlight.set(msg.id, controller);
+    diagLog(`[server] user_message id=${msg.id} dispatched — inFlight now has ${inFlight.size} entr${inFlight.size === 1 ? "y" : "ies"}`);
 
     // Deliberately NOT closing over `ws` for the reply below — same reasoning as sendToUser's own
     // use of getSocket() (see bridge.js): whichever connection is actually current by the time
@@ -802,10 +848,19 @@ bridgeWss.on("connection", (ws, userId) => {
     mainAgentTurn(userId, msg.history, msg.text, !!msg.directednessCheckNeeded, controller.signal, false, msg.id, msg.imageDataUrl || null, msg.mode === "voice" ? "voice" : "text")
       .then(({ reply, taskIds, openItemPending, shots }) => {
         inFlight.delete(msg.id);
+        diagLog(`[server] user_message id=${msg.id} resolved — reply="${String(reply ?? "").slice(0, 200)}"`);
         sendToUser(userId, "main_reply", { id: msg.id, reply, taskIds, openItemPending, ...(shots ? { shots } : {}) });
       })
       .catch((e) => {
         inFlight.delete(msg.id);
+        // Logged unconditionally, INCLUDING the aborted case — added specifically to diagnose a
+        // real, confirmed bug: a checkpoint occasionally gets no reply and no main_reply_error
+        // either, with nothing in diag.log to explain why. Swallowing the error below (the actual
+        // by-design behavior for a genuinely cancelled call — nothing sent it a cancel, nothing
+        // should reply to it) previously did so silently; this line exists so the NEXT time this
+        // happens, the log shows definitively whether `aborted` was actually true here and what
+        // the underlying error even was, rather than the request just vanishing with no trace.
+        diagLog(`[server] user_message id=${msg.id} rejected — aborted=${controller.signal.aborted} error=${String(e?.message ?? e)}`);
         if (controller.signal.aborted) return; // cancelled — superseded by more speech, not a real error, nothing to reply to
         sendToUser(userId, "main_reply_error", { id: msg.id, error: String(e.message ?? e) });
       });
@@ -898,4 +953,11 @@ httpServer.listen(PORT, () => console.log(`[server] auth on http://localhost:${P
 // a crash) — see threadStateStore.js/agent.js's resumeInterruptedTasks for the full story. Fired
 // after listen() starts, not before: a resumed thread can immediately push browser_view/tell_user
 // over the bridge, so the WS server needs to already be up to receive whoever reconnects.
-resumeInterruptedTasks();
+// SKIP_RESUME_THREADS=1 skips this for one run (real cost otherwise — each resumed thread reopens
+// a real browser session) without touching the persisted state on disk; every parked thread just
+// stays parked and picks back up on the next real boot, same as if this run never happened.
+if (process.env.SKIP_RESUME_THREADS === "1") {
+  console.log("[server] SKIP_RESUME_THREADS=1 — leaving parked threads parked for this run");
+} else {
+  resumeInterruptedTasks();
+}

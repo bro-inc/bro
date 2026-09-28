@@ -29,9 +29,9 @@ function fileFor(taskId) {
 /** Overwrites this task's persisted state — called every turn with the exact same shape resumeTask
  *  needs to pick it back up: enough to rebuild runTask's call (userId, the original prompt/flags)
  *  plus the live `messages` array and whatever the browser was last doing. */
-export function saveThreadState(taskId, { userId, userPrompt, standalone, gatheringContext, messages, targetId, lastUrl }) {
+export function saveThreadState(taskId, { userId, userPrompt, standalone, messages, targetId, lastUrl }) {
   fs.writeFileSync(fileFor(taskId), JSON.stringify(
-    { taskId, userId, userPrompt, standalone, gatheringContext, messages, targetId: targetId ?? null, lastUrl: lastUrl ?? null, savedAt: Date.now() },
+    { taskId, userId, userPrompt, standalone, messages, targetId: targetId ?? null, lastUrl: lastUrl ?? null, savedAt: Date.now() },
     null, 2,
   ));
 }

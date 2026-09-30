@@ -105,7 +105,19 @@ person, check in early" to "go look first, only say something once it's genuinel
 for a thread quietly researching rather than working alongside them live.
 
 The first two exchanges with a brand-new person are deterministic — name, then school
-(`getOnboardingStage` in `memory.js`) — after that it's entirely the model's own call.
+(`getOnboardingStage` in `memory.js`). The school reply's turn kicks off a context-gathering
+thread and starts their goals list: Bro floats a few goals that might be useful (a summer
+internship, getting into research, keeping on top of classes/exams/deadlines), why, and digs into
+the specifics of whichever land. After that it's entirely the model's own call.
+
+## Goals (`memory.js` `goals.json`)
+A short structured list of the person's concrete goals (`{ id, text, details, by, addedAt }`),
+separate from `GOALS.md`'s standing-mission prose. Shared by two writers: the person, from the
+Goals tab (`POST /goals/list|add|remove` in `server.js`), and the main agent, via
+`add_goal`/`update_goal`/`remove_goal` (each pushes `goals_changed` over the socket so an open tab
+refreshes). A goal the person adds from the tab also queues an `fyi` to the main agent
+(`notifyGoalAdded`), so Bro hears about it rather than only seeing it next turn. Read verbatim, ids included, into every main-agent turn and every thread's system
+prompt — `details` carries the why and specifics a thread needs to act on it.
 
 `/account/reset` (chat header button) wipes an account's memory/heartbeats/history/pending items
 and kills any running threads first, so nothing's left orphaned mid-blocking-call.
@@ -138,13 +150,18 @@ moment the thread ends, so this kind of working file doesn't just pile up in the
 to go before, so it landed in the workspace root and stuck around with zero future use).
 
 ## Threads tab (phone app)
-Bottom tab bar (Messages/Threads/Memory, next to the text/voice mode toggle) — read-only list of
+Bottom tab bar (Messages/Threads/Goals/Memory, next to the text/voice mode toggle) — read-only list of
 every thread currently alive for the signed-in account. `agent.js`'s `listThreads(userId)` backs
 `POST /threads/list` in `server.js` (same token-in-body auth as `/chat/clear`); each row shows
 `description` (`run_thread`'s own required `prompt` — always a real sentence, e.g. "helping find a
 necklace for Mom") and status (running/parked). `ui/text/app.js` fetches it on tab-open/refresh, not
 pushed live. Killing or redirecting a thread stays a chat conversation with the main agent, not
 something this tab does.
+
+## Goals tab (phone app)
+Bro's avatar and a line from him up top, then the goals list — each row the goal, its details
+(tap for the full text), a "from Bro" pill on ones he added, and a remove button — and an add bar
+at the bottom. Fetched on tab-open and on `goals_changed`.
 
 ## Memory tab (phone app)
 Read-only browsing of the WHOLE per-user file workspace (`files.js`'s

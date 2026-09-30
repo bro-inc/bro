@@ -1508,6 +1508,19 @@ async function fireHeartbeatNow(userId, heartbeat) {
 }
 onHeartbeatDue(fireHeartbeatNow);
 
+// The person added a goal themselves from the Goals tab (server.js /goals/add) — a heads-up to the
+// main agent, surfaced the normal way once they're idle, since it didn't come up in conversation.
+export function notifyGoalAdded(userId, goal) {
+  enqueueVoiceItem(userId, {
+    taskId: null,
+    kind: "fyi",
+    text: `They just added a goal to their list themselves, in the app's Goals tab: "${goal.text}" [${goal.id}]. ` +
+      "It didn't come up in conversation — all you know about it is that line.",
+    needsResolution: false,
+    resolve: () => {},
+  });
+}
+
 // One-time backfill at process start, not per-turn: ensurePulseSeeded also runs lazily inside
 // mainAgentTurn's context build (covers anyone who texts in), but someone already onboarded who
 // never opens the app again would otherwise never get a pulse at all — nothing would ever call

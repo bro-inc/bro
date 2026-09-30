@@ -162,6 +162,38 @@
     <main class="threads-list" id="threadsList"></main>
   </div>
 
+  <!-- Goals tab — the person's own goals list (server.js /goals/*), shared with Bro: the main agent
+       reads it every turn and edits it with add_goal/update_goal/remove_goal, and the person adds or
+       removes their own here. -->
+  <div class="threads-screen hidden" id="goalsScreen">
+    <header class="threads-header">
+      <div class="threads-header-name">Goals</div>
+      <div class="goals-count" id="goalsCount"></div>
+    </header>
+    <main class="goals-body">
+      <div class="goals-bro">
+        <div class="avatar-wrap">
+          <img src="assets/bro-avatar.png" alt="Bro" class="goals-bro-avatar" />
+          <span class="online-dot"></span>
+        </div>
+        <div class="goals-bro-said">
+          <div class="goals-bro-name">Bro</div>
+          <div class="goals-bro-bubble" id="goalsBroLine"></div>
+        </div>
+      </div>
+      <div class="goals-list" id="goalsList"></div>
+    </main>
+    <footer class="composer goals-composer">
+      <div class="input-wrap">
+        <label for="goalInput" class="visually-hidden">New goal</label>
+        <input id="goalInput" class="composer-input" type="text" placeholder="Add a goal..." autocomplete="off" maxlength="200" />
+      </div>
+      <button class="send-btn" id="goalAddBtn" type="button" aria-label="Add goal">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+      </button>
+    </footer>
+  </div>
+
   <!-- Memory tab — read-only browsing of the whole per-user workspace as a real folder tree
        (server.js /memory/list + /memory/read): what the assistant's actually built about you, so
        you can check it and give feedback fast without spelunking the server yourself. -->
@@ -190,7 +222,7 @@
     <main class="memory-file-body"><pre id="memoryFileContent"></pre></main>
   </div>
 
-  <!-- Bottom tab bar — switches between the chat, threads, and memory screens (all text-mode-only;
+  <!-- Bottom tab bar — switches between the chat, threads, goals, and memory screens (all text-mode-only;
        hidden entirely in voice mode, which has its own full-screen toggle from the chat header). -->
   <nav class="bottom-tabs hidden" id="bottomTabs">
     <button class="tab-btn active" id="tabChatBtn" type="button" aria-label="Messages">
@@ -200,6 +232,10 @@
     <button class="tab-btn" id="tabThreadsBtn" type="button" aria-label="Threads">
       <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>Threads</span>
+    </button>
+    <button class="tab-btn" id="tabGoalsBtn" type="button" aria-label="Goals">
+      <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/></svg>
+      <span>Goals</span>
     </button>
     <button class="tab-btn" id="tabMemoryBtn" type="button" aria-label="Memory">
       <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 19V6a2 2 0 0 1 2-2h9l5 5v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>

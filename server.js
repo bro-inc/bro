@@ -38,7 +38,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, sendToUser } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks, listThreads } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks, listThreads, notifyGoalAdded } from "./agent.js";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
@@ -352,10 +352,14 @@ httpServer.on("request", (req, res) => {
           res.end();
           return;
         }
-        if (pathname === "/goals/add" && !addGoal(userId, { text, by: "them" })) {
-          res.writeHead(400);
-          res.end();
-          return;
+        if (pathname === "/goals/add") {
+          const goal = addGoal(userId, { text, by: "them" });
+          if (!goal) {
+            res.writeHead(400);
+            res.end();
+            return;
+          }
+          notifyGoalAdded(userId, goal);
         }
         if (pathname === "/goals/remove") removeGoal(userId, id);
         res.writeHead(200, { "Content-Type": "application/json" });

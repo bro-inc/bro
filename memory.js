@@ -153,6 +153,70 @@ export function readGoals(userId) {
 // background memory subagent, editing GOALS.md directly with `shell` (sed -i / a here-doc),
 // not a JS function call.
 
+// goals.json — the person's concrete goals (land a summer internship, get into a research lab…),
+// a short structured list, distinct from GOALS.md's standing mission prose above. Two writers,
+// both deliberate and foreground: the person themselves from the app's Goals tab (server.js
+// /goals/*), and the main agent via add_goal/update_goal/remove_goal. Read verbatim into the main
+// agent's and every thread's system prompt. Each goal: { id, text, details, by: "them"|"bro", addedAt }.
+function goalsFile(userId) {
+  return path.join(memoryDir(userId), "goals.json");
+}
+
+export function listGoals(userId) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(goalsFile(userId), "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveGoals(userId, goals) {
+  fs.writeFileSync(goalsFile(userId), JSON.stringify(goals, null, 2));
+}
+
+export function addGoal(userId, { text, details = "", by }) {
+  const clean = String(text || "").trim().slice(0, 200);
+  if (!clean) return null;
+  const goal = {
+    id: Math.random().toString(36).slice(2, 8),
+    text: clean,
+    details: String(details || "").trim().slice(0, 1000),
+    by: by === "bro" ? "bro" : "them",
+    addedAt: new Date().toISOString(),
+  };
+  saveGoals(userId, [...listGoals(userId), goal]);
+  return goal;
+}
+
+export function updateGoal(userId, id, { text, details }) {
+  const goals = listGoals(userId);
+  const goal = goals.find((g) => g.id === id);
+  if (!goal) return null;
+  if (text != null && String(text).trim()) goal.text = String(text).trim().slice(0, 200);
+  if (details != null) goal.details = String(details).trim().slice(0, 1000);
+  saveGoals(userId, goals);
+  return goal;
+}
+
+export function removeGoal(userId, id) {
+  const goals = listGoals(userId);
+  const next = goals.filter((g) => g.id !== id);
+  if (next.length === goals.length) return false;
+  saveGoals(userId, next);
+  return true;
+}
+
+// The goals list as prompt text, ids included so the main agent can update/remove by id. `self`
+// is how Bro-added goals read to whoever's prompt this lands in ("you" for main, "Bro" for a thread).
+export function describeGoals(userId, { self = "you" } = {}) {
+  const goals = listGoals(userId);
+  if (!goals.length) return "";
+  return goals
+    .map((g) => `- [${g.id}] ${g.text} (added by ${g.by === "bro" ? self : "them"})${g.details ? `\n  ${g.details}` : ""}`)
+    .join("\n");
+}
+
 // A small, deterministic sequencing gate for the first couple of exchanges with a brand-new
 // person — "not_started" -> "asked_name" -> "asked_school" -> "done". Deliberately NOT driven by
 // the fuzzy background memory writer (which can lag several turns behind, and has no notion of

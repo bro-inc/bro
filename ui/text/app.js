@@ -73,6 +73,14 @@ const bottomTabs = document.getElementById("bottomTabs");
 const tabChatBtn = document.getElementById("tabChatBtn");
 const tabThreadsBtn = document.getElementById("tabThreadsBtn");
 const tabMemoryBtn = document.getElementById("tabMemoryBtn");
+const tabGoalsBtn = document.getElementById("tabGoalsBtn");
+
+const goalsScreen = document.getElementById("goalsScreen");
+const goalsList = document.getElementById("goalsList");
+const goalsCount = document.getElementById("goalsCount");
+const goalsBroLine = document.getElementById("goalsBroLine");
+const goalInput = document.getElementById("goalInput");
+const goalAddBtn = document.getElementById("goalAddBtn");
 
 const memoryScreen = document.getElementById("memoryScreen");
 const memoryRefreshBtn = document.getElementById("memoryRefreshBtn");
@@ -211,6 +219,7 @@ async function signOut() {
   messageList.innerHTML = "";
   chatScreen.classList.add("hidden");
   threadsScreen.classList.add("hidden");
+  goalsScreen.classList.add("hidden");
   memoryScreen.classList.add("hidden");
   memoryFileScreen.classList.add("hidden");
   bottomTabs.classList.add("hidden");
@@ -307,22 +316,107 @@ function applyTab(tab) {
   activeTab = tab;
   const isThreads = tab === "threads";
   const isMemory = tab === "memory";
-  chatScreen.classList.toggle("hidden", isThreads || isMemory || mode === "voice");
+  const isGoals = tab === "goals";
+  chatScreen.classList.toggle("hidden", isThreads || isMemory || isGoals || mode === "voice");
   threadsScreen.classList.toggle("hidden", !isThreads || mode === "voice");
+  goalsScreen.classList.toggle("hidden", !isGoals || mode === "voice");
   memoryScreen.classList.toggle("hidden", !isMemory || mode === "voice");
   if (!isMemory) memoryFileScreen.classList.add("hidden"); // leaving the tab always drops back to the file list, not a stale open file
-  tabChatBtn.classList.toggle("active", !isThreads && !isMemory);
+  tabChatBtn.classList.toggle("active", !isThreads && !isMemory && !isGoals);
   tabThreadsBtn.classList.toggle("active", isThreads);
+  tabGoalsBtn.classList.toggle("active", isGoals);
   tabMemoryBtn.classList.toggle("active", isMemory);
   if (mode === "voice") return;
   if (isThreads) refreshThreads();
   if (isMemory) refreshMemory();
+  if (isGoals) refreshGoals();
 }
 tabChatBtn.addEventListener("click", () => applyTab("chat"));
 tabThreadsBtn.addEventListener("click", () => applyTab("threads"));
 tabMemoryBtn.addEventListener("click", () => applyTab("memory"));
+tabGoalsBtn.addEventListener("click", () => applyTab("goals"));
 threadsRefreshBtn.addEventListener("click", () => refreshThreads());
 memoryRefreshBtn.addEventListener("click", () => refreshMemory());
+
+// Goals tab — the person's goals list (server.js /goals/*), shared with Bro: the main agent reads
+// it every turn and edits it with its own add_goal/update_goal/remove_goal tools (which push a
+// "goals_changed" over the socket so an open tab refreshes live). Every route returns the whole
+// list after the change, so each action just re-renders from that.
+function renderGoals(goals) {
+  goalsList.innerHTML = "";
+  goalsCount.textContent = goals.length ? `${goals.length} goal${goals.length === 1 ? "" : "s"}` : "";
+  goalsBroLine.textContent = goals.length
+    ? "I'm on these. Add anything else you're going for."
+    : "What are you going for? Add it here or just tell me.";
+  for (const g of goals) {
+    const row = document.createElement("div");
+    row.className = "goal-row";
+
+    const text = document.createElement("div");
+    text.className = "goal-text";
+    const name = document.createElement("div");
+    name.className = "goal-name";
+    name.textContent = g.text;
+    text.appendChild(name);
+    if (g.details) {
+      const details = document.createElement("div");
+      details.className = "goal-details";
+      details.textContent = g.details;
+      text.appendChild(details);
+      // Details are clamped to 2 lines — tap to read the whole thing, same overlay as a thread row.
+      text.addEventListener("click", () => openThreadDescOverlay(`${g.text}\n\n${g.details}`));
+    }
+    row.appendChild(text);
+
+    if (g.by === "bro") {
+      const by = document.createElement("div");
+      by.className = "goal-by";
+      by.textContent = "from Bro";
+      row.appendChild(by);
+    }
+
+    const remove = document.createElement("button");
+    remove.className = "goal-remove";
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove goal: ${g.text}`);
+    remove.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
+    remove.addEventListener("click", () => goalsRequest("remove", { id: g.id }));
+    row.appendChild(remove);
+
+    goalsList.appendChild(row);
+  }
+}
+
+async function goalsRequest(action, body = {}) {
+  try {
+    const res = await fetch(`${API_BASE}/goals/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, ...body }),
+    });
+    if (!res.ok) throw new Error(`goals/${action} failed (${res.status})`);
+    const { goals } = await res.json();
+    renderGoals(goals || []);
+    return true;
+  } catch (e) {
+    console.error("[goals]", e);
+    goalsBroLine.textContent = "Couldn't reach the server — check your connection.";
+    return false;
+  }
+}
+
+function refreshGoals() {
+  return goalsRequest("list");
+}
+
+async function submitGoal() {
+  const text = goalInput.value.trim();
+  if (!text) return;
+  goalInput.value = "";
+  if (!(await goalsRequest("add", { text }))) goalInput.value = text; // don't lose what they typed
+}
+goalAddBtn.addEventListener("click", submitGoal);
+goalInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submitGoal(); });
 
 // Memory tab — list every file under .memory/ (server.js /memory/list), tap one to read it
 // (server.js /memory/read). Read-only, same refresh-on-open pattern as the threads tab.
@@ -967,6 +1061,7 @@ async function handleBridgeMessage(msg) {
   }
   if (msg.type === "browser_view") { handleBrowserView(msg); return; }
   if (msg.type === "react") { applyAgentReaction(msg.targetId, msg.emoji); return; }
+  if (msg.type === "goals_changed") { if (activeTab === "goals" && mode !== "voice") refreshGoals(); return; }
   if (msg.id && WALLET_HANDLERS[msg.type]) {
     const payload = await WALLET_HANDLERS[msg.type](msg.payload || {});
     walletReply(msg.id, payload);

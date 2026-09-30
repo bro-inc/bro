@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bro-verse lineup</title>
+<style>html, body { margin: 0; height: 100%; background: #f4f2f0; } #stage { position: fixed; inset: 0; }</style>
+</head>
+<body>
+<!-- Dev check: every character side by side, frozen on one clip. ?clip=Talk&t=0.4&only=cat,star&front=1 -->
+<div id="stage"></div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+const ALL = ["bro", "cloud", "star", "sprout", "mushroom", "triangle", "astro", "cat"];
+const q = new URLSearchParams(location.search);
+const names = (q.get("only") || ALL.join(",")).split(",");
+const clipName = q.get("clip") || "Idle";
+const t = Number(q.get("t") || 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.shadowMap.enabled = true;
+document.getElementById("stage").appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#f4f2f0");
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const key = new THREE.DirectionalLight("#fff", 1.6);
+key.position.set(-3, 8, 7);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -12, right: 12, top: 8, bottom: -8 });
+scene.add(key);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.ShadowMaterial({ opacity: 0.12 }));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+const gap = 3.1;
+const width = gap * (names.length - 1);
+const camera = new THREE.PerspectiveCamera(28, innerWidth / innerHeight, 0.1, 200);
+const front = q.get("front") === "1";
+const dist = Math.max(9, width * 0.95 + 4);
+camera.position.set(front ? 0 : -dist * 0.25, 1.2 + dist * 0.14, dist);
+camera.lookAt(0, 1.2, 0);
+
+const loader = new GLTFLoader();
+let pending = names.length;
+names.forEach((n, i) => loader.load(`../characters/${n}/${n}.glb`, (g) => {
+  g.scene.position.x = -width / 2 + i * gap;
+  g.scene.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  scene.add(g.scene);
+  const clip = g.animations.find((a) => a.name === clipName);
+  if (clip) {
+    const mixer = new THREE.AnimationMixer(g.scene);
+    const a = mixer.clipAction(clip);
+    a.play();
+    a.time = t;
+    mixer.update(0);
+  }
+  if (--pending === 0) renderer.render(scene, camera);
+}, undefined, () => { if (--pending === 0) renderer.render(scene, camera); }));
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>

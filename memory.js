@@ -15,6 +15,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { workspaceDir } from "./files.js";
 
 // The background writer is told to keep well under these; nothing enforces them. The global file
@@ -152,6 +153,65 @@ export function readGoals(userId) {
 // No writeGoals — same reasoning as global/site memory just above: the only writer is the
 // background memory subagent, editing GOALS.md directly with `shell` (sed -i / a here-doc),
 // not a JS function call.
+
+// The person's own goals LIST (separate from GOALS.md's standing goal above): concrete things
+// they're going after, edited from both sides — the app's /goals/* routes (server.js, by:
+// "them") and the main agent's add_goal/update_goal/remove_goal tools (agent.js, by: "bro").
+// Plain JSON array in .memory/goals.json, each { id, text, details, by, createdAt }.
+function goalsFile(userId) {
+  return path.join(memoryDir(userId), "goals.json");
+}
+
+export function listGoals(userId) {
+  try {
+    const goals = JSON.parse(fs.readFileSync(goalsFile(userId), "utf8"));
+    return Array.isArray(goals) ? goals : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveGoals(userId, goals) {
+  fs.writeFileSync(goalsFile(userId), JSON.stringify(goals, null, 2));
+}
+
+// Returns the new goal, or null when there's no text (server.js/agent.js both treat null as
+// "nothing added").
+export function addGoal(userId, { text, details, by } = {}) {
+  const t = String(text ?? "").trim();
+  if (!t) return null;
+  const goal = { id: randomUUID().slice(0, 8), text: t, details: String(details ?? "").trim(), by: by || "them", createdAt: Date.now() };
+  saveGoals(userId, [...listGoals(userId), goal]);
+  return goal;
+}
+
+// Replaces only the fields actually passed; returns the updated goal, or null if the id is unknown.
+export function updateGoal(userId, id, { text, details } = {}) {
+  const goals = listGoals(userId);
+  const goal = goals.find((g) => g.id === id);
+  if (!goal) return null;
+  if (text != null && String(text).trim()) goal.text = String(text).trim();
+  if (details != null) goal.details = String(details).trim();
+  saveGoals(userId, goals);
+  return goal;
+}
+
+export function removeGoal(userId, id) {
+  const goals = listGoals(userId);
+  const next = goals.filter((g) => g.id !== id);
+  if (next.length === goals.length) return false;
+  saveGoals(userId, next);
+  return true;
+}
+
+// The goals list as prompt text, ids included (the main agent needs them for update_goal/
+// remove_goal). "" when empty, so callers can branch on it. `self` names who "bro" is from the
+// reader's point of view — the main agent reads its own adds as "you", a thread reads them as "Bro".
+export function describeGoals(userId, { self = "you" } = {}) {
+  return listGoals(userId)
+    .map((g) => `- [${g.id}] ${g.text}${g.details ? ` — ${g.details}` : ""} (added by ${g.by === "bro" ? self : "them"})`)
+    .join("\n");
+}
 
 // A small, deterministic sequencing gate for the first couple of exchanges with a brand-new
 // person — "not_started" -> "asked_name" -> "asked_school" -> "done". Deliberately NOT driven by

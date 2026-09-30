@@ -159,7 +159,7 @@
   <header>
     <div>
       <h1>Bro-verse</h1>
-      <p class="lede">Bro is the king. You only ever talk to Bro, and he sends the right friend to do each part of the job. Ask him something and watch the crew work.</p>
+      <p class="lede">Bro is the king of your semester. You only ever talk to Bro, and he sends the right friend for each part of student life: deadlines, studying, grades and food. Ask him something and watch the crew work.</p>
     </div>
     <div class="toggles">
       <button class="btn" id="auto" type="button" aria-pressed="true">Autoplay</button>
@@ -173,7 +173,7 @@
       <span id="busy" hidden>The crew is on it...</span>
     </div>
     <form class="ask-row" id="askForm">
-      <input id="askText" type="text" placeholder="Try: order my usual pizza" autocomplete="off" aria-label="What should Bro do?">
+      <input id="askText" type="text" placeholder="Try: help me study for my midterm" autocomplete="off" aria-label="What should Bro do?">
       <button class="btn send" id="askSend" type="submit">Send</button>
     </form>
     <div class="chips" id="chips"></div>
@@ -218,55 +218,55 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 // Who does what. Each role maps to a real part of Bro (the tool names are the ones in agent.js).
 const ROLES = {
   bro: {
-    color: "#A98CDD", role: "King", tap: "I run this crew.",
-    desc: "The main agent. You only ever talk to Bro. He decides who does what, keeps an eye on everyone, and tells you when it's done.",
+    color: "#A98CDD", role: "King", tap: "I run this semester.",
+    desc: "The main agent. You only ever talk to Bro. He knows your semester, sends the right friend for each job, and tells you when it's done.",
     tools: ["run_thread", "tell_thread", "kill_thread", "tell_user", "ask_user"],
   },
   astro: {
-    color: "#3E6EE0", role: "Browser", tap: "I drive the browser.",
-    desc: "Opens websites and works them like a person: logs in, clicks, types and reads the page.",
+    color: "#3E6EE0", role: "Browser", tap: "Canvas? on it.",
+    desc: "Logs into Canvas, Gradescope and your school portal, and works them like you would: clicks, types and reads the page.",
     tools: ["navigate", "click_ref", "type_text", "snapshot"],
   },
   star: {
-    color: "#F7D23E", role: "Search", tap: "ask me anything!",
-    desc: "Finds answers on the web in seconds, before anyone needs to open a browser.",
+    color: "#F7D23E", role: "Search", tap: "found last year's midterm!",
+    desc: "Finds past exams, lecture notes, office hours and anything else on the web in seconds.",
     tools: ["search"],
   },
   sprout: {
-    color: "#79C9A0", role: "Memory", tap: "I remember everything.",
-    desc: "After every chat, quietly writes down what matters: your usual order, your classes, your people.",
+    color: "#79C9A0", role: "Memory", tap: "I know your whole schedule.",
+    desc: "Keeps your student profile: classes, professors, schedule, what you keep getting wrong, and your usual order.",
     tools: ["MEMORY.md", "sites/*.md", "GOALS.md"],
   },
   triangle: {
-    color: "#8F6BDA", role: "Goals", tap: "step one: a plan.",
-    desc: "Keeps your goals list and turns a big ask into clear steps.",
+    color: "#8F6BDA", role: "Study plans", tap: "step one: a plan.",
+    desc: "Turns \"pass CSE 301\" into a study plan with checkpoints before every exam.",
     tools: ["add_goal", "update_goal", "remove_goal"],
   },
   cloud: {
-    color: "#A9C2F2", role: "Heartbeats", tap: "wake me at eight...",
-    desc: "Sleeps until it's time, then wakes up to check on things for you. Every morning, every hour, whenever you say.",
+    color: "#A9C2F2", role: "Check-ins", tap: "brief goes out at 7:45...",
+    desc: "Sleeps until it's time: the morning brief, the night-before-deadline nudge, a ping when grades post.",
     tools: ["set_heartbeat", "update_heartbeat", "delete_heartbeat"],
   },
   cat: {
-    color: "#B48CE6", role: "Wallet & logins", tap: "your secrets are safe.",
-    desc: "Guards your cards and passwords, and only unlocks them for the exact step that needs them.",
+    color: "#B48CE6", role: "Logins & budget", tap: "your logins are safe.",
+    desc: "Guards your campus logins and cards, watches your food budget, and only unlocks what a step needs.",
     tools: ["unlock_wallet", "load_saved_card", "load_login", "type_saved"],
   },
   mushroom: {
-    color: "#E8705F", role: "Files", tap: "got your files!",
-    desc: "Keeps the workspace: downloads, uploads, homework PDFs and notes, all connected underground.",
+    color: "#E8705F", role: "Class files", tap: "one folder per class!",
+    desc: "Keeps a folder for every class: homework, slides and notes, sorted as they come in.",
     tools: ["list_files", "upload_file", "grep", "shell"],
   },
 };
 // Small talk while they're off duty.
 const CHAT = {
-  astro: ["found a new website", "logged in first try", "so many buttons"],
-  star: ["that's AMAZING", "found it in 0.4s", "best day ever!!"],
-  sprout: ["your midterm is friday", "I wrote that down", "slow and steady"],
-  triangle: ["step one: a plan", "that's three tasks", "precisely."],
-  cloud: ["five more minutes...", "is it 8am yet", "zzz"],
-  cat: ["card's locked up", "already did it", "you're welcome"],
-  mushroom: ["filed it", "HW3.pdf is safe", "wanna see my folders?"],
+  astro: ["Canvas moved a button again", "logged into Gradescope", "so many tabs"],
+  star: ["found last year's midterm!", "office hours are 3 to 5", "these notes are AMAZING"],
+  sprout: ["midterm is tuesday", "you're weak on recursion", "noted your schedule"],
+  triangle: ["3 study sessions, planned", "step one: flashcards", "precisely on track"],
+  cloud: ["brief goes out at 7:45", "five more minutes...", "zzz... deadline tomorrow"],
+  cat: ["$6 left for snacks", "passwords locked up", "you're welcome"],
+  mushroom: ["filed your lecture slides", "HW3.pdf is safe", "one folder per class"],
 };
 const HI = ["hey!", "yo", "hi hi", "sup"];
 const OK = ["on it!", "you got it", "aye aye", "leave it to me"];
@@ -296,7 +296,7 @@ controls.enablePan = false;
 controls.enableZoom = false;
 controls.maxPolarAngle = Math.PI * 0.45;
 controls.minPolarAngle = Math.PI * 0.12;
-controls.target.set(0, 0.9, 0.6);
+controls.target.set(0, 0.6, 0.4);
 
 const key = new THREE.DirectionalLight("#ffffff", 1.5);
 key.position.set(-5, 12, 9);
@@ -312,7 +312,7 @@ floor.receiveShadow = true;
 scene.add(floor);
 
 // Bro's dais: a low gold platform at the back of the stage.
-const THRONE = { x: 0, z: -2.5, h: 0.16 };
+const THRONE = { x: 0, z: -3.2, h: 0.16 };
 const dais = new THREE.Mesh(
   new THREE.CylinderGeometry(1.45, 1.6, THRONE.h, 72),
   new THREE.MeshStandardMaterial({ color: "#E9C46A", roughness: 0.45, metalness: 0.35 }),
@@ -330,11 +330,11 @@ function fit() {
   const aspect = w / h;
   camera.aspect = aspect;
   camera.updateProjectionMatrix();
-  area.x = Math.max(3.4, Math.min(8, 3.4 * aspect));
-  area.z = aspect < 1 ? 4.2 : 3.4;
-  const halfW = area.x + 2.4;
-  const dist = Math.max(20, halfW / (Math.tan(THREE.MathUtils.degToRad(15)) * aspect) * 1.1);
-  camera.position.copy(controls.target).addScaledVector(new THREE.Vector3(0, 0.72, 1).normalize(), dist);
+  area.x = Math.max(4.6, Math.min(9, 4.8 * aspect));
+  area.z = aspect < 1 ? 5.4 : 4.4;
+  const halfW = area.x + 1.8;
+  const dist = Math.max(19, halfW / (Math.tan(THREE.MathUtils.degToRad(15)) * aspect) * 1.1);
+  camera.position.copy(controls.target).addScaledVector(new THREE.Vector3(0, 0.82, 1).normalize(), dist);
   controls.update();
 }
 new ResizeObserver(fit).observe(stage);
@@ -346,7 +346,7 @@ const STATIONS = {
 };
 const station = (slug) => ({ x: STATIONS[slug][0] * area.x, z: STATIONS[slug][1] * area.z });
 // Spots in front of the dais where the crew stands to take orders and report back.
-const SLOTS = [[-1.9, -1.3], [1.9, -1.3], [-3.4, -1.9], [3.4, -1.9], [0, -0.6]].map(([x, z]) => ({ x, z, who: null }));
+const SLOTS = [[-2.0, 0.9], [2.0, 0.9], [-3.5, 0.3], [3.5, 0.3], [-2.9, 2.1], [2.9, 2.1]].map(([x, z]) => ({ x: THRONE.x + x, z: THRONE.z + z, who: null }));
 
 // ------------------------------------------------------------------------------------------------
 // Sim-time waits, so Pause really pauses everything.
@@ -612,54 +612,55 @@ async function job(slug, o) {
 // Things you can ask. Each is what Bro would actually do, step by step.
 const SCENARIOS = [
   {
-    label: "Order my usual pizza",
-    run: async () => {
-      await broSays("On it! Let me get the crew.", "no_reply");
-      await job("sprout", { order: "what do they usually get?", work: "reading my notes...", tool: "read sites/dominos.com.md", result: "large pepperoni, extra crispy" });
-      await job("astro", { order: "build that order on dominos.com", work: "dominos.com...", tool: 'navigate("dominos.com")  click_ref("Add to order")', result: "cart's ready: $18.49" });
-      await job("cat", { order: "pay with their saved card", clip: "Special", work: "unlocking the wallet...", tool: 'unlock_wallet()  load_saved_card("Visa ending 4242")', result: "paid! order #4471", dur: 2.2 });
-      await broSays("Ordered! Your pepperoni lands in about 30 minutes.");
-    },
-  },
-  {
     label: "What's due this week?",
     run: async () => {
-      await broSays("Let me check everything.", "no_reply");
-      await job("triangle", { order: "what are they working on this term?", work: "3 classes on the list", tool: "describeGoals()", result: "CSE 301, MATH 220, HIST 110" });
+      await broSays("Let me check all your classes.", "no_reply");
       await Promise.all([
         job("astro", { order: "check Canvas for due dates", work: "canvas.school.edu...", tool: 'load_login("canvas")  navigate("canvas.school.edu")', result: "HW3 Friday, midterm Tuesday" }),
-        job("mushroom", { order: "grab the HW3 PDF for later", work: "saving HW3.pdf...", tool: 'upload_file("school/cse301/HW3.pdf")', result: "HW3.pdf is in your files" }),
+        job("mushroom", { order: "grab the HW3 PDF", work: "saving HW3.pdf...", tool: 'upload_file("CSE 301/HW3.pdf")', result: "HW3.pdf is in your CSE 301 folder" }),
       ]);
-      await broSays("CSE 301 HW3 is due Friday and your MATH midterm is Tuesday. I saved the PDF.");
+      await broSays("CSE 301 HW3 is due Friday and your MATH 220 midterm is Tuesday. The PDF's in your folder.");
     },
   },
   {
-    label: "Watch NYC flights every morning",
+    label: "Help me study for my midterm",
+    run: async () => {
+      await broSays("Let's get you ready.", "no_reply");
+      await job("sprout", { order: "what do they keep getting wrong?", work: "checking their notes...", tool: "read MEMORY.md", result: "lost points on recursion, twice" });
+      await Promise.all([
+        job("star", { order: "find past midterms with recursion", clip: "Special", work: "searching...", tool: 'search("CSE 301 past midterm recursion")', result: "found 2 past exams with answers", dur: 2.2 }),
+        job("mushroom", { order: "pull the recursion lecture slides", work: "digging through slides...", tool: 'grep("recursion", "CSE 301/")', result: "lectures 7 and 8 cover it" }),
+      ]);
+      await job("triangle", { order: "make a plan before Tuesday", work: "3 sessions, 45 min each", tool: 'add_goal("CSE 301 midterm: 3 recursion sessions")', result: "tonight, Sunday, Monday" });
+      await broSays("I made a 3-session plan on recursion with 2 past exams. First session tonight at 8?", "ask_user");
+    },
+  },
+  {
+    label: "Did my HW2 grade post?",
+    run: async () => {
+      await broSays("Checking now.", "no_reply");
+      await job("astro", { order: "check Gradescope for HW2", work: "gradescope.com...", tool: 'load_login("gradescope")  navigate("gradescope.com")', result: "92/100, lost points on Q4" });
+      await job("sprout", { order: "note what they missed", clip: "Special", work: "writing it down...", tool: "edit MEMORY.md", result: "noted: induction proofs", dur: 2.4 });
+      await broSays("92 on HW2! You lost points on Q4, induction. Want a few practice problems?", "ask_user");
+    },
+  },
+  {
+    label: "Order dinner, I'm studying late",
+    run: async () => {
+      await broSays("Brain food, coming up.", "no_reply");
+      await job("sprout", { order: "what do they usually get?", work: "reading my notes...", tool: "read sites/chipotle.com.md", result: "veggie burrito bowl, they're vegetarian" });
+      await job("astro", { order: "order it to their dorm", work: "chipotle.com...", tool: 'navigate("chipotle.com")  type_text("Warren Hall, room 214")', result: "cart's ready: $14.20" });
+      await job("cat", { order: "pay if it fits the budget", clip: "Special", work: "checking the budget...", tool: 'load_saved_card("Visa ending 4242")', result: "paid, $5.80 left this week", dur: 2.2 });
+      await broSays("Burrito bowl's on the way to Warren Hall, about 25 minutes. You've got $5.80 left in this week's food budget.");
+    },
+  },
+  {
+    label: "Brief me every morning",
     run: async () => {
       await broSays("Sure thing.", "no_reply");
-      await job("star", { order: "cheapest flights to NYC?", clip: "Special", work: "searching flights...", tool: 'search("SFO to NYC flights October")', result: "$182 on JetBlue, Oct 12", dur: 2.2 });
-      await job("cloud", { order: "check this every morning", clip: "Special", work: "alarm set for 8:00...", tool: 'set_heartbeat("every day 8:00", "NYC fares")', result: "I'll wake up at 8 every day", dur: 2.7 });
-      await broSays("Cheapest is $182 right now. I'll check every morning at 8 and tell you if it drops.");
-    },
-  },
-  {
-    label: "Remember I'm vegetarian",
-    run: async () => {
-      await broSays("Noted!", "no_reply");
-      await job("sprout", { order: "remember: they're vegetarian", clip: "Special", work: "writing it down...", tool: "edit MEMORY.md", result: "saved for good", dur: 2.4 });
-      await broSays("Got it. No more pepperoni suggestions from me.");
-    },
-  },
-  {
-    label: "Find a desk lamp under $30",
-    run: async () => {
-      await broSays("Looking now.", "no_reply");
-      await Promise.all([
-        job("star", { order: "desk lamps under $30?", clip: "Special", work: "searching...", tool: 'search("best desk lamp under $30")', result: "3 good ones, best is $24", dur: 2.2 }),
-        job("astro", { order: "check reviews on the top pick", work: "amazon.com...", tool: 'navigate("amazon.com/...")  snapshot()', result: "4.6 stars, ships Thursday" }),
-      ]);
-      await job("cat", { order: "have the card ready, but wait for a yes", work: "card ready, waiting", tool: "unlock_wallet()", result: "standing by", dur: 2 });
-      await broSays("Found a $24 lamp with 4.6 stars. Want me to buy it?", "ask_user");
+      await job("sprout", { order: "what's on their schedule?", work: "reading my notes...", tool: "read MEMORY.md", result: "3 classes, earliest at 9:30" });
+      await job("cloud", { order: "wake up before class every weekday", clip: "Special", work: "alarm set for 7:45...", tool: 'set_heartbeat("weekdays 7:45", "morning brief")', result: "I'll brief them at 7:45", dur: 2.7 });
+      await broSays("Every weekday at 7:45 you'll get your classes, what's due, and anything new on Canvas.");
     },
   },
 ];
@@ -668,10 +669,12 @@ const SCENARIOS = [
 function routeTyped(text) {
   const t = text.toLowerCase();
   const find = (re) => SCENARIOS.find((s) => re.test(s.label.toLowerCase()));
-  if (/pizza|order|food|hungry|domino/.test(t)) return find(/pizza/);
-  if (/due|homework|hw|class|exam|midterm|canvas|school/.test(t)) return find(/due/);
-  if (/every|remind|daily|morning|watch|track|alert/.test(t)) return find(/flights/);
-  if (/remember|i'm |i am |i like|i prefer|allergic/.test(t)) {
+  if (/grade|score|gradescope|posted/.test(t)) return find(/grade/);
+  if (/study|exam|midterm|final|quiz|test|practice|review/.test(t)) return find(/study/);
+  if (/due|homework|hw|deadline|assignment|canvas/.test(t)) return find(/due/);
+  if (/food|dinner|lunch|order|hungry|eat|pizza|chipotle/.test(t)) return find(/dinner/);
+  if (/every|remind|daily|morning|brief|schedule|alarm/.test(t)) return find(/morning/);
+  if (/remember|i'm |i am |i like|i prefer|allergic|my major/.test(t)) {
     return {
       label: text,
       run: async () => {
@@ -817,7 +820,7 @@ function separate() {
   for (const a of agents) {
     if (a.slug === "bro") continue;
     a.pos.x = THREE.MathUtils.clamp(a.pos.x, -area.x - 1, area.x + 1);
-    a.pos.z = THREE.MathUtils.clamp(a.pos.z, -2.2, area.z + 1);
+    a.pos.z = THREE.MathUtils.clamp(a.pos.z, THRONE.z + 0.4, area.z + 1);
     const t = Math.hypot(a.pos.x - THRONE.x, a.pos.z - THRONE.z);
     const r = 1.6 + a.radius * 0.6;
     if (t < r) {
@@ -944,6 +947,7 @@ async function load() {
   logSys("Bro is listening. Pick something to ask him, or just watch.");
   // Dev only: ?sim=20 fast-forwards 20 seconds (for screenshots).
   const q = new URLSearchParams(location.search);
+  fit();
   for (let i = 0; i < Number(q.get("sim") || 0) * 30; i++) { step(1 / 30); await Promise.resolve(); }
 }
 window.broverse = { agents, step: (dt) => step(dt), runScenario: (i) => runScenario(SCENARIOS[i]) };   // console/debug handle

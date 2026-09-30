@@ -1293,3 +1293,91 @@ html, body {
 }
 .goal-remove:active { background: var(--bubble-in); color: var(--text-dim); }
 
+/* ---- Daily budget card (top of the Threads tab) ---- */
+.budget-card {
+  padding: 12px 18px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.budget-top { display: flex; align-items: baseline; gap: 8px; }
+.budget-label { font-size: 13px; font-weight: 600; flex: 1; }
+.budget-amount { font-size: 13px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.budget-edit-btn {
+  border: none;
+  background: none;
+  color: var(--purple);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 0 4px 6px;
+  cursor: pointer;
+}
+.budget-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bubble-in);
+  margin-top: 8px;
+  overflow: hidden;
+}
+.budget-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--purple);
+  transition: width .25s ease;
+}
+.budget-card.low .budget-fill { background: #e8912d; }
+.budget-card.over .budget-fill { background: #e0453f; }
+.budget-note { font-size: 12px; color: var(--text-dim); margin-top: 6px; }
+.budget-card.over .budget-note { color: #c0312b; }
+.budget-form { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+.budget-dollar, .budget-per { font-size: 15px; color: var(--text-dim); }
+.budget-input {
+  width: 90px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 15px;
+  font-family: inherit;
+  color: var(--text);
+}
+.budget-input:focus { outline: none; border-color: var(--purple); }
+.budget-save-btn {
+  margin-left: auto;
+  border: none;
+  border-radius: 999px;
+  background: var(--purple);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+  cursor: pointer;
+}
+
+/* ---- Budget pill (chat header) ---- */
+.budget-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  border: none;
+  background: var(--purple-pale);
+  border-radius: 12px;
+  padding: 5px 9px 6px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.budget-pill:active { background: #e2dbff; }
+.budget-pill-text {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--purple);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.budget-pill-bar { height: 4px; border-radius: 999px; background: #d9d0ff; overflow: hidden; }
+.budget-pill-fill { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--purple); transition: width .25s ease; }
+.budget-pill.low .budget-pill-fill { background: #e8912d; }
+.budget-pill.over { background: #ffe3e3; }
+.budget-pill.over .budget-pill-text { color: #c0312b; }
+.budget-pill.over .budget-pill-bar { background: #ffc9c7; }
+.budget-pill.over .budget-pill-fill { background: #e0453f; }

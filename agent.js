@@ -9,6 +9,7 @@ import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
 import { loadHistory, saveHistory, deleteHistory, listAllUserIds } from "./conversationHistoryStore.js";
 import { getUserTimezone } from "./userSettings.js";
+import { recordSpend, isOverBudget, claimOverHandling, budgetNoticePending, markBudgetNoticeGiven } from "./budget.js";
 import {
   readGlobalMemory,
   readSiteMemory,
@@ -721,7 +722,14 @@ function estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, prici
   );
 }
 
-async function callLlm({ model, messages, tools, toolChoice, signal, logger, label }) {
+// `userId` attributes the call's estimated cost to that person's daily budget (budget.js). Once
+// they're over it, calls refuse to go out at all — except the main agent's, which gates itself per
+// turn (see mainAgentTurn) so a turn already underway always finishes.
+async function callLlm({ model, messages, tools, toolChoice, signal, logger, label, userId, allowOverBudget = false }) {
+  if (userId && !allowOverBudget && isOverBudget(userId)) {
+    if (claimOverHandling(userId)) onBudgetOver(userId);
+    throw new Error("Daily budget is used up for today.");
+  }
   const startedAt = Date.now();
   const res = await llm.chat.completions.create(
     { model, messages, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) },
@@ -737,6 +745,7 @@ async function callLlm({ model, messages, tools, toolChoice, signal, logger, lab
     completionTokens,
     costUsd: costUsd == null ? null : Number(costUsd.toFixed(6)),
   });
+  if (userId && costUsd != null && recordSpend(userId, costUsd)) onBudgetOver(userId);
   return res;
 }
 
@@ -1521,6 +1530,31 @@ export function notifyGoalAdded(userId, goal) {
   });
 }
 
+// For a cap just lowered below today's spend (server.js /budget/set) — handles it now rather than
+// on the next LLM call.
+export function checkBudgetNow(userId) {
+  if (claimOverHandling(userId)) onBudgetOver(userId);
+}
+
+// The call that first pushes today's spend past their daily budget lands here (once per day — see
+// budget.js's recordSpend). Every thread is stopped outright, and the main agent gets one turn to
+// tell them, surfaced the normal way (once they're idle); every turn after that is gated off in
+// mainAgentTurn until the budget reopens at their midnight or they raise it.
+function onBudgetOver(userId) {
+  const runningIds = [...(runningTasks.get(userId)?.keys() ?? [])];
+  for (const taskId of runningIds) killThread(userId, taskId);
+  log("budget_over", { userId, killedThreads: runningIds.length });
+  enqueueVoiceItem(userId, {
+    taskId: null,
+    kind: "fyi",
+    budgetNotice: true,
+    text: "Today's spending budget (the daily cap they set in the app) just ran out." +
+      (runningIds.length ? ` Every thread you had running (${runningIds.length}) has been stopped.` : ""),
+    needsResolution: false,
+    resolve: () => {},
+  });
+}
+
 // One-time backfill at process start, not per-turn: ensurePulseSeeded also runs lazily inside
 // mainAgentTurn's context build (covers anyone who texts in), but someone already onboarded who
 // never opens the app again would otherwise never get a pulse at all — nothing would ever call
@@ -1902,11 +1936,30 @@ const MAIN_AGENT_TOOLS = [
 // `_selfCheck`: internal only, never passed by a real caller — set exclusively by
 // checkMissedToolCall's own call to itself (see its comment, just below this function) so that a
 // self-check turn can never chain into re-checking itself.
+const BUDGET_OVER_REPLY =
+  "i'm tapped out for today, hit the daily budget. i'll be back tomorrow, or you can bump it up in the Threads tab";
+
 export async function mainAgentTurn(userId, history, message, directednessCheckNeeded = false, signal, _selfCheck = false, incomingMessageId = null, imageDataUrl = null, mode = "text") {
   const isVoice = mode === "voice";
   // Resolved once per turn, not per formatNow call — see getUserTimezone's/formatNow's own
   // comments. undefined (not set yet) falls back to the server's own local time everywhere below.
   const tz = getUserTimezone(userId) ?? undefined;
+  // Daily budget (budget.js). Over it, the model gets exactly one more turn — this one, if the
+  // notice hasn't gone out yet — to tell them; after that no LLM call happens at all until it
+  // reopens: a message gets a fixed reply, a proactive wake-up stays silent.
+  let budgetNoticeTurn = false;
+  if (isOverBudget(userId)) {
+    if (claimOverHandling(userId)) onBudgetOver(userId);
+    if (!budgetNoticePending(userId)) {
+      return { reply: message ? BUDGET_OVER_REPLY : "", taskIds: [], openItemPending: false };
+    }
+    markBudgetNoticeGiven(userId);
+    budgetNoticeTurn = true;
+  } else {
+    // A notice that never got voiced before the budget reopened is stale now.
+    const queued = pendingItems.get(userId);
+    if (queued) for (let i = queued.length - 1; i >= 0; i--) if (queued[i].budgetNotice) queued.splice(i, 1);
+  }
   // Every pending item is shown in full, every turn — see the header comment above pendingItems.
   // No promotion step, no single-slot gate: what changes between a reactive and a proactive call is
   // just the framing describePendingItems gives them, not which ones the model gets to see.
@@ -2007,6 +2060,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // either way) but leaves the system message — and every already-sent history turn ahead of this
   // one — a stable, cacheable prefix.
   const turnContextLines = [
+    ...(budgetNoticeTurn
+      ? ["Their daily budget for you is used up. Every thread has been stopped, and after this reply you can't " +
+         "think, act, or talk again until it reopens at their midnight — or sooner if they raise it in the " +
+         "Threads tab of the app. This reply is your one chance to let them know, and anything left unfinished " +
+         "stays unfinished until then."]
+      : []),
     `Right now it's ${formatNow(undefined, tz)} — computed fresh for this exact turn, reactive or proactive, so ` +
       "it's never stale. You know how long it's actually been since anything (a message, a check-in, the " +
       "last time a thread reported back), not just the order things happened in — use that: a 2am " +
@@ -2260,7 +2319,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     // always have. This is the same fix, applied here too — callLlm (see its own comment) logs the
     // real timing; it no longer also imposes a timeout on top.
     const llmCallStartedAt = Date.now();
-    const res = await callLlm({ model: provider.model, messages, tools: MAIN_AGENT_TOOLS, signal, logger: log, label: "main_agent_llm_call" });
+    const res = await callLlm({ model: provider.model, messages, tools: MAIN_AGENT_TOOLS, signal, logger: log, label: "main_agent_llm_call", userId, allowOverBudget: true });
     const llmCallMs = Date.now() - llmCallStartedAt;
     const msg = res.choices[0].message;
     messages.push(msg);
@@ -2319,6 +2378,8 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         // below). The one legitimate way for a turn to produce genuine silence.
         noReplyRequested = true;
         result = { status: "ok" };
+      } else if (isOverBudget(userId)) {
+        result = { status: "budget_over", reason: "Today's budget is used up — no new threads until it reopens." };
       } else if (process.env.DISABLE_THREADS === "1") {
         // run_thread, but real browser sessions (Browser Use Cloud minutes, a boat.dev sandbox
         // resume) are switched off for this run — e.g. testing voice/STT/TTS locally without
@@ -2636,6 +2697,7 @@ async function runUpdaterAgent(userId, { transcript, url }) {
       tools: UPDATER_TOOLS,
       logger: log,
       label: "updater_llm_call",
+      userId,
     });
     const msg = res.choices[0].message;
     messages.push(msg);
@@ -3602,6 +3664,7 @@ async function compactThreadHistory(userId, taskId, messages) {
   const existingNote = readThreadNote(userId, taskId);
   try {
     const res = await callLlm({
+      userId,
       model: provider.model,
       messages: [
         {
@@ -3787,6 +3850,7 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         tools: grepAvailable ? tools : toolsWithoutGrep,
         logger: (tag, data) => taskLog(taskId, tag, data),
         label: "task_llm_call",
+        userId,
       });
       const llmCallMs = Date.now() - llmCallStartedAt;
       benchRecordLlm(llmCallMs);

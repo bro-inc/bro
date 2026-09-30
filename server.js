@@ -38,12 +38,13 @@ import { appendFile, readFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { setSocket, sendToUser } from "./bridge.js";
-import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks, listThreads, notifyGoalAdded } from "./agent.js";
+import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDnd, setClientIdle, markUserActivity, killThread, clearMainAgentHistory, pendingItems, runningTasks, resumeInterruptedTasks, listThreads, checkBudgetNow, notifyGoalAdded } from "./agent.js";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
 import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay } from "./files.js";
 import { listGoals, addGoal, removeGoal } from "./memory.js";
+import { getBudget, setDailyLimit } from "./budget.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { setUserTimezone } from "./userSettings.js";
 import tzlookup from "tz-lookup";
@@ -324,6 +325,45 @@ httpServer.on("request", (req, res) => {
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ threads: listThreads(userId) }));
+      })
+      .catch(() => {
+        res.writeHead(400);
+        res.end();
+      });
+    return;
+  }
+
+  // Daily budget (budget.js) — today's estimated LLM spend against the person's own cap, shown as a
+  // bar on the Threads tab. /budget/set changes the cap; raising it past today's spend reopens today.
+  if ((pathname === "/budget/get" || pathname === "/budget/set") && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if ((pathname === "/budget/get" || pathname === "/budget/set") && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req)
+      .then(({ token, limitUsd }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (pathname === "/budget/set") {
+          const n = Number(limitUsd);
+          if (!Number.isFinite(n) || n < 0) {
+            res.writeHead(400);
+            res.end();
+            return;
+          }
+          setDailyLimit(userId, n);
+          checkBudgetNow(userId);
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(getBudget(userId)));
       })
       .catch(() => {
         res.writeHead(400);

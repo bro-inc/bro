@@ -69,6 +69,16 @@ const walletSheetBody = document.getElementById("sheetBody");
 const threadsScreen = document.getElementById("threadsScreen");
 const threadsRefreshBtn = document.getElementById("threadsRefreshBtn");
 const threadsList = document.getElementById("threadsList");
+const budgetCard = document.getElementById("budgetCard");
+const budgetAmount = document.getElementById("budgetAmount");
+const budgetFill = document.getElementById("budgetFill");
+const budgetNote = document.getElementById("budgetNote");
+const budgetEditBtn = document.getElementById("budgetEditBtn");
+const budgetForm = document.getElementById("budgetForm");
+const budgetInput = document.getElementById("budgetInput");
+const budgetPill = document.getElementById("budgetPill");
+const budgetPillText = document.getElementById("budgetPillText");
+const budgetPillFill = document.getElementById("budgetPillFill");
 const bottomTabs = document.getElementById("bottomTabs");
 const tabChatBtn = document.getElementById("tabChatBtn");
 const tabThreadsBtn = document.getElementById("tabThreadsBtn");
@@ -149,6 +159,7 @@ function enterApp(token) {
   replayChatLog();
   connectBridge();
   syncTimezone();
+  budgetRequest("get");
 }
 
 // Best-effort, fire-and-forget — permission denied, no native Geolocation plugin (plain web), or
@@ -291,7 +302,70 @@ function renderThreads(threads) {
   }
 }
 
+// Daily budget card (server.js /budget/*) — today's estimated spend vs. the cap, as a bar that
+// goes orange past 80% and red once it's used up (threads stopped, Bro quiet until tomorrow).
+const money = (n) => `$${n < 1 && n > 0 ? n.toFixed(3).replace(/0$/, "") : n.toFixed(2)}`;
+function renderBudget(b) {
+  const frac = b.limitUsd > 0 ? Math.min(1, b.spentUsd / b.limitUsd) : 1;
+  budgetAmount.textContent = `${money(b.spentUsd)} of ${money(b.limitUsd)}`;
+  budgetFill.style.width = `${frac * 100}%`;
+  budgetCard.classList.toggle("over", b.over);
+  budgetCard.classList.toggle("low", !b.over && frac >= 0.8);
+  budgetNote.textContent = b.over
+    ? "Used up — threads stopped. Reopens tomorrow, or raise it."
+    : `${money(Math.max(0, b.limitUsd - b.spentUsd))} left today`;
+  budgetInput.value = b.limitUsd;
+  budgetPillText.textContent = `${money(b.spentUsd)} / ${money(b.limitUsd)}`;
+  budgetPillFill.style.width = `${frac * 100}%`;
+  budgetPill.classList.toggle("over", b.over);
+  budgetPill.classList.toggle("low", !b.over && frac >= 0.8);
+}
+
+async function budgetRequest(action, body = {}) {
+  try {
+    const res = await fetch(`${API_BASE}/budget/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, ...body }),
+    });
+    if (!res.ok) throw new Error(`budget/${action} failed (${res.status})`);
+    renderBudget(await res.json());
+    return true;
+  } catch (e) {
+    console.error("[budget]", e);
+    budgetNote.textContent = "Couldn't load the budget — check your connection.";
+    return false;
+  }
+}
+
+// Header pill → the Threads tab with the cap editor already open.
+budgetPill.addEventListener("click", () => {
+  applyTab("threads");
+  budgetForm.classList.remove("hidden");
+  budgetEditBtn.textContent = "Cancel";
+});
+// Spend moves on every model call, including threads working in the background — a light poll
+// keeps the header pill honest without the server pushing anything.
+setInterval(() => { if (currentSessionToken && !document.hidden) budgetRequest("get"); }, 30_000);
+
+budgetEditBtn.addEventListener("click", () => {
+  const opening = budgetForm.classList.contains("hidden");
+  budgetForm.classList.toggle("hidden", !opening);
+  budgetEditBtn.textContent = opening ? "Cancel" : "Edit";
+  if (opening) budgetInput.focus();
+});
+budgetForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const limitUsd = Number(budgetInput.value);
+  if (!Number.isFinite(limitUsd) || limitUsd < 0) return;
+  if (await budgetRequest("set", { limitUsd })) {
+    budgetForm.classList.add("hidden");
+    budgetEditBtn.textContent = "Edit";
+  }
+});
+
 async function refreshThreads() {
+  budgetRequest("get");
   threadsList.innerHTML = `<div class="threads-empty">Loading...</div>`;
   try {
     const res = await fetch(`${API_BASE}/threads/list`, {
@@ -1048,6 +1122,7 @@ async function handleBridgeMessage(msg) {
     // matched nothing, so it just vanished client-side with no error anywhere.
     if (msg.id && msg.id === voicePendingId) { voicePendingId = null; await handleVoiceReply(msg); return; }
     await revealReply(msg.reply, msg.shots);
+    budgetRequest("get");
     return;
   }
   if (msg.type === "main_reply_error" && msg.id) {

@@ -150,13 +150,25 @@ moment the thread ends, so this kind of working file doesn't just pile up in the
 to go before, so it landed in the workspace root and stuck around with zero future use).
 
 ## Threads tab (phone app)
-Bottom tab bar (Messages/Threads/Goals/Memory, next to the text/voice mode toggle) — read-only list of
+Bottom tab bar (Messages/Threads/Goals/Memory, next to the text/voice mode toggle) — the daily
+budget bar on top, then a read-only list of
 every thread currently alive for the signed-in account. `agent.js`'s `listThreads(userId)` backs
 `POST /threads/list` in `server.js` (same token-in-body auth as `/chat/clear`); each row shows
 `description` (`run_thread`'s own required `prompt` — always a real sentence, e.g. "helping find a
 necklace for Mom") and status (running/parked). `ui/text/app.js` fetches it on tab-open/refresh, not
 pushed live. Killing or redirecting a thread stays a chat conversation with the main agent, not
 something this tab does.
+
+## Daily budget (`budget.js`)
+A per-user daily cap on LLM spend (default `DAILY_BUDGET_USD`, $1). Every completion's estimated
+cost from `callLlm` (cached vs uncached input priced separately via `PRICING`) adds to today's
+total under `data/budget/`; "today" is the person's own calendar day (their timezone), so it
+reopens at their midnight. Crossing it (or lowering the cap below today's spend) kills every
+thread and queues a notice; the main agent gets exactly one more turn to tell them, then no LLM
+call goes out — a message gets a fixed reply, proactive wake-ups stay silent — until it reopens or
+they raise the cap. Background passes (memory updater, thread compaction) are refused too. Shown
+on the Threads tab as a progress bar with an editable cap (`POST /budget/get|set`). An estimate,
+not the provider's bill; browser-session cost isn't counted.
 
 ## Goals tab (phone app)
 Bro's avatar and a line from him up top, then the goals list — each row the goal, its details
@@ -208,7 +220,7 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 Optional: `EXA_API_KEY` (search), `LOCAL_CDP_URL` (local dev), `REMOTE_CDP_URL`+
 `REMOTE_CDP_TOKEN` (self-hosted cloud browser), `BOAT_SANDBOX_ID`+`BOAT_IDLE_STOP_MS` (idle
 stop/resume when that self-hosted browser is a boat.dev sandbox — see `boat-browser/README.md`),
-`PORT`/`UI_BRIDGE_PORT` (server port), `ALLOW_DEV_LOGIN=1`
+`PORT`/`UI_BRIDGE_PORT` (server port), `DAILY_BUDGET_USD` (default daily cap), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 
 ## Known gaps

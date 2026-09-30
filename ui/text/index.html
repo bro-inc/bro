@@ -48,6 +48,11 @@
           <div class="header-status" id="headerStatus">Online</div>
         </div>
       </div>
+      <!-- Today's budget at a glance (same numbers as the Threads tab's budget card) — tap to edit it there. -->
+      <button class="budget-pill" id="budgetPill" type="button" aria-label="Today's budget">
+        <span class="budget-pill-text" id="budgetPillText">$—</span>
+        <span class="budget-pill-bar"><span class="budget-pill-fill" id="budgetPillFill"></span></span>
+      </button>
       <!-- Wipes this account's memory/reminders/onboarding/history back to blank (server.js
            /account/reset) — for repeatedly re-testing first-contact flows without switching
            accounts. -->
@@ -159,6 +164,23 @@
         <svg viewBox="0 0 24 24" width="17" height="17"><path d="M20 11A8 8 0 1 0 18.3 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
     </header>
+    <!-- Daily budget (server.js /budget/*) — today's estimated spend against the cap; tap Edit to change the cap. -->
+    <section class="budget-card" id="budgetCard">
+      <div class="budget-top">
+        <div class="budget-label">Today's budget</div>
+        <div class="budget-amount" id="budgetAmount"></div>
+        <button class="budget-edit-btn" id="budgetEditBtn" type="button">Edit</button>
+      </div>
+      <div class="budget-bar"><div class="budget-fill" id="budgetFill"></div></div>
+      <div class="budget-note" id="budgetNote"></div>
+      <form class="budget-form hidden" id="budgetForm">
+        <label for="budgetInput" class="visually-hidden">Daily budget in dollars</label>
+        <span class="budget-dollar">$</span>
+        <input id="budgetInput" class="budget-input" type="number" inputmode="decimal" min="0" step="any" />
+        <span class="budget-per">/ day</span>
+        <button class="budget-save-btn" type="submit">Save</button>
+      </form>
+    </section>
     <main class="threads-list" id="threadsList"></main>
   </div>
 

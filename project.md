@@ -159,6 +159,12 @@ necklace for Mom") and status (running/parked). `ui/text/app.js` fetches it on t
 pushed live. Killing or redirecting a thread stays a chat conversation with the main agent, not
 something this tab does.
 
+## Chat photos
+A photo the person sends is held under `.chat-photos/<id>` in the workspace (hidden from
+`list_files` and the Memory tab) and the main agent sees `(photo id: …)` on that message. It
+becomes a real workspace file only when Bro saves it with `save_photo`, under a name he picks —
+after that any thread can attach or send it with `upload_file`.
+
 ## Daily budget (`budget.js`)
 A per-user daily cap on LLM spend (default `DAILY_BUDGET_USD`, $1). Every completion's estimated
 cost from `callLlm` (cached vs uncached input priced separately via `PRICING`) adds to today's

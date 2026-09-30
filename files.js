@@ -158,6 +158,42 @@ export function registerFile(userId, name, { sourceUrl, mime } = {}) {
   return { name: n, ...manifest[n] };
 }
 
+// Photos the person sends in chat. Each is held under `.chat-photos/<id>.<ext>` (hidden — not in
+// list_files) the moment it arrives; it only becomes a real workspace file, one upload_file can
+// attach, when the main agent saves it under a name of its own choosing (savePhotoAs, its
+// save_photo tool). The chat's own copy (media.js) is just a short-lived display cache.
+const PHOTO_EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/heic": "heic" };
+
+function chatPhotoDir(userId) {
+  const dir = path.join(workspaceDir(userId), ".chat-photos");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// Returns the held photo's id, or null if `dataUrl` isn't a base64 data URI.
+export function stashChatPhoto(userId, dataUrl) {
+  const m = /^data:([\w/+.-]+);base64,(.+)$/s.exec(String(dataUrl || ""));
+  if (!m) return null;
+  const id = Math.random().toString(36).slice(2, 8);
+  fs.writeFileSync(path.join(chatPhotoDir(userId), `${id}.${PHOTO_EXT[m[1]] || "jpg"}`), Buffer.from(m[2], "base64"));
+  return id;
+}
+
+// Copies a held photo into the workspace as `name` (the photo's own extension added if `name` has
+// none). Throws an agent-readable error for an unknown id or a name that's already taken.
+export function savePhotoAs(userId, id, name) {
+  const held = fs.readdirSync(chatPhotoDir(userId)).find((f) => f.startsWith(`${id}.`));
+  if (!held) throw new Error(`No photo with id "${id}".`);
+  const ext = path.extname(held);
+  let n = assertPlainName(name);
+  if (!path.extname(n)) n += ext;
+  const dest = path.join(workspaceDir(userId), n);
+  if (fs.existsSync(dest)) throw new Error(`A file named "${n}" already exists — pick another name.`);
+  fs.copyFileSync(path.join(chatPhotoDir(userId), held), dest);
+  registerFile(userId, n);
+  return n;
+}
+
 export function deleteFile(userId, name) {
   const n = assertPlainName(name);
   fs.rmSync(path.join(workspaceDir(userId), n), { recursive: true, force: true });
@@ -193,7 +229,7 @@ export function listWorkspaceFilesRecursive(userId) {
       return;
     }
     for (const entry of entries) {
-      if (entry.name === ".tmp" || entry.name === "_manifest.json" || entry.name === "onboarding.json") continue;
+      if (entry.name === ".tmp" || entry.name === ".chat-photos" || entry.name === "_manifest.json" || entry.name === "onboarding.json") continue;
       if (entry.isDirectory() && WORKSPACE_JUNK_DIRS.has(entry.name)) continue;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) walk(path.join(dir, entry.name), relPath);

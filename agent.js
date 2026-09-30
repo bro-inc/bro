@@ -3,7 +3,7 @@ import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
 import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget } from "./tools.js";
 import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threadStateStore.js";
-import { listFiles, readThreadNote, writeThreadNote, deleteThreadNote, threadScratchDir, deleteThreadScratch } from "./files.js";
+import { listFiles, stashChatPhoto, savePhotoAs, readThreadNote, writeThreadNote, deleteThreadNote, threadScratchDir, deleteThreadScratch } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
 import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
@@ -1813,6 +1813,24 @@ const MAIN_AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "save_photo",
+      description:
+        "Save a photo they sent you in chat onto your computer (the file workspace) under a name you choose. " +
+        "Once saved it's an ordinary file there — any thread sees it in list_files and can attach or send it with " +
+        "upload_file by that name.",
+      parameters: {
+        type: "object",
+        properties: {
+          photo_id: { type: "string", description: "The photo's id, shown as (photo id: …) on the message it came with." },
+          name: { type: "string", description: "File name, no folders (e.g. \"moms-necklace.jpg\"). The photo's own extension is added if you leave it off." },
+        },
+        required: ["photo_id", "name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "add_goal",
       description:
         "Add a goal to their goals list — the same list they see and edit in the app's Goals tab. It shows up " +
@@ -1986,7 +2004,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
       "Tools: run_thread creates a thread — its own description covers the different shapes a thread can take (working alongside them live, quietly gathering context, or staying alive to mind something ongoing); which one it becomes is just how you brief it, no flag. kill_thread ends a thread, so that browser is shut down, and you can never get back into it. "  +
       "unlock_wallet releases a login/payment request to the phone if that's pending and you want to bring it up; flag_question is a genuine question of " +
       "YOUR OWN; react_to_message drops a tapback emoji straight on whatever they just sent, same as tapping-and-holding a text; " +
-      "set_persona lets you rewrite who you are, whenever you want, your own call. add_goal/update_goal/remove_goal edit their goals list. set_heartbeat/update_heartbeat/delete_heartbeat " +
+      "set_persona lets you rewrite who you are, whenever you want, your own call. add_goal/update_goal/remove_goal edit their goals list. A photo they send you only lives in this chat until you save_photo it — then it's a file on your computer that any thread can attach or send for them. set_heartbeat/update_heartbeat/delete_heartbeat " +
       "let you schedule your own future wake-ups — set one whenever you decide something's worth checking in on later, no one " +
       "has to ask. A tool call is silent — content in the SAME response as a tool call is never sent, it's " +
       "discarded. Call a tool bare; your actual text goes in the NEXT response, the one with no tool " +
@@ -2294,10 +2312,18 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // multimodal — [{type:"text"},{type:"image_url"}]), not just a "(sent a photo)" text stand-in —
   // the model actually sees it. `imageDataUrl` is a data: URI (base64), not a server URL, so this
   // works regardless of whether the model provider can reach back into our network.
+  // Held under a short id (files.js's stashChatPhoto) — it only becomes a file on your computer if
+  // you save it (save_photo). The id rides along in this turn's text so it stays in history for
+  // whenever they ask later.
+  let photoId = null;
+  if (imageDataUrl) {
+    try { photoId = stashChatPhoto(userId, imageDataUrl); } catch (e) { log("chat_photo_stash_error", { userId, error: String(e?.message ?? e) }); }
+  }
+  const photoNote = photoId ? `\n(photo id: ${photoId})` : "";
   messages.push({
     role: "user",
     content: imageDataUrl
-      ? [{ type: "text", text: turnText }, { type: "image_url", image_url: { url: imageDataUrl } }]
+      ? [{ type: "text", text: turnText + photoNote }, { type: "image_url", image_url: { url: imageDataUrl } }]
       : turnText,
   });
 
@@ -2355,6 +2381,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
         }
       } else if (call.function.name === "set_persona") {
         result = { status: "ok", persona: writePersona(userId, args.persona ?? "") };
+      } else if (call.function.name === "save_photo") {
+        try {
+          result = { status: "ok", name: savePhotoAs(userId, args.photo_id, args.name ?? "") };
+        } catch (e) {
+          result = { status: "error", reason: String(e?.message ?? e) };
+        }
       } else if (call.function.name === "add_goal") {
         const goal = addGoal(userId, { text: args.goal, details: args.details, by: "bro" });
         result = goal ? { status: "ok", goal } : { status: "error", reason: "Goal text was empty." };

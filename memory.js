@@ -21,7 +21,7 @@ import { workspaceDir } from "./files.js";
 // is injected every main-agent turn and a site file on every navigate to that site, so both have
 // to stay small.
 export const GLOBAL_MEMORY_SOFT_CAP = 12_000; // chars
-export const SITE_MEMORY_SOFT_CAP = 6_000;
+export const SITE_MEMORY_SOFT_CAP = 3_000; // read into a thread on every visit — compact on purpose
 export const PERSONA_SOFT_CAP = 2_000;
 
 // Created on first touch (any read below hits this).

@@ -100,6 +100,15 @@ folds into the same pending run. It fires from three places:
   that's tied to a URL only a thread ever sees. The same pass can incidentally touch `MEMORY.md`
   from a thread's transcript too if something's obvious, but that's not why these calls exist.
 
+A site file is two things: what's true about the person there, and how to get through the site —
+direct URLs, what blocked a thread and what got past it, dead ends. The second comes from the
+**site trail**: every browser step a thread takes (args, errors, where it landed — typed text
+redacted) is logged under the domain it happened on (`peekUrl`, never opens a browser), and on park/
+end each site with 3+ steps goes to the updater as its own trail, alongside the thread's brief —
+every site the thread touched, not just the last. Site files are capped small
+(`SITE_MEMORY_SOFT_CAP`, 3k chars) since they're read on every visit. A site's notes reach a
+thread on the first step it lands there, whether by `navigate` or by following a link.
+
 `run_thread`'s `gathering_context: true` swaps a thread's framing from "do something WITH the
 person, check in early" to "go look first, only say something once it's genuinely worth telling" —
 for a thread quietly researching rather than working alongside them live.

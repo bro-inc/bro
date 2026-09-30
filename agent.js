@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { randomUUID, randomInt } from "node:crypto";
 import readline from "node:readline";
-import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget } from "./tools.js";
+import { takeSnapshot, runGrep, execJs, navigateTo, diffSnapshots, closePage, typeSecret, typeText, currentUrl, fileUpload, runShell, drainRecentDownloads, syncCloudDownloads, clickRef, hasLiveBrowser, markTaskKilled, resolveScreenshot, getTaskTargetId, presetResumeTarget, peekUrl } from "./tools.js";
 import { saveThreadState, deleteThreadState, loadAllThreadStates } from "./threadStateStore.js";
 import { listFiles, stashChatPhoto, savePhotoAs, readThreadNote, writeThreadNote, deleteThreadNote, threadScratchDir, deleteThreadScratch } from "./files.js";
 import { resolveShots, shotHandlesIn } from "./media.js";
@@ -13,6 +13,7 @@ import { recordSpend, isOverBudget, claimOverHandling, budgetNoticePending, mark
 import {
   readGlobalMemory,
   readSiteMemory,
+  siteMemoryForUrl,
   ensureMemoryDir,
   normalizeDomain,
   GLOBAL_MEMORY_SOFT_CAP,
@@ -2640,11 +2641,18 @@ const UPDATE_PENDING_CAP = 8000;      // chars of accumulated transcript to carr
 const UPDATER_MAX_TURNS = 6;
 
 function queueUpdate(userId, ctx) {
-  if (!userId || !ctx?.transcript || ctx.transcript.trim().length < 40) return;
+  const hasSites = ctx?.sites && Object.keys(ctx.sites).length;
+  if (!userId || (!hasSites && (!ctx?.transcript || ctx.transcript.trim().length < 40))) return;
   const prev = updatePending.get(userId);
+  // Site trails merge per domain (two threads on the same site both count); briefs just collect.
+  const sites = { ...(prev?.sites ?? {}) };
+  for (const [d, trail] of Object.entries(ctx.sites ?? {})) {
+    sites[d] = sites[d] ? `${sites[d]}\n--- (another thread) ---\n${trail}`.slice(-UPDATE_PENDING_CAP) : trail;
+  }
+  const briefs = [...(prev?.briefs ?? []), ...(ctx.brief && hasSites ? [ctx.brief] : [])];
   const merged = prev
-    ? { url: ctx.url || prev.url, transcript: `${prev.transcript}\n---\n${ctx.transcript}`.slice(-UPDATE_PENDING_CAP) }
-    : { url: ctx.url || null, transcript: ctx.transcript };
+    ? { url: ctx.url || prev.url, transcript: [prev.transcript, ctx.transcript].filter(Boolean).join("\n---\n").slice(-UPDATE_PENDING_CAP), sites, briefs }
+    : { url: ctx.url || null, transcript: ctx.transcript || "", sites, briefs };
   updatePending.set(userId, merged);
   if (!updateInFlight.has(userId)) {
     runUpdateLoop(userId).catch((e) => log("update_loop_error", { userId, error: String(e?.stack ?? e) }));
@@ -2692,17 +2700,26 @@ const UPDATER_TOOLS = [
 // The updater subagent: a tiny shell-only loop that edits the markdown files based on the
 // exchange. Runs inside runUpdateLoop, so it holds the per-user lock the whole time — no other
 // update for this user can interleave with its shell calls.
-async function runUpdaterAgent(userId, { transcript, url }) {
+async function runUpdaterAgent(userId, { transcript, url, sites = {}, briefs = [] }) {
   ensureMemoryDir(userId); // so a first-ever run's `sed -i` / `>>` finds .memory/, .memory/sites/, and GOALS.md
-  const domain = url ? normalizeDomain(url) : "";
+  const domains = [...new Set([url ? normalizeDomain(url) : "", ...Object.keys(sites)].filter(Boolean))];
   const sys =
-    "You keep two things for a voice personal assistant, both read fresh before every conversation:\n" +
+    "You keep a few files for a voice personal assistant, all read fresh before every conversation:\n" +
     "  .memory/MEMORY.md            global — the person's preferences, who people in their life are, recurring habits\n" +
-    (domain ? `  .memory/sites/${domain}.md    notes for the site this run was on (${domain})\n` : "") +
+    domains.map((d) => `  .memory/sites/${d}.md    notes for ${d}\n`).join("") +
     "  .memory/GOALS.md             the standing goal — what actually matters to this person, what the assistant is working toward for them\n" +
-    "\nFrom the recent exchange below, update MEMORY.md/the site file with anything DURABLE worth having next " +
+    "\nFrom the recent exchange below, update MEMORY.md/the site files with anything DURABLE worth having next " +
     "time: stated preferences, who a person is, an order / booking / application and its concrete details, " +
     "which login or file is used on a site, a recurring habit. That bar is low — routine facts belong here.\n\n" +
+    "A site file is handed to every thread the moment it lands on that site, on every visit — it exists to get " +
+    "the next visit through faster, and every line in it is paid for on each of those visits. Besides what's " +
+    "true about the person there, it's where how to actually get through the site lives: the direct URL that " +
+    "skips straight to the right page, what blocked or slowed a thread down and what finally got past it, dead " +
+    "ends not worth trying again. The SITE TRAIL for a site (when there is one) is the raw step log of this " +
+    "visit, errors included — read it for where the thread lost time and what broke the logjam, not to retell " +
+    "what it did. Anything that worked on the first try or that any browser agent would do anyway isn't worth " +
+    "a line; a trick that turned a string of failed steps into one is. When a trail shows an old note is wrong " +
+    "or out of date, fix or delete it.\n\n" +
     "GOALS.md is different, and the bar is much higher: only touch it if the exchange reveals something that " +
     "actually changes what matters to this person or how the assistant should be proactive for them going " +
     "forward — not a fact about them, a shift in the mission itself. Most exchanges won't warrant touching it " +
@@ -2710,15 +2727,24 @@ async function runUpdaterAgent(userId, { transcript, url }) {
     "Work like you'd edit a code file: FIRST cat / grep -n / sed -n to see what each file already says and where " +
     "a change belongs, THEN make a small targeted edit — sed -i to fix or replace a line, `>>` to add one in the " +
     "right place, a here-doc rewrite only for a real reshuffle. Consolidate and infer; merge duplicates; correct " +
-    "or delete lines that are now wrong. MEMORY.md/site files are a living summary, not a log — keep MEMORY.md " +
-    `well under ${GLOBAL_MEMORY_SOFT_CAP} characters and a site file under ${SITE_MEMORY_SOFT_CAP}. GOALS.md can ` +
+    "or delete lines that are now wrong. These files are a living summary, not a log — keep MEMORY.md " +
+    `well under ${GLOBAL_MEMORY_SOFT_CAP} characters and a site file under ${SITE_MEMORY_SOFT_CAP}, terse bullets. GOALS.md can ` +
     "run longer (real structure, not just a vibe) but stay well under a few thousand characters. Plain markdown.\n\n" +
-    "Never write card numbers, CVVs, passwords, or one-time codes. If nothing in the exchange is worth saving, " +
-    "make no changes at all. When the file(s) are right, stop — reply with no tool call and no text.";
+    "Never write card numbers, CVVs, passwords, or one-time codes. If nothing is worth saving, make no changes " +
+    "at all. When the file(s) are right, stop — reply with no tool call and no text.";
 
+  const trailBlocks = Object.entries(sites)
+    .map(([d, trail]) => `SITE TRAIL — ${d}:\n"""\n${trail}\n"""`)
+    .join("\n\n");
   const messages = [
     { role: "system", content: sys },
-    { role: "user", content: `RECENT EXCHANGE:\n"""\n${transcript}\n"""` },
+    {
+      role: "user",
+      content:
+        (transcript ? `RECENT EXCHANGE:\n"""\n${transcript}\n"""\n\n` : "") +
+        (briefs.length ? `What the thread(s) were trying to do: ${briefs.map((b) => `"${b}"`).join("; ")}\n\n` : "") +
+        trailBlocks,
+    },
   ];
 
   let shellCalls = 0;
@@ -3605,8 +3631,8 @@ function scratchBlock(taskId) {
 }
 
 const MEMORY_BLOCK =
-  "There's a long-term memory about this person. A site's saved notes load on their own when you navigate: watch for `site_memory` on the navigate result (\"you ordered a large pepperoni + garlic knots here last time\", \"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and use it. " +
-  "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, the file you uploaded) gets picked up. It never holds card numbers or passwords (the wallet does). ";
+  "There's a long-term memory about this person. A site's saved notes arrive on their own the first time you land on it: watch for `site_memory` on that step's result — what's true about them there (\"you sign in with the school Google account\", \"your résumé here is named grad_resume.pdf\") and how past threads actually got through the site (the direct URL, what blocked them and what got past it, dead ends). It's hard-won — trust it over rediscovering the site from scratch. " +
+  "You don't write memory — it updates itself in the background from what happens in your session, so just do the work; anything durable (which login worked, what got ordered, where you got stuck and how you got through) gets picked up. It never holds card numbers or passwords (the wallet does). ";
 
 const CREDENTIALS_BLOCK =
   "type_saved fills credential/card fields for you without you ever seeing the value, selecting any existing contents first so a retry overwrites rather than appends. Never attempt to read a credential field's real content by any means — direct, encoded, hashed, length-checked, char-by-char — there is never a legitimate reason to; check for a validation/error state instead. A payment field still wrong after a retry is a real data problem, not something to fix by poking its internals (it's often a locked-down vault iframe) — surface it and collect it again via ask_user_login/load_saved_card. Call add_to_wallet right after a submit with no visible error — that's success, no need to wait for a receipt. " +
@@ -3724,6 +3750,39 @@ async function compactThreadHistory(userId, taskId, messages) {
   taskLog(taskId, "compacted", { droppedCount: dropped.length });
 }
 
+// Site trail — a thread's browser steps grouped by the site they happened on, handed to the memory
+// updater (queueUpdate's `sites`) when the thread parks or ends, so a site's notes can record where
+// it actually lost time and what got it through. The plain transcript the updater also gets shows
+// tool names only, which is exactly what hides that.
+const SITE_TOOLS = new Set(["navigate", "snapshot", "diff", "grep", "exec_js", "type_text", "click_ref", "type_saved", "load_saved_card", "load_login", "create_account", "screenshot", "upload_file"]);
+const SITE_TRAIL_MAX_STEPS = 80; // per site per flush — the most recent ones are kept
+const SITE_TRAIL_MIN_STEPS = 3;  // fewer than this on a site isn't enough to have learned anything
+
+function siteStepLine(name, rawArgs, result) {
+  let args = {};
+  try { args = JSON.parse(rawArgs || "{}"); } catch {}
+  // Typed text can be personal — the trail only needs where it went, not what it was.
+  if (name === "type_text" && typeof args.text === "string") args.text = `<${args.text.length} chars>`;
+  const argStr = Object.entries(args)
+    .map(([k, v]) => `${k}=${JSON.stringify(v).slice(0, 80)}`)
+    .join(", ");
+  let outcome;
+  if (result?.error) outcome = `ERROR ${String(result.error).slice(0, 200)}`;
+  else if (name === "navigate") outcome = `landed ${String(result?.result ?? "").slice(0, 150)}`;
+  else if (["snapshot", "diff", "grep", "screenshot"].includes(name)) outcome = "ok";
+  else outcome = `ok ${JSON.stringify(result?.result ?? result ?? "").slice(0, 120)}`;
+  return `${name}(${argStr}) -> ${outcome}`;
+}
+
+function renderSiteTrails(siteTrail) {
+  const sites = {};
+  for (const [domain, t] of siteTrail) {
+    if (t.steps.length < SITE_TRAIL_MIN_STEPS) continue;
+    sites[domain] = (t.dropped ? `(${t.dropped} earlier steps not shown)\n` : "") + t.steps.join("\n");
+  }
+  return sites;
+}
+
 export async function runTask(userId, userPrompt, history = [], taskId = randomUUID(), { standalone = false, resumeMessages = null } = {}) {
   // First line of this thread's own log file (thread-logs/<taskId>.log) — what the main agent
   // told it to do. Makes the per-thread file self-contained: the brief, then every turn.
@@ -3804,6 +3863,15 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
   // tool," nothing per-tool-name to maintain.
   let notifiedWorking = false;
   let lastUrl = null; // last URL navigate landed on — handed to the post-run memory pass
+  const siteTrail = new Map(); // domain -> { steps, dropped } — see SITE_TOOLS above
+  const sitesShown = new Set(); // domains whose saved notes this thread has already been handed
+  // Hands the trail so far to the memory updater and starts a fresh one, so a thread that parks
+  // and wakes several times never resends the same steps.
+  const flushSiteTrail = () => {
+    const sites = renderSiteTrails(siteTrail);
+    siteTrail.clear();
+    return Object.keys(sites).length ? { sites, brief: userPrompt } : {};
+  };
   persistState(); // covers a crash before the very first LLM call ever returns
 
   // Park this thread's loop until the main agent sends it something, it's killed, or it's been
@@ -3990,6 +4058,27 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
             ` Reopen it before acting on this answer if you still need the page (e.g. to finish submitting something).`;
         }
         benchRecordTool(call.function.name, Date.now() - toolStartedAt);
+        if (SITE_TOOLS.has(call.function.name)) {
+          const here = peekUrl(taskId);
+          const domain = here ? normalizeDomain(here) : "";
+          if (domain && domain.includes(".")) {
+            if (!siteTrail.has(domain)) siteTrail.set(domain, { steps: [], dropped: 0 });
+            const t = siteTrail.get(domain);
+            t.steps.push(siteStepLine(call.function.name, call.function.arguments, result));
+            if (t.steps.length > SITE_TRAIL_MAX_STEPS) { t.steps.shift(); t.dropped++; }
+            // First step on a site this thread hasn't been handed notes for (a link that crossed
+            // to another domain, not just navigate, which attaches them itself on every visit).
+            if (!sitesShown.has(domain)) {
+              sitesShown.add(domain);
+              if (result && typeof result === "object" && !result.site_memory) {
+                try {
+                  const notes = siteMemoryForUrl(userId, here);
+                  if (notes) result.site_memory = notes;
+                } catch {}
+              }
+            }
+          }
+        }
 
         toolCalls.push({ name: call.function.name, args: call.function.arguments, result });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
@@ -4019,14 +4108,14 @@ export async function runTask(userId, userPrompt, history = [], taskId = randomU
         // even a thread that parks repeatedly across a long life — queueUpdate merges into the
         // same pending context if one's already in flight, and the updater makes no edits when
         // there's nothing new.
-        queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
+        queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }), ...flushSiteTrail() });
         await parkAndWait();
       }
     }
 
     // Fire-and-forget: same reasoning as the park case above — only this thread's own transcript
     // can ever produce a site-specific memory update. Off the critical path entirely.
-    queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }) });
+    queueUpdate(userId, { url: lastUrl, transcript: renderRecentMessages(messages, { maxMsgs: 22 }), ...flushSiteTrail() });
   } finally {
     clearActiveCard(taskId);
     activeIdentity.delete(taskId);

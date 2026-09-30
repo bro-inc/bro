@@ -600,6 +600,18 @@ async function findPageByTargetId(context, targetId) {
   return null;
 }
 
+// The URL this thread's tab is on right now, or null if it has no tab open — never opens one
+// (unlike currentUrl, which goes through resolvePage). For bookkeeping that must not start a browser.
+export function peekUrl(taskId) {
+  const page = pages.get(taskId);
+  if (!page) return null;
+  try {
+    return page.isClosed() ? null : page.url();
+  } catch {
+    return null;
+  }
+}
+
 export async function currentUrl(taskId, userId) {
   const page = await resolvePage(taskId, userId);
   return page.url();

@@ -77,7 +77,12 @@ async function boatJson(args, { timeout = 30000 } = {}) {
   return JSON.parse(lines[lines.length - 1]);
 }
 
-const errText = (e) => `${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`;
+// With --json, boat reports its own errors as a JSON line on stdout ({"code","error"}), not stderr —
+// so a failed command's real reason is in e.stdout.
+const errText = (e) => {
+  const out = String(e.stdout ?? "").trim().split("\n").filter(Boolean).pop();
+  return `${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}${out ? ` — ${out.slice(0, 300)}` : ""}`;
+};
 
 // ---- one sandbox's lifecycle ---------------------------------------------------------------------
 

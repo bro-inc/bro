@@ -553,6 +553,44 @@ html, body {
   background: #000;
 }
 
+/* Tap-to-zoom: a clear layer over the stream catches the tap (taps inside an iframe never reach
+   this page). Zoomed, the card itself goes fixed and fills the screen — it's never moved into a
+   separate overlay, since re-parenting an iframe reloads it and would drop the live stream. On a
+   portrait screen it turns sideways, like a video going fullscreen, since a 16:10 page is already
+   about as wide as the phone. */
+.bc-zoom-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: zoom-in;
+}
+.bc-zoom-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45; /* above .bottom-tabs (40) */
+  background: rgba(0,0,0,0.85);
+}
+.browser-card.zoomed {
+  position: fixed;
+  z-index: 46;
+  top: 50%;
+  left: 50%;
+  margin: 0;
+  opacity: 1;
+  width: min(calc(100vw - 24px), calc((100vh - 60px) * 1.6));
+  transform: translate(-50%, -50%);
+}
+.browser-card.zoomed .bc-zoom-shield { cursor: zoom-out; }
+@media (orientation: portrait) {
+  .browser-card.zoomed {
+    width: min(calc(100vh - 24px), calc((100vw - 52px) * 1.6));
+    transform: translate(-50%, -50%) rotate(90deg);
+  }
+}
+
 /* ---- Screenshot bubble ---- */
 .chat-img-wrap { max-width: 74%; position: relative; }
 .chat-img {

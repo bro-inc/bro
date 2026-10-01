@@ -972,7 +972,11 @@ const browserCards = new Map(); // taskId -> { card, frame, badge, stopBtn, live
 
 function buildBrowserCard(taskId, state, liveUrl) {
   const old = browserCards.get(taskId);
-  if (old) { old.card.remove(); browserCards.delete(taskId); }
+  if (old) {
+    if (old.card.classList.contains("zoomed")) toggleBrowserZoom(old.card);
+    old.card.remove();
+    browserCards.delete(taskId);
+  }
   const closed = state === "closed";
   const card = document.createElement("div");
   card.className = "browser-card" + (state === "paused" ? " paused" : closed ? " closed" : "");
@@ -990,6 +994,12 @@ function buildBrowserCard(taskId, state, liveUrl) {
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.src = liveUrl;
     wrap.appendChild(frame);
+    const shield = document.createElement("button");
+    shield.className = "bc-zoom-shield";
+    shield.type = "button";
+    shield.setAttribute("aria-label", "Enlarge browser view");
+    shield.addEventListener("click", () => toggleBrowserZoom(card));
+    wrap.appendChild(shield);
     card.appendChild(wrap);
   }
   const stopBtn = head.querySelector(".bc-stop");
@@ -1005,6 +1015,31 @@ function buildBrowserCard(taskId, state, liveUrl) {
   setBrowserBadge(entry, closed ? "closed" : state === "paused" ? "paused" : "running");
   scrollToBottom();
   return entry;
+}
+
+// Tap the stream to see it bigger, tap again (or the dark backdrop) to put it back — same feel as
+// a chat photo (openImgOverlay), but done in place: the card goes fixed and fills the screen (see
+// .browser-card.zoomed), because moving the iframe into an overlay would reload the live stream.
+// A same-height placeholder holds the card's spot in the chat so nothing below jumps.
+function toggleBrowserZoom(card) {
+  if (card.classList.contains("zoomed")) {
+    card.classList.remove("zoomed");
+    card._zoomPlaceholder?.remove();
+    card._zoomBackdrop?.remove();
+    card._zoomPlaceholder = card._zoomBackdrop = null;
+    return;
+  }
+  const placeholder = document.createElement("div");
+  placeholder.style.height = `${card.offsetHeight}px`;
+  placeholder.style.margin = "10px 0";
+  card.before(placeholder);
+  const backdrop = document.createElement("div");
+  backdrop.className = "bc-zoom-backdrop";
+  backdrop.addEventListener("click", () => toggleBrowserZoom(card));
+  document.body.appendChild(backdrop);
+  card._zoomPlaceholder = placeholder;
+  card._zoomBackdrop = backdrop;
+  card.classList.add("zoomed");
 }
 
 // The live view is a persistent CDP stream inside the iframe, not something our socket re-pushes
@@ -1032,6 +1067,7 @@ function handleBrowserView({ taskId, state, liveUrl }) {
   const entry = browserCards.get(taskId);
   if (!entry) return;
   if (state === "closed") {
+    if (entry.card.classList.contains("zoomed")) toggleBrowserZoom(entry.card);
     entry.card.classList.add("closed");
     entry.card.classList.remove("paused");
     if (entry.frame) entry.frame.src = "about:blank";

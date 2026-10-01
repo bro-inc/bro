@@ -9,6 +9,7 @@ import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
 import { loadHistory, saveHistory, deleteHistory, listAllUserIds } from "./conversationHistoryStore.js";
 import { getUserTimezone } from "./userSettings.js";
+import { isUserActive } from "./access.js";
 import { recordSpend, isOverBudget, claimOverHandling, budgetNoticePending, markBudgetNoticeGiven } from "./budget.js";
 import {
   readGlobalMemory,
@@ -727,6 +728,7 @@ function estimateCostUsd({ promptTokens, cachedTokens, completionTokens }, prici
 // they're over it, calls refuse to go out at all — except the main agent's, which gates itself per
 // turn (see mainAgentTurn) so a turn already underway always finishes.
 async function callLlm({ model, messages, tools, toolChoice, signal, logger, label, userId, allowOverBudget = false }) {
+  if (userId && !isUserActive(userId)) throw new Error("This account isn't enabled right now.");
   if (userId && !allowOverBudget && isOverBudget(userId)) {
     if (claimOverHandling(userId)) onBudgetOver(userId);
     throw new Error("Daily budget is used up for today.");
@@ -899,6 +901,8 @@ export function resumeInterruptedTasks() {
       console.error(`[resume] skipping malformed thread-state record for taskId=${taskId}`);
       continue;
     }
+    // Left on disk, not deleted: it picks back up on a later restart once the account is allowed in.
+    if (!isUserActive(userId)) continue;
     taskLog(taskId, "resume_found", { lastUrl, targetId, messageCount: messages.length });
     if (targetId) presetResumeTarget(taskId, targetId);
     // A plain, visible note in the thread's own transcript — not a silent splice — so the model
@@ -1966,6 +1970,9 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // Daily budget (budget.js). Over it, the model gets exactly one more turn — this one, if the
   // notice hasn't gone out yet — to tell them; after that no LLM call happens at all until it
   // reopens: a message gets a fixed reply, a proactive wake-up stays silent.
+  // An account not currently allowed in (access.js) gets nothing run for it — this also covers
+  // heartbeats and pulses, which arrive here as proactive turns.
+  if (!isUserActive(userId)) return { reply: "", taskIds: [], openItemPending: false };
   let budgetNoticeTurn = false;
   if (isOverBudget(userId)) {
     if (claimOverHandling(userId)) onBudgetOver(userId);

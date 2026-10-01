@@ -239,7 +239,7 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 Optional: `EXA_API_KEY` (search), `LOCAL_CDP_URL` (local dev), `REMOTE_CDP_URL`+
 `REMOTE_CDP_TOKEN` (self-hosted cloud browser), `BOAT_SANDBOX_ID`+`BOAT_IDLE_STOP_MS` (idle
 stop/resume when that self-hosted browser is a boat.dev sandbox — see `boat-browser/README.md`),
-`BOAT_TEMPLATE_ID`+`BOAT_API_KEY` (per-user boat sandboxes),
+`ALLOWED_EMAILS` (only these Google accounts are active — see `access.js`), `BOAT_TEMPLATE_ID`+`BOAT_API_KEY` (per-user boat sandboxes),
 `PORT`/`UI_BRIDGE_PORT` (server port), `DAILY_BUDGET_USD` (default daily cap), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 

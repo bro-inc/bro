@@ -45,6 +45,7 @@ import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./a
 import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay } from "./files.js";
 import { listGoals, addGoal, removeGoal } from "./memory.js";
 import { getBudget, setDailyLimit } from "./budget.js";
+import { rememberUserEmail, isEmailAllowed } from "./access.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
 import { setUserTimezone } from "./userSettings.js";
 import tzlookup from "tz-lookup";
@@ -189,6 +190,12 @@ httpServer.on("request", (req, res) => {
       .then(async ({ idToken }) => {
         if (!idToken) throw new Error("Missing idToken");
         const { userId, email, name } = await verifyGoogleIdToken(idToken);
+        rememberUserEmail(userId, email); // access.js — the only moment email and userId are both known
+        if (!isEmailAllowed(email)) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "This account isn't enabled yet." }));
+          return;
+        }
         rememberAssignmentIfAny(userId, email); // no-op unless this email has a dedicated cloud-browser box — see browserAssignments.js
         const sessionToken = createSessionToken(userId);
         res.writeHead(200, { "Content-Type": "application/json" });

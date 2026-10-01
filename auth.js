@@ -9,6 +9,7 @@
 // store needed.
 import { OAuth2Client } from "google-auth-library";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { isUserActive } from "./access.js";
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_WEB_CLIENT_ID;
 const client = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
@@ -42,8 +43,9 @@ export function createSessionToken(userId) {
   return `${body}.${sign(body)}`;
 }
 
-// Returns the userId if the token is validly signed and not expired, else null — never throws;
-// every caller treats null as "not authenticated," not as an error to handle separately.
+// Returns the userId if the token is validly signed, not expired, and the account is currently
+// allowed in (access.js's ALLOWED_EMAILS), else null — never throws; every caller treats null as
+// "not authenticated," not as an error to handle separately.
 export function verifySessionToken(token) {
   if (!SESSION_SECRET || typeof token !== "string") return null;
   const [body, sig] = token.split(".");
@@ -60,7 +62,7 @@ export function verifySessionToken(token) {
   try {
     const { userId, exp } = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (!userId || Date.now() > exp) return null;
-    return userId;
+    return isUserActive(userId) ? userId : null;
   } catch {
     return null;
   }

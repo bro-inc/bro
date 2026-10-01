@@ -51,6 +51,16 @@ boat ssh <id> -- cat ~/boat-browser/info.txt
 # REMOTE_CDP_TOKEN=<generated token>
 ```
 
+## One sandbox per user (production)
+
+`setup.sh` also leaves `~/boat-browser/rekey.sh` on the sandbox: it gives that sandbox a fresh
+CDP token, re-registers its own public URL, rewrites the `cdp-proxy` unit with both, clears
+Chrome's profile locks, restarts the proxy, and prints `{"url","token"}`. That's what makes a
+**template** possible: create one sandbox with `setup.sh`, never log into anything on it, and
+`boat stop` it. With `BOAT_TEMPLATE_ID=<its id>` set on the main server, `boatSandbox.js` forks
+it into each user's own sandbox on their first browser use and runs `rekey.sh` there — without
+that, every fork would share the template's token and point at the template's URL.
+
 ## Use it
 
 ```bash
@@ -82,9 +92,9 @@ manage stop/resume by hand instead.
 
 ## Limits
 
-Same as `cloud-browser/`: one sandbox = one Chrome = one shared context. Concurrent tasks are
-separate tabs (shared cookie jar), not isolated sessions. Trial tier caps 2 concurrent
-sandboxes and a 2h max TTL before auto-stop — fine for one person iterating, not multi-tenant.
+One sandbox = one Chrome = one shared context: one user's concurrent threads are separate tabs
+sharing that user's cookie jar. Per-user sandboxes (above) are what keep different people apart.
+The paid plan allows 100 active sandboxes (the trial caps 2).
 
 ## Cost
 

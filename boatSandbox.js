@@ -1,158 +1,264 @@
-// Keeps a single boat.dev sandbox (see boat-browser/) stopped whenever nobody's using it, and
-// resumes it on demand — the actual cost lever for that host. boat-browser/proxy.mjs's own lazy
-// Chrome launch/idle-kill only saves the sandbox's own RAM; boat.dev bills for the sandbox VM's
-// wall-clock uptime regardless of what's running inside it (confirmed in boat-browser/README's own
-// Cost section), so the only real saving comes from stopping the whole sandbox, not just Chrome.
+// boat.dev sandboxes (see boat-browser/) as the self-hosted browser, resumed on demand and stopped
+// whenever nobody's using them — the actual cost lever for that host: boat.dev bills a sandbox VM's
+// wall-clock uptime regardless of what runs inside it (boat-browser/README's Cost section), so the
+// only real saving is stopping the whole sandbox, not just Chrome.
 //
-// Entirely opt-in via BOAT_SANDBOX_ID — every export here is a no-op with it unset, so a
-// cloud-browser (Railway) or Browser Use Cloud deployment that never sets it pays zero cost for
-// this file existing. Scoped to the one shared box, same as REMOTE_CDP_URL/REMOTE_CDP_TOKEN today
-// — not wired into browserAssignments.js's per-user dedicated boxes, which is a separate, bigger
-// feature (real per-user sandbox provisioning) nobody's built yet.
+// Two modes, both opt-in (every export is a no-op with neither set):
+//   - BOAT_TEMPLATE_ID — one sandbox PER USER. The first time someone's thread needs a browser, the
+//     template (a stopped boat-browser sandbox nobody has ever logged into) is forked into their
+//     own sandbox and re-keyed (boat-browser/setup.sh's rekey.sh: its own CDP token and public
+//     URL), and that { sandboxId, url, token } is remembered against their userId under data/. A
+//     fork is up in seconds, so this happens lazily, on first use, rather than at signup. Each
+//     sandbox is its own Chrome with its own profile — people never share cookies or logins.
+//   - BOAT_SANDBOX_ID — the older single shared sandbox, addressed by REMOTE_CDP_URL/TOKEN.
+//
+// The `boat` CLI does the work. With BOAT_API_KEY set (a deployment with no `boat` installed) the
+// Linux binary is downloaded once into data/bin/ and signed in with that key on first use;
+// otherwise whatever `boat` is on PATH (a dev machine's own signed-in CLI) is used.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { hasAnyRemoteCdpBrowser } from "./tools.js";
+import fs from "node:fs";
+import path from "node:path";
+import { hasAnyRemoteCdpBrowser, userHasLiveRemoteBrowser } from "./tools.js";
 
 const execFileAsync = promisify(execFile);
 
-const SANDBOX_ID = process.env.BOAT_SANDBOX_ID || null;
+const TEMPLATE_ID = process.env.BOAT_TEMPLATE_ID || null;
+const SHARED_ID = process.env.BOAT_SANDBOX_ID || null;
 const IDLE_STOP_MS = Number(process.env.BOAT_IDLE_STOP_MS) || 15 * 60 * 1000; // matches agent.js's PARK_IDLE_TIMEOUT_MS
 const SWEEP_INTERVAL_MS = 60 * 1000;
 const RESUME_POLL_MS = 3000;
 const RESUME_TIMEOUT_MS = 90 * 1000;
 
-let lastActiveAt = Date.now();
-let ensuring = null; // in-flight ensureBoatSandboxRunning() promise — dedupes a burst of concurrent callers
+const DATA_DIR = path.join(process.cwd(), "data");
+const STORE_PATH = path.join(DATA_DIR, "boat-sandboxes.json");
 
-// `boat info --json` prints exactly one JSON object, but `resume`/`stop`/`new` stream one JSON
-// line per lifecycle event (created/state/ready/...) and only the LAST line is the final result —
-// confirmed directly as a real, previously-untested bug: naively `JSON.parse`-ing the whole stdout
-// blob threw on every resume/stop call ("Unexpected non-whitespace character after JSON"), so
-// ensureBoatSandboxRunning's resume path had never actually completed successfully end to end
-// before now (every earlier resume in this project was done by hand, never through this code).
-// Splitting on newlines and parsing the last non-empty one handles both shapes the same way.
-async function boatJson(args) {
-  const { stdout } = await execFileAsync("boat", [...args, "--json"], { timeout: 30000 });
+/** True when every user gets their own sandbox (tools.js routes browsers through userBoatBrowser). */
+export const boatPerUser = !!TEMPLATE_ID;
+
+// ---- the boat CLI ------------------------------------------------------------------------------
+
+let cliReady = null; // in-flight/finished setup promise, resolving to the binary's path
+
+function boatBin() {
+  if (!process.env.BOAT_API_KEY) return Promise.resolve("boat");
+  if (cliReady) return cliReady;
+  cliReady = (async () => {
+    const bin = path.join(DATA_DIR, "bin", "boat");
+    if (!fs.existsSync(bin)) {
+      const arch = process.arch === "arm64" ? "arm64" : "x64";
+      const os = process.platform === "darwin" ? "darwin" : "linux";
+      const res = await fetch(`https://boat.dev/api/boat/cli/download?platform=${os}-${arch}&channel=prod`);
+      if (!res.ok) throw new Error(`boat CLI download failed: ${res.status}`);
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      fs.writeFileSync(bin, Buffer.from(await res.arrayBuffer()), { mode: 0o755 });
+      console.log(`[boat-sandbox] downloaded boat CLI to ${bin}`);
+    }
+    await new Promise((resolve, reject) => {
+      const child = execFile(bin, ["login", "--key-stdin", "--no-update"], { timeout: 30000 }, (err) =>
+        err ? reject(new Error(`boat login failed: ${err.message}${err.stderr ? ` — ${err.stderr}` : ""}`)) : resolve());
+      child.stdin.end(process.env.BOAT_API_KEY);
+    });
+    console.log("[boat-sandbox] boat CLI signed in with BOAT_API_KEY");
+    return bin;
+  })().catch((e) => {
+    cliReady = null; // let the next call retry rather than caching a failure forever
+    throw e;
+  });
+  return cliReady;
+}
+
+// `info --json` prints one JSON object, but `new`/`fork`/`resume`/`stop` stream one JSON line per
+// lifecycle event and only the LAST line is the final result — so parse the last non-empty line.
+async function boatJson(args, { timeout = 30000 } = {}) {
+  const bin = await boatBin();
+  const { stdout } = await execFileAsync(bin, ["--json", "--no-update", ...args], { timeout });
   const lines = stdout.split("\n").map((l) => l.trim()).filter(Boolean);
   return JSON.parse(lines[lines.length - 1]);
 }
 
-// Docs only firmly commit to "stopped" as a real, stable state name for the DOWN side — the full
-// state enum isn't documented (confirmed directly: neither the CLI reference nor the hosting docs
-// list it), and "archived" turned out to be a real state name too, not just wording on a fallback
-// page (see ensureBoatSandboxRunning below — a sandbox can apparently go further dormant than
-// plain "stopped", and the old code here never accounted for that, silently doing nothing for an
-// archived sandbox and leaving connectOverCDP to fail as the only symptom). So rather than listing
-// every DOWN state (a moving target this doesn't have visibility into), this keys off an allowlist
-// of known-UP states instead — anything not in it (and not "stopping", handled separately) is
-// treated as needing a resume attempt, whatever boat.dev happens to call it.
+const errText = (e) => `${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`;
+
+// ---- one sandbox's lifecycle ---------------------------------------------------------------------
+
+// boat.dev doesn't document its full state enum ("archived" turned up as a real down state), so
+// this keys off known-UP states: anything else (bar "stopping") gets a resume attempt.
 const UP_STATES = new Set(["ready", "running", "idle"]);
 
-// `boat info --json`'s result nests everything under `.sandbox` (confirmed live:
-// {"sandbox":{"state":"idle",...}}, no top-level `state` at all — this alone explains an earlier
-// "is \"undefined\" — resuming" log line, a real bug, not a fluke). `resume`/`new`'s final event
-// line instead has `state` at the top level with no `.sandbox` wrapper. Checking both covers every
-// shape actually seen from this CLI so far.
-async function getState() {
-  const info = await boatJson(["info", SANDBOX_ID]);
+// `info` nests everything under `.sandbox`; `resume`/`fork`'s final line has `state` at top level.
+async function getState(id) {
+  const info = await boatJson(["info", id]);
   return info.state ?? info.sandbox?.state;
 }
 
-// Re-registers this sandbox's public preview route (boat-browser/setup.sh's own `boat host self
-// 9223 --public` — run there exactly once, at first creation, and never since). Confirmed live:
-// the sandbox's internal IP changes on every resume, and boat.dev's own hosting docs promise
-// "calling it again for the same sandbox and port returns the same URL" — so this is safe and
-// idempotent (REMOTE_CDP_URL in .env never needs to change), but re-running it is what actually
-// points the route at wherever the sandbox landed THIS time. Run via `boat ssh` (the sandbox's own
-// pre-authenticated `boat` CLI, same as setup.sh used originally) rather than assuming whatever
-// registered the route at creation time is still good indefinitely.
-async function reregisterHost() {
+// The sandbox's internal IP changes on every resume; re-running `boat host self` points its public
+// route back at it. Idempotent — the same sandbox+port always gets the same URL, so a stored
+// REMOTE_CDP_URL / per-user url never changes.
+async function reregisterHost(id) {
   try {
-    await execFileAsync("boat", ["ssh", SANDBOX_ID, "--", "boat host self 9223 --public --json"], { timeout: 30000 });
-    console.log(`[boat-sandbox] ${SANDBOX_ID} host route re-registered`);
+    await boatJson(["exec", "--timeout", "60", id, "boat host self 9223 --public --json"], { timeout: 70000 });
   } catch (e) {
-    console.error(`[boat-sandbox] host re-register failed: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
+    console.error(`[boat-sandbox] ${id} host re-register failed: ${errText(e)}`);
   }
 }
 
-// Call this on every real use of the boat browser (tools.js's resolvePage) — marks it active NOW,
-// separate from ensureBoatSandboxRunning below, so a burst of tool calls against an
-// already-running sandbox still resets the idle clock without each one paying for a `boat info`
-// round trip.
-export function markBoatSandboxActive() {
-  lastActiveAt = Date.now();
+async function waitUntilUp(id) {
+  const deadline = Date.now() + RESUME_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (UP_STATES.has(await getState(id))) return true;
+    await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
+  }
+  return false;
 }
 
-// Awaited from tools.js's resolvePage right before connecting, on every call — cheap (one `boat
-// info`) when the sandbox is already running, which is the common case.
-export async function ensureBoatSandboxRunning() {
-  if (!SANDBOX_ID) return;
-  markBoatSandboxActive();
-  if (ensuring) return ensuring;
-  ensuring = (async () => {
-    try {
-      let state = await getState();
-      // "stopping" means the idle sweep's own stop is still mid-flight (snapshotting, can take a
-      // few minutes) — resuming into that is a real race (confirmed as a plausible flakiness
-      // source alongside the sweep's own bug above), so wait it out to "stopped" first rather than
-      // firing `boat resume` at a sandbox still in the middle of shutting down.
-      if (state === "stopping") {
-        const stopDeadline = Date.now() + RESUME_TIMEOUT_MS;
-        while (state === "stopping" && Date.now() < stopDeadline) {
-          await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
-          state = await getState();
-        }
-      }
-      if (UP_STATES.has(state)) return; // already up — nothing to do
-      // Not up, not mid-stop — could be "stopped", "archived", or some other dormant state boat.dev
-      // hasn't documented; try to resume it regardless of the exact name, same call either way.
-      console.log(`[boat-sandbox] ${SANDBOX_ID} is "${state}" — resuming`);
-      await boatJson(["resume", SANDBOX_ID, "--no-auto-stop"]);
-      const deadline = Date.now() + RESUME_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        if (UP_STATES.has(await getState())) {
-          console.log(`[boat-sandbox] ${SANDBOX_ID} resumed`);
-          await reregisterHost();
-          return;
-        }
-        await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
-      }
-      console.error(`[boat-sandbox] ${SANDBOX_ID} still not up after ${RESUME_TIMEOUT_MS}ms — proceeding anyway, the CDP connect right after this will surface a real error if it's genuinely not up`);
-      await reregisterHost(); // best-effort even on a timeout — the sandbox may be up despite getState() not confirming it yet
-    } catch (e) {
-      // Best-effort: a transient `boat info`/`resume` failure (CLI auth hiccup, API blip) shouldn't
-      // block using a sandbox that may already be fine — the real connectOverCDP attempt right
-      // after this is the actual source of truth.
-      console.error(`[boat-sandbox] ensure failed: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
-    } finally {
-      ensuring = null;
+const lastActiveAt = new Map(); // sandboxId -> ms
+const ensuring = new Map(); // sandboxId -> in-flight ensureRunning promise (dedupes a burst of callers)
+
+function ensureRunning(id) {
+  lastActiveAt.set(id, Date.now());
+  if (ensuring.has(id)) return ensuring.get(id);
+  const p = (async () => {
+    let state = await getState(id);
+    // "stopping" = the idle sweep's own stop is mid-flight (snapshotting, can take minutes) —
+    // resuming into that races it, so wait it out first.
+    const stopDeadline = Date.now() + RESUME_TIMEOUT_MS;
+    while (state === "stopping" && Date.now() < stopDeadline) {
+      await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
+      state = await getState(id);
     }
-  })();
-  return ensuring;
+    if (UP_STATES.has(state)) return;
+    console.log(`[boat-sandbox] ${id} is "${state}" — resuming`);
+    await boatJson(["resume", id, "--no-auto-stop"], { timeout: 120000 });
+    if (!(await waitUntilUp(id))) console.error(`[boat-sandbox] ${id} still not up after ${RESUME_TIMEOUT_MS}ms — trying anyway`);
+    await reregisterHost(id);
+    console.log(`[boat-sandbox] ${id} resumed`);
+  })().finally(() => ensuring.delete(id));
+  ensuring.set(id, p);
+  return p;
 }
 
-// Self-starting, like heartbeats.js's own sweep loop — no explicit wiring needed from server.js.
-// No-op forever if BOAT_SANDBOX_ID was never set.
-setInterval(async () => {
-  if (!SANDBOX_ID) return;
+// ---- per-user sandboxes ------------------------------------------------------------------------
+
+function loadStore() {
   try {
-    if (hasAnyRemoteCdpBrowser()) { lastActiveAt = Date.now(); return; }
-    if (Date.now() - lastActiveAt < IDLE_STOP_MS) return;
-    const state = await getState();
-    // Not up (see UP_STATES's own comment — covers "stopped"/"archived"/whatever else boat.dev
-    // calls a down state) — nothing to stop. "stopping" specifically: a stop is ALREADY in flight
-    // (snapshotting the whole disk, confirmed live to take multiple minutes) and boat.dev rejects a
-    // second concurrent stop on the same sandbox; without this check, every sweep tick during that
-    // window re-issued one anyway, logging a real, if harmless, error once a minute for as long as
-    // the stop took (seen directly: 20 straight `Command failed: boat stop ... --json` lines for
-    // one stop cycle).
-    if (!UP_STATES.has(state)) return; // "stopping" is also not in UP_STATES, so this covers it too
-    console.log(`[boat-sandbox] idle ${Math.round((Date.now() - lastActiveAt) / 60000)}m with no live browser — stopping ${SANDBOX_ID}`);
-    await boatJson(["stop", SANDBOX_ID]);
+    return JSON.parse(fs.readFileSync(STORE_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveStore(store) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2));
+}
+
+// A fork comes from the template's latest snapshot. boat.dev can archive a sandbox that's sat
+// stopped a while, and whether an archived one forks isn't documented — so if a fork fails, wake
+// the template, stop it again (a fresh snapshot), and retry once.
+async function forkTemplate() {
+  try {
+    return await boatJson(["fork", TEMPLATE_ID, "--no-auto-stop"], { timeout: 120000 });
   } catch (e) {
-    // e.stderr/e.stdout (execFile's own rejection carries both) are what actually explains a
-    // real failure — e.message alone is just "Command failed: boat stop ... --json", uninformative
-    // on its own (confirmed directly: that's all the sweep ever logged before this).
-    console.error(`[boat-sandbox] idle sweep error: ${e.message ?? e}${e.stderr ? ` — stderr: ${e.stderr}` : ""}`);
+    console.error(`[boat-sandbox] fork of template ${TEMPLATE_ID} failed (${errText(e)}) — refreshing its snapshot and retrying`);
+    await ensureRunning(TEMPLATE_ID);
+    await boatJson(["stop", TEMPLATE_ID], { timeout: 120000 });
+    const deadline = Date.now() + 5 * 60 * 1000;
+    while ((await getState(TEMPLATE_ID)) !== "stopped" && Date.now() < deadline) await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
+    return await boatJson(["fork", TEMPLATE_ID, "--no-auto-stop"], { timeout: 120000 });
+  }
+}
+
+// Fork the template into this user's own sandbox and give it its own token and URL.
+async function provision(userId) {
+  console.log(`[boat-sandbox] provisioning a sandbox for ${userId} from template ${TEMPLATE_ID}`);
+  const forked = await forkTemplate();
+  const id = forked.id ?? forked.sandbox?.id;
+  if (!id) throw new Error(`boat fork returned no sandbox id: ${JSON.stringify(forked).slice(0, 300)}`);
+  if (!(await waitUntilUp(id))) throw new Error(`forked sandbox ${id} never came up`);
+  const ran = await boatJson(["exec", "--timeout", "120", id, "~/boat-browser/rekey.sh"], { timeout: 130000 });
+  if (ran.exitCode !== 0) throw new Error(`rekey.sh failed on ${id}: ${String(ran.stderr).slice(-300)}`);
+  const out = String(ran.stdout).trim().split("\n").filter(Boolean);
+  const { url, token } = JSON.parse(out[out.length - 1]);
+  const record = { sandboxId: id, url, token, createdAt: new Date().toISOString() };
+  const store = loadStore();
+  store[userId] = record;
+  saveStore(store);
+  console.log(`[boat-sandbox] ${userId} -> ${id} (${url})`);
+  return record;
+}
+
+const userEnsuring = new Map(); // userId -> in-flight userBoatBrowser promise
+
+/** tools.js's resolvePage, per-user mode: this user's own sandbox, created on first use and resumed
+ *  if stopped — resolves to { url, token } to connect to. */
+export function userBoatBrowser(userId) {
+  if (userEnsuring.has(userId)) return userEnsuring.get(userId);
+  const p = (async () => {
+    let record = loadStore()[userId];
+    if (record) {
+      try {
+        await ensureRunning(record.sandboxId);
+      } catch (e) {
+        // A sandbox deleted out from under us (by hand, or by boat.dev) — give them a fresh one.
+        if (!/not.?found|404|no such/i.test(errText(e))) throw e;
+        console.error(`[boat-sandbox] ${userId}'s sandbox ${record.sandboxId} is gone — reprovisioning`);
+        record = null;
+      }
+    }
+    if (!record) record = await provision(userId);
+    lastActiveAt.set(record.sandboxId, Date.now());
+    return { url: record.url, token: record.token };
+  })().finally(() => userEnsuring.delete(userId));
+  userEnsuring.set(userId, p);
+  return p;
+}
+
+// ---- the shared sandbox (BOAT_SANDBOX_ID) ----------------------------------------------------------
+
+/** Called on every real use of a remote browser (tools.js's resolvePage) — keeps the idle clock
+ *  honest without a `boat info` round trip each time. */
+export function markBoatSandboxActive(userId) {
+  if (SHARED_ID) lastActiveAt.set(SHARED_ID, Date.now());
+  if (TEMPLATE_ID && userId) {
+    const record = loadStore()[userId];
+    if (record) lastActiveAt.set(record.sandboxId, Date.now());
+  }
+}
+
+/** Shared mode only: resume the one sandbox before connecting. Best-effort — the CDP connect right
+ *  after is the real source of truth. */
+export async function ensureBoatSandboxRunning() {
+  if (!SHARED_ID) return;
+  try {
+    await ensureRunning(SHARED_ID);
+  } catch (e) {
+    console.error(`[boat-sandbox] ensure failed: ${errText(e)}`);
+  }
+}
+
+// ---- idle sweep --------------------------------------------------------------------------------------
+
+async function stopIfIdle(id, inUse) {
+  if (inUse) { lastActiveAt.set(id, Date.now()); return; }
+  // Never seen active since this process started (e.g. right after a deploy): start its clock now
+  // rather than stopping something that may be about to get used.
+  if (!lastActiveAt.has(id)) { lastActiveAt.set(id, Date.now()); return; }
+  if (Date.now() - lastActiveAt.get(id) < IDLE_STOP_MS) return;
+  // Already down, or "stopping" (a stop in flight — boat.dev rejects a second one): nothing to do.
+  if (!UP_STATES.has(await getState(id))) return;
+  console.log(`[boat-sandbox] ${id} idle ${Math.round((Date.now() - lastActiveAt.get(id)) / 60000)}m — stopping`);
+  await boatJson(["stop", id], { timeout: 120000 });
+}
+
+setInterval(async () => {
+  const work = [];
+  if (SHARED_ID) work.push([SHARED_ID, hasAnyRemoteCdpBrowser()]);
+  if (TEMPLATE_ID) for (const [userId, r] of Object.entries(loadStore())) work.push([r.sandboxId, userHasLiveRemoteBrowser(userId)]);
+  for (const [id, inUse] of work) {
+    try {
+      await stopIfIdle(id, inUse);
+    } catch (e) {
+      console.error(`[boat-sandbox] idle sweep error on ${id}: ${errText(e)}`);
+    }
   }
 }, SWEEP_INTERVAL_MS).unref();

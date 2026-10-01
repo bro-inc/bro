@@ -216,15 +216,19 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 ## Local vs. production browser (`resolvePage` in `tools.js`)
 - **`LOCAL_CDP_URL`** — attach to your own already-running Chrome (real profile, saved logins,
   zero setup) for local dev.
-- **`REMOTE_CDP_URL`** — our self-hosted cloud browser, one flat-cost headful Chrome behind a
-  token-checked CDP proxy that speaks the same `REMOTE_CDP_URL`/`REMOTE_CDP_TOKEN` contract
-  regardless of host: `cloud-browser/` (Railway) or `boat-browser/` (a boat.dev sandbox —
-  a full VM, not a container, so it's a `boat new --setup-file` script instead of a
-  Dockerfile; see `boat-browser/README.md`). On boat.dev, `boatSandbox.js` (opt-in via
-  `BOAT_SANDBOX_ID`) resumes the sandbox on demand and stops it again after
-  `BOAT_IDLE_STOP_MS` idle (default 15 min) — the actual cost lever there, since boat.dev bills
-  the sandbox's wall-clock uptime regardless of Chrome's own idle state inside it. Cookies/logins
-  survive a stop/resume since they live on the sandbox's own persistent disk.
+- **`BOAT_TEMPLATE_ID`** (production) — every user gets their **own** boat.dev sandbox
+  (`boatSandbox.js`). The template is a stopped `boat-browser/` sandbox nobody has ever logged
+  into; the first time a user's thread needs a browser it's forked into their own sandbox
+  (~4s) and re-keyed by `rekey.sh` (its own CDP token and public URL), recorded in
+  `data/boat-sandboxes.json`. Each sandbox is resumed on demand (~5s) and stopped after
+  `BOAT_IDLE_STOP_MS` (default 15 min) with none of that user's threads holding a tab —
+  boat.dev bills a sandbox's wall-clock uptime, so stopping is the cost lever. Cookies/logins
+  live on each sandbox's own disk and survive stop/resume. On a deployment with no `boat`
+  installed, `BOAT_API_KEY` makes the server download the Linux CLI into `data/bin/` and sign
+  in with it.
+- **`REMOTE_CDP_URL`** — one shared self-hosted browser behind a token-checked CDP proxy:
+  `cloud-browser/` (Railway) or a single `boat-browser/` sandbox (`BOAT_SANDBOX_ID` resumes/
+  stops it the same way). Everyone shares one Chrome profile, so it's for one person iterating.
 - **Browser Use Cloud** (default, production) — a fresh cloud browser per session, bound to
   the user's persistent profile so logins carry over between runs.
 
@@ -235,6 +239,7 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 Optional: `EXA_API_KEY` (search), `LOCAL_CDP_URL` (local dev), `REMOTE_CDP_URL`+
 `REMOTE_CDP_TOKEN` (self-hosted cloud browser), `BOAT_SANDBOX_ID`+`BOAT_IDLE_STOP_MS` (idle
 stop/resume when that self-hosted browser is a boat.dev sandbox — see `boat-browser/README.md`),
+`BOAT_TEMPLATE_ID`+`BOAT_API_KEY` (per-user boat sandboxes),
 `PORT`/`UI_BRIDGE_PORT` (server port), `DAILY_BUDGET_USD` (default daily cap), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 

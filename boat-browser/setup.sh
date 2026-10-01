@@ -345,21 +345,24 @@ PROXYEOF
 echo '{"type":"module"}' > "$HOME/boat-browser/package.json"
 (cd "$HOME/boat-browser" && npm install --omit=dev ws@^8.18.0 --silent)
 
-# One bearer token per sandbox, generated once and persisted — same role as Railway's
-# CDP_TOKEN. Re-running this script (a fresh --setup-file on `boat new`) always makes a new
-# one; it is never derived from anything guessable.
-if [ ! -f "$HOME/boat-browser/cdp-token.txt" ]; then
-  openssl rand -hex 24 > "$HOME/boat-browser/cdp-token.txt"
-fi
-CDP_TOKEN="$(cat "$HOME/boat-browser/cdp-token.txt")"
+# rekey.sh — gives THIS sandbox its own bearer token and public URL, (re)writes the cdp-proxy
+# systemd unit with them, and restarts it. Run once below at setup, and again by the main server
+# (boatSandbox.js, via `boat exec`) on every per-user fork of a template sandbox: a fork inherits
+# the template's whole disk, token and unit included, so without a re-key every user's sandbox
+# would share one token and point its discovery URLs at the template's host. Prints the result as
+# one JSON line ({"url","token"}) for the caller to read back, and leaves info.txt for a human.
+cat > "$HOME/boat-browser/rekey.sh" <<'REKEYEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# A fresh token every run, never derived from anything guessable — same role as Railway's CDP_TOKEN.
+CDP_TOKEN="$(openssl rand -hex 24)"
+echo "$CDP_TOKEN" > "$HOME/boat-browser/cdp-token.txt"
 
-# `boat host self` also works from inside the sandbox (it's pre-authenticated as this
-# sandbox) and is what tells us our own public subdomain without needing it passed in from
-# outside. --public: boat.dev's own gate is skipped in favor of the proxy's own bearer-token
-# check below, same trust model as the Railway deployment (public domain, auth at the app
-# layer, not the infra layer).
+# `boat host self` works from inside the sandbox (it's pre-authenticated as this sandbox) and
+# tells us our own public subdomain. --public: boat.dev's own gate is skipped in favor of the
+# proxy's bearer-token check, same trust model as the Railway deployment.
 HOST_JSON="$(boat host self 9223 --public --json)"
-PUBLIC_URL="$(echo "$HOST_JSON" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).url))')"
+PUBLIC_URL="$(echo "$HOST_JSON" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const l=d.trim().split("\n").filter(Boolean);console.log(JSON.parse(l[l.length-1]).url)})')"
 PUBLIC_WS_ORIGIN="${PUBLIC_URL/https:/wss:}"
 
 sudo tee /etc/systemd/system/cdp-proxy.service > /dev/null <<UNITEOF
@@ -383,13 +386,21 @@ WantedBy=multi-user.target
 UNITEOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now cdp-proxy.service
+sudo systemctl enable cdp-proxy.service > /dev/null 2>&1
+sudo systemctl stop cdp-proxy.service || true
+# A fork's disk is a snapshot of a sandbox whose Chrome may have been running — its profile lock
+# files would make this sandbox's Chrome think the profile is in use elsewhere and refuse it.
+pkill -f -- "--user-data-dir=$HOME/chrome-profile" || true
+rm -f "$HOME/chrome-profile"/Singleton*
+sudo systemctl start cdp-proxy.service
 
-# Left behind for a human (or the deploy script) to read back over `boat ssh <id> -- cat
-# ~/boat-browser/info.txt` — everything tools.js's REMOTE_CDP_URL / REMOTE_CDP_TOKEN need.
 cat > "$HOME/boat-browser/info.txt" <<INFOEOF
 REMOTE_CDP_URL=$PUBLIC_URL
 REMOTE_CDP_TOKEN=$CDP_TOKEN
 INFOEOF
+printf '{"url":"%s","token":"%s"}\n' "$PUBLIC_URL" "$CDP_TOKEN"
+REKEYEOF
+chmod +x "$HOME/boat-browser/rekey.sh"
 
+"$HOME/boat-browser/rekey.sh"
 echo "cdp-proxy installed and started — see ~/boat-browser/info.txt"

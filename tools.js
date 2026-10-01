@@ -9,7 +9,7 @@ import { siteMemoryForUrl } from "./memory.js";
 import { browserView } from "./bridge.js";
 import { saveShot, clearShots } from "./media.js";
 import { resolveBrowserForUser } from "./browserAssignments.js";
-import { ensureBoatSandboxRunning, markBoatSandboxActive } from "./boatSandbox.js";
+import { ensureBoatSandboxRunning, markBoatSandboxActive, boatPerUser, userBoatBrowser } from "./boatSandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -358,6 +358,13 @@ export function hasAnyRemoteCdpBrowser() { return taskTargetId.size > 0; }
 const taskTargetId = new Map(); // taskId -> CDP targetId
 export function getTaskTargetId(taskId) { return taskTargetId.get(taskId) ?? null; }
 
+// Per-user version of hasAnyRemoteCdpBrowser — boatSandbox.js's idle sweep, in one-sandbox-per-user
+// mode, never stops someone's sandbox while one of their threads still has a tab open on it.
+export function userHasLiveRemoteBrowser(userId) {
+  for (const taskId of taskTargetId.keys()) if (taskOwner.get(taskId) === userId) return true;
+  return false;
+}
+
 // Set once, before a resumed task's first resolvePage call (agent.js's resumeInterruptedTasks) —
 // consumed (read once, then deleted) the first time resolvePage actually runs for that taskId, so
 // a later fresh navigate/newPage within the same thread never keeps trying to re-find a tab that's
@@ -428,7 +435,7 @@ async function resolvePage(taskId, userId) {
   // Cheap in-memory timestamp bump, every call — keeps boatSandbox.js's idle clock honest for the
   // whole life of an existing tab too, not just the moment a fresh one opens (that path, below,
   // pays for an actual `boat info` call; this one doesn't need to).
-  markBoatSandboxActive();
+  markBoatSandboxActive(userId);
   if (pages.has(taskId)) return pages.get(taskId);
   // This thread was stopped — don't open (and start billing) a fresh browser for it. Its loop
   // is about to break on the killedTasks check; this just makes any tool call that raced past
@@ -454,8 +461,14 @@ async function resolvePage(taskId, userId) {
   // every other user attaches to — see that file's own header for why (and how) a specific person
   // gets carved out of the "single container = single browser" tradeoff below without needing a
   // second backend deployment.
-  const remoteCdp = resolveBrowserForUser(userId) ??
-    (process.env.REMOTE_CDP_URL ? { url: process.env.REMOTE_CDP_URL, token: process.env.REMOTE_CDP_TOKEN } : null);
+  //
+  // With BOAT_TEMPLATE_ID set (boatSandbox.js's per-user mode) every user gets their OWN boat.dev
+  // sandbox instead — created from the template on first use, resumed if stopped — so nobody
+  // shares a Chrome profile with anyone. LOCAL_CDP_URL still wins below, for local dev.
+  const remoteCdp = boatPerUser && !process.env.LOCAL_CDP_URL
+    ? await userBoatBrowser(userId)
+    : resolveBrowserForUser(userId) ??
+      (process.env.REMOTE_CDP_URL ? { url: process.env.REMOTE_CDP_URL, token: process.env.REMOTE_CDP_TOKEN } : null);
   let context;
   if (process.env.LOCAL_CDP_URL) {
     // connectOverCDP attaches to an already-running browser rather than launching a new one, so

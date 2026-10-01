@@ -173,23 +173,43 @@ async function forkTemplate() {
   }
 }
 
-// Fork the template into this user's own sandbox and give it its own token and URL.
+// Give a forked sandbox its own token and URL (rekey.sh) and record them. Retried: a fork that
+// reports itself up can still refuse `exec` for a few seconds (seen in production). Recording the
+// sandbox the moment it's forked, before this runs, means a failure here never orphans it — the
+// next call finishes setting up the same sandbox instead of forking another.
+async function finishSetup(userId, id) {
+  if (!(await waitUntilUp(id))) throw new Error(`sandbox ${id} never came up`);
+  let lastErr;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const ran = await boatJson(["exec", "--timeout", "120", id, "~/boat-browser/rekey.sh"], { timeout: 130000 });
+      if (ran.exitCode !== 0) throw new Error(`rekey.sh exited ${ran.exitCode}: ${String(ran.stderr).slice(-300)}`);
+      const out = String(ran.stdout).trim().split("\n").filter(Boolean);
+      const { url, token } = JSON.parse(out[out.length - 1]);
+      const store = loadStore();
+      store[userId] = { ...store[userId], sandboxId: id, url, token };
+      saveStore(store);
+      console.log(`[boat-sandbox] ${userId} -> ${id} (${url})`);
+      return store[userId];
+    } catch (e) {
+      lastErr = e;
+      console.error(`[boat-sandbox] rekey on ${id} failed (attempt ${attempt}/5): ${errText(e)}`);
+      await new Promise((r) => setTimeout(r, 3000 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
+// Fork the template into this user's own sandbox, record it right away, then set it up.
 async function provision(userId) {
   console.log(`[boat-sandbox] provisioning a sandbox for ${userId} from template ${TEMPLATE_ID}`);
   const forked = await forkTemplate();
   const id = forked.id ?? forked.sandbox?.id;
   if (!id) throw new Error(`boat fork returned no sandbox id: ${JSON.stringify(forked).slice(0, 300)}`);
-  if (!(await waitUntilUp(id))) throw new Error(`forked sandbox ${id} never came up`);
-  const ran = await boatJson(["exec", "--timeout", "120", id, "~/boat-browser/rekey.sh"], { timeout: 130000 });
-  if (ran.exitCode !== 0) throw new Error(`rekey.sh failed on ${id}: ${String(ran.stderr).slice(-300)}`);
-  const out = String(ran.stdout).trim().split("\n").filter(Boolean);
-  const { url, token } = JSON.parse(out[out.length - 1]);
-  const record = { sandboxId: id, url, token, createdAt: new Date().toISOString() };
   const store = loadStore();
-  store[userId] = record;
+  store[userId] = { sandboxId: id, createdAt: new Date().toISOString() };
   saveStore(store);
-  console.log(`[boat-sandbox] ${userId} -> ${id} (${url})`);
-  return record;
+  return finishSetup(userId, id);
 }
 
 const userEnsuring = new Map(); // userId -> in-flight userBoatBrowser promise
@@ -211,9 +231,15 @@ export function userBoatBrowser(userId) {
       }
     }
     if (!record) record = await provision(userId);
+    else if (!record.url) record = await finishSetup(userId, record.sandboxId); // a setup that failed partway
     lastActiveAt.set(record.sandboxId, Date.now());
     return { url: record.url, token: record.token };
-  })().finally(() => userEnsuring.delete(userId));
+  })()
+    .catch((e) => {
+      console.error(`[boat-sandbox] couldn't get ${userId} a browser: ${errText(e)}`);
+      throw e;
+    })
+    .finally(() => userEnsuring.delete(userId));
   userEnsuring.set(userId, p);
   return p;
 }

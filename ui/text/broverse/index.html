@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bro-verse</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Figtree:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+  :root {
+    --ground: #EEEBF4;
+    --surface: #FFFFFF;
+    --sunk: #F6F4FA;
+    --ink: #241B3A;
+    --dim: #6B6380;
+    --line: #DDD6EA;
+    --accent: #6A4FD3;
+    --accent-ink: #FFFFFF;
+    --gold: #B98A17;
+    --gold-soft: #FBF1D6;
+    --bubble: #FFFFFF;
+    --bubble-ink: #241B3A;
+    --lift: rgba(46, 28, 98, 0.10);
+    --display: "Fredoka", ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+    --body: "Figtree", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #15111F; --surface: #211B2F; --sunk: #1A1526; --ink: #EDE8F7; --dim: #A69DBB; --line: #342B47;
+      --accent: #A68CF2; --accent-ink: #16102A; --gold: #F2C14E; --gold-soft: #3A2F17;
+      --bubble: #F4F0FB; --bubble-ink: #241B3A; --lift: rgba(0, 0, 0, 0.35);
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground: #15111F; --surface: #211B2F; --sunk: #1A1526; --ink: #EDE8F7; --dim: #A69DBB; --line: #342B47;
+    --accent: #A68CF2; --accent-ink: #16102A; --gold: #F2C14E; --gold-soft: #3A2F17;
+    --bubble: #F4F0FB; --bubble-ink: #241B3A; --lift: rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+  }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    padding-inline: 16px;
+    padding-block: 20px 32px;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 15px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1180px; margin-inline: auto; display: grid; gap: 16px; }
+  button, input { font: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px 24px; }
+  h1 { margin: 0; font-family: var(--display); font-weight: 600; font-size: clamp(34px, 6vw, 52px); line-height: 1; letter-spacing: -0.01em; }
+  .lede { margin: 8px 0 0; color: var(--dim); max-width: 56ch; text-wrap: pretty; }
+  .toggles { display: flex; gap: 8px; }
+  .btn {
+    min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--ink); font-family: var(--display); font-weight: 600; font-size: 15px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+
+  /* Ask Bro */
+  .ask { display: grid; gap: 10px; padding: 14px; border-radius: 18px; background: var(--surface); border: 1px solid var(--line); }
+  .ask-row { display: flex; gap: 8px; margin: 0; }
+  .ask input {
+    flex: 1; min-width: 0; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--sunk); color: var(--ink);
+  }
+  .ask .send { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); min-height: 44px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    min-height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: transparent;
+    color: var(--ink); font-size: 14px; font-weight: 500;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .chip:disabled { opacity: 0.5; cursor: default; }
+  .ask-label { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim); }
+  .ask-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  #busy { font-size: 13px; color: var(--accent); font-weight: 600; }
+
+  /* Stage + log */
+  .main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; }
+  #stage { position: relative; height: clamp(440px, 62vh, 640px); border-radius: 22px; overflow: hidden; background: var(--ground); border: 1px solid var(--line); touch-action: pan-y; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: pointer; }
+  #status { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--dim); text-align: center; padding-inline: 16px; }
+  .hint { position: absolute; left: 0; right: 0; bottom: 10px; margin: 0; text-align: center; font-size: 12px; color: var(--dim); pointer-events: none; }
+  .bubble {
+    position: absolute; left: 0; top: 0; pointer-events: none; white-space: nowrap;
+    padding: 6px 11px; border-radius: 14px; background: var(--bubble); color: var(--bubble-ink);
+    font: 600 14px/1.2 var(--display); box-shadow: 0 4px 14px var(--lift);
+    transform: translate(-50%, -100%); transition: opacity 0.25s;
+  }
+  .bubble::after {
+    content: ""; position: absolute; left: 50%; bottom: -6px; width: 12px; height: 12px; margin-left: -6px;
+    background: var(--bubble); transform: rotate(45deg); border-radius: 2px;
+  }
+  .bubble.king { box-shadow: 0 0 0 2px var(--gold), 0 4px 14px var(--lift); }
+
+  .log { display: grid; grid-template-rows: auto minmax(0, 1fr); border-radius: 22px; background: var(--surface); border: 1px solid var(--line); height: clamp(440px, 62vh, 640px); overflow: hidden; }
+  .log-head { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+  .log-head h2 { margin: 0; font: 600 18px/1.2 var(--display); }
+  .log-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--dim); }
+  #log { list-style: none; margin: 0; padding: 8px 12px 12px; overflow-y: auto; display: grid; gap: 2px; align-content: start; }
+  #log li { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 8px; padding: 6px 4px; border-radius: 10px; font-size: 13.5px; }
+  #log li.new { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: var(--sunk); } to { background: transparent; } }
+  #log time { font: 12px/1.6 var(--mono); color: var(--dim); font-variant-numeric: tabular-nums; }
+  #log .who { font-weight: 600; }
+  #log .who .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; }
+  #log .arrow { color: var(--dim); font-weight: 400; }
+  #log .msg { display: block; }
+  #log code { display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 6px; background: var(--sunk); border: 1px solid var(--line); font: 11.5px/1.5 var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+  #log li.sys { color: var(--dim); font-style: italic; }
+
+  /* Crew */
+  .crew-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  h2.section { margin: 0; font: 600 22px/1.2 var(--display); }
+  .crew-head p { margin: 0; color: var(--dim); font-size: 14px; }
+  .crew { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .crew .king-slot { grid-column: span 2; }
+  .card {
+    width: 100%; height: 100%; display: grid; gap: 6px; align-content: start; text-align: left;
+    padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+  }
+  .card:hover { border-color: var(--accent); }
+  .card .top { display: flex; align-items: center; gap: 8px; }
+  .card .dot { width: 12px; height: 12px; border-radius: 4px; flex: none; }
+  .card .name { font: 600 18px/1.2 var(--display); }
+  .card .role { margin-left: auto; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--sunk); color: var(--dim); white-space: nowrap; }
+  .card .desc { font-size: 13.5px; color: var(--dim); }
+  .card .tools { display: flex; flex-wrap: wrap; gap: 4px; }
+  .card code { font: 11.5px/1.5 var(--mono); padding: 1px 6px; border-radius: 6px; background: var(--sunk); border: 1px solid var(--line); color: var(--dim); }
+  .card.king { border-color: var(--gold); background: linear-gradient(var(--gold-soft), var(--surface) 75%); }
+  .card.king .role { background: var(--gold); color: var(--surface); }
+
+  @media (max-width: 980px) {
+    .main { grid-template-columns: minmax(0, 1fr); }
+    .log { height: 320px; }
+    .crew { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    .crew { grid-template-columns: minmax(0, 1fr); }
+    .crew .king-slot { grid-column: auto; }
+    #stage { height: 440px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Bro-verse</h1>
+      <p class="lede">Bro is the king of your semester. You only ever talk to Bro, and he sends the right friend for each part of student life: deadlines, studying, grades and food. Ask him something and watch the crew work.</p>
+    </div>
+    <div class="toggles">
+      <button class="btn" id="auto" type="button" aria-pressed="true">Autoplay</button>
+      <button class="btn" id="pause" type="button" aria-pressed="false">Pause</button>
+    </div>
+  </header>
+
+  <section class="ask" aria-label="Ask Bro">
+    <div class="ask-top">
+      <span class="ask-label">Ask Bro</span>
+      <span id="busy" hidden>The crew is on it...</span>
+    </div>
+    <form class="ask-row" id="askForm">
+      <input id="askText" type="text" placeholder="Try: help me study for my midterm" autocomplete="off" aria-label="What should Bro do?">
+      <button class="btn send" id="askSend" type="submit">Send</button>
+    </form>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <div class="main">
+    <main id="stage">
+      <p id="status">Loading the Bro-verse...</p>
+      <p class="hint">Tap a character · drag to look around</p>
+    </main>
+    <aside class="log" aria-label="Mission log">
+      <div class="log-head">
+        <h2>Mission log</h2>
+        <p>Who asked whom to do what. The code names are the real tools Bro's agents call.</p>
+      </div>
+      <ol id="log" aria-live="polite"></ol>
+    </aside>
+  </div>
+
+  <section aria-labelledby="crewTitle">
+    <div class="crew-head">
+      <h2 class="section" id="crewTitle">The crew</h2>
+      <p>Tap a card to see what they do</p>
+    </div>
+    <ul class="crew" id="crew"></ul>
+  </section>
+</div>
+
+<script>
+  // Embedded in the phone app (ui/text, light-only) as broverse/index.html#light: match its theme.
+  if (location.hash === "#light") document.documentElement.dataset.theme = "light";
+</script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+// ------------------------------------------------------------------------------------------------
+// Who does what. Each role maps to a real part of Bro (the tool names are the ones in agent.js).
+const ROLES = {
+  bro: {
+    color: "#A98CDD", role: "King", tap: "I run this semester.",
+    desc: "The main agent. You only ever talk to Bro. He knows your semester, sends the right friend for each job, and tells you when it's done.",
+    tools: ["run_thread", "tell_thread", "kill_thread", "tell_user", "ask_user"],
+  },
+  astro: {
+    color: "#3E6EE0", role: "Browser", tap: "Canvas? on it.",
+    desc: "Logs into Canvas, Gradescope and your school portal, and works them like you would: clicks, types and reads the page.",
+    tools: ["navigate", "click_ref", "type_text", "snapshot"],
+  },
+  star: {
+    color: "#F7D23E", role: "Search", tap: "found last year's midterm!",
+    desc: "Finds past exams, lecture notes, office hours and anything else on the web in seconds.",
+    tools: ["search"],
+  },
+  sprout: {
+    color: "#79C9A0", role: "Memory", tap: "I know your whole schedule.",
+    desc: "Keeps your student profile: classes, professors, schedule, what you keep getting wrong, and your usual order.",
+    tools: ["MEMORY.md", "sites/*.md", "GOALS.md"],
+  },
+  triangle: {
+    color: "#8F6BDA", role: "Study plans", tap: "step one: a plan.",
+    desc: "Turns \"pass CSE 301\" into a study plan with checkpoints before every exam.",
+    tools: ["add_goal", "update_goal", "remove_goal"],
+  },
+  cloud: {
+    color: "#A9C2F2", role: "Check-ins", tap: "brief goes out at 7:45...",
+    desc: "Sleeps until it's time: the morning brief, the night-before-deadline nudge, a ping when grades post.",
+    tools: ["set_heartbeat", "update_heartbeat", "delete_heartbeat"],
+  },
+  cat: {
+    color: "#B48CE6", role: "Logins & budget", tap: "your logins are safe.",
+    desc: "Guards your campus logins and cards, watches your food budget, and only unlocks what a step needs.",
+    tools: ["unlock_wallet", "load_saved_card", "load_login", "type_saved"],
+  },
+  mushroom: {
+    color: "#E8705F", role: "Class files", tap: "one folder per class!",
+    desc: "Keeps a folder for every class: homework, slides and notes, sorted as they come in.",
+    tools: ["list_files", "upload_file", "grep", "shell"],
+  },
+};
+// Small talk while they're off duty.
+const CHAT = {
+  astro: ["Canvas moved a button again", "logged into Gradescope", "so many tabs"],
+  star: ["found last year's midterm!", "office hours are 3 to 5", "these notes are AMAZING"],
+  sprout: ["midterm is tuesday", "you're weak on recursion", "noted your schedule"],
+  triangle: ["3 study sessions, planned", "step one: flashcards", "precisely on track"],
+  cloud: ["brief goes out at 7:45", "five more minutes...", "zzz... deadline tomorrow"],
+  cat: ["$6 left for snacks", "passwords locked up", "you're welcome"],
+  mushroom: ["filed your lecture slides", "HW3.pdf is safe", "one folder per class"],
+};
+const HI = ["hey!", "yo", "hi hi", "sup"];
+const OK = ["on it!", "you got it", "aye aye", "leave it to me"];
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+
+// ------------------------------------------------------------------------------------------------
+// Scene
+const stage = document.getElementById("stage");
+const status = document.getElementById("status");
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+stage.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.9;
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 200);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.enableZoom = false;
+controls.maxPolarAngle = Math.PI * 0.45;
+controls.minPolarAngle = Math.PI * 0.12;
+controls.target.set(0, 0.6, 0.4);
+
+const key = new THREE.DirectionalLight("#ffffff", 1.5);
+key.position.set(-5, 12, 9);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.radius = 5;
+Object.assign(key.shadow.camera, { left: -14, right: 14, top: 10, bottom: -10, far: 40 });
+scene.add(key);
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.ShadowMaterial({ opacity: 0.16 }));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// Bro's dais: a low gold platform at the back of the stage.
+const THRONE = { x: 0, z: -3.2, h: 0.16 };
+const dais = new THREE.Mesh(
+  new THREE.CylinderGeometry(1.45, 1.6, THRONE.h, 72),
+  new THREE.MeshStandardMaterial({ color: "#E9C46A", roughness: 0.45, metalness: 0.35 }),
+);
+dais.position.set(THRONE.x, THRONE.h / 2, THRONE.z);
+dais.castShadow = true;
+dais.receiveShadow = true;
+scene.add(dais);
+
+const area = { x: 7, z: 3.4 };
+function fit() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h, false);
+  const aspect = w / h;
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+  area.x = Math.max(4.6, Math.min(9, 4.8 * aspect));
+  area.z = aspect < 1 ? 5.4 : 4.4;
+  const halfW = area.x + 1.8;
+  const dist = Math.max(19, halfW / (Math.tan(THREE.MathUtils.degToRad(15)) * aspect) * 1.1);
+  camera.position.copy(controls.target).addScaledVector(new THREE.Vector3(0, 0.82, 1).normalize(), dist);
+  controls.update();
+}
+new ResizeObserver(fit).observe(stage);
+
+// Where each crew member goes to do their work (fractions of the play area).
+const STATIONS = {
+  astro: [-0.82, 0.5], star: [-0.42, 0.95], sprout: [-0.9, -0.45], triangle: [0.42, 0.95],
+  cloud: [0.9, -0.45], cat: [0.82, 0.5], mushroom: [0.0, 1.05],
+};
+const station = (slug) => ({ x: STATIONS[slug][0] * area.x, z: STATIONS[slug][1] * area.z });
+// Spots in front of the dais where the crew stands to take orders and report back.
+const SLOTS = [[-2.0, 0.9], [2.0, 0.9], [-3.5, 0.3], [3.5, 0.3], [-2.9, 2.1], [2.9, 2.1]].map(([x, z]) => ({ x: THRONE.x + x, z: THRONE.z + z, who: null }));
+
+// ------------------------------------------------------------------------------------------------
+// Sim-time waits, so Pause really pauses everything.
+let now = 0;
+const timers = [];
+const wait = (s) => new Promise((r) => timers.push({ at: now + s, r }));
+function runTimers() {
+  for (let i = timers.length - 1; i >= 0; i--) if (now >= timers[i].at) { timers[i].r(); timers.splice(i, 1); }
+}
+
+class Agent {
+  constructor(meta, gltf) {
+    this.meta = meta;
+    this.slug = meta.slug;
+    this.role = ROLES[meta.slug];
+    this.root = gltf.scene;
+    this.root.userData.agent = this;
+    this.root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+    this.radius = Math.max(0.75, meta.width * 0.42);
+    this.height = meta.height;
+    this.mixer = new THREE.AnimationMixer(this.root);
+    this.actions = {};
+    for (const clip of gltf.animations) this.actions[clip.name] = this.mixer.clipAction(clip);
+    this.current = null;
+    this.target = null;
+    this.faceTo = null;
+    this.busy = null;          // null = free time · "job" = working for Bro · a Script = chatting · "show" = showing off
+    this.next = 0;
+    this.baseSpeed = this.speed = rand(1.25, 1.5);
+    this.bubble = document.createElement("div");
+    this.bubble.className = "bubble" + (this.slug === "bro" ? " king" : "");
+    this.bubble.hidden = true;
+    stage.appendChild(this.bubble);
+    this.bubbleUntil = 0;
+    this.play("Idle", 0);
+    this.actions.Idle.time = Math.random() * 3;
+  }
+  get pos() { return this.root.position; }
+  play(name, fade = 0.3) {
+    const next = this.actions[name];
+    if (!next || next === this.current) return;
+    next.reset().play();
+    if (this.current) this.current.crossFadeTo(next, fade, false);
+    this.current = next;
+  }
+  clipLength(name) { return this.actions[name]?.getClip().duration ?? 1.5; }
+  goTo(x, z, cb) { this.target = { x, z, cb }; this.faceTo = null; this.play("Walk", 0.25); }
+  walk(x, z) {
+    const d = Math.hypot(x - this.pos.x, z - this.pos.z);
+    return Promise.race([new Promise((r) => this.goTo(x, z, r)), wait(d / this.speed + 4)]).then(() => {
+      if (this.target) { this.target = null; this.play("Idle", 0.3); }
+    });
+  }
+  hurry(on) {            // on an errand: walk faster, and step faster to match
+    this.speed = this.baseSpeed * (on ? 2.1 : 1);
+    this.actions.Walk.timeScale = on ? 1.7 : 1;
+  }
+  stop() { if (this.target) { this.target = null; this.play("Idle", 0.3); } }
+  face(o) { this.faceTo = o.pos ? { x: o.pos.x, z: o.pos.z } : o; }
+  say(text, ms = 2200) {
+    this.bubble.textContent = text;
+    this.bubble.hidden = false;
+    this.bubble.style.opacity = "1";
+    this.bubbleUntil = now + ms / 1000;
+  }
+  update(dt) {
+    let yawGoal = null;
+    if (this.target) {
+      const dx = this.target.x - this.pos.x, dz = this.target.z - this.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 0.08) {
+        const cb = this.target.cb;
+        this.target = null;
+        this.play("Idle", 0.3);
+        cb?.();
+      } else {
+        const step = Math.min(d, this.speed * dt);
+        this.pos.x += (dx / d) * step;
+        this.pos.z += (dz / d) * step;
+        yawGoal = Math.atan2(dx, dz);
+      }
+    }
+    if (yawGoal === null && this.faceTo) {
+      yawGoal = Math.atan2(this.faceTo.x - this.pos.x, this.faceTo.z - this.pos.z);
+      if (this.slug !== "bro") yawGoal *= 0.7;     // cheat toward the camera so faces stay visible
+    }
+    if (yawGoal === null) yawGoal = this.root.rotation.y * 0.97;
+    const diff = Math.atan2(Math.sin(yawGoal - this.root.rotation.y), Math.cos(yawGoal - this.root.rotation.y));
+    this.root.rotation.y += diff * Math.min(1, dt * 7);
+    this.mixer.update(dt);
+    if (!this.bubble.hidden && now > this.bubbleUntil) {
+      this.bubble.style.opacity = "0";
+      if (now > this.bubbleUntil + 0.3) this.bubble.hidden = true;
+    }
+  }
+  freeTime() {
+    if (this.busy || this.target || now < this.next) return;
+    if (this.slug === "bro") {            // the king stays on his dais
+      const r = Math.random();
+      this.play(r < 0.2 ? "Think" : r < 0.28 ? "Special" : "Idle", 0.35);
+      this.faceTo = null;
+      this.next = now + rand(3, 6);
+      return;
+    }
+    const r = Math.random();
+    if (r < 0.65) {
+      const p = randomSpot();
+      this.goTo(p.x, p.z, () => { this.next = now + rand(1.2, 3.5); });
+    } else if (r < 0.8) {
+      this.play("Think", 0.35);
+      this.next = now + rand(2.5, 4);
+    } else {
+      this.play("Idle", 0.35);
+      this.next = now + rand(2, 4);
+    }
+  }
+}
+
+// A roomy random spot in the yard, away from the dais.
+function randomSpot() {
+  let best = null, bestRoom = -1;
+  for (let i = 0; i < 8; i++) {
+    const p = { x: rand(-area.x, area.x), z: rand(0.5, area.z) };   // the front yard; the space by the dais is for errands
+    if (Math.hypot(p.x - THRONE.x, p.z - THRONE.z) < 3.5) continue;
+    const room = Math.min(...agents.map((a) => Math.hypot(a.pos.x - p.x, a.pos.z - p.z)));
+    if (room > bestRoom) { best = p; bestRoom = room; }
+  }
+  return best || { x: rand(-area.x, area.x), z: rand(0, area.z) };
+}
+
+// ------------------------------------------------------------------------------------------------
+// Mission log
+const logEl = document.getElementById("log");
+function clockText() {
+  const s = Math.floor(now);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function log(from, to, msg, tool) {
+  const li = document.createElement("li");
+  li.className = "new";
+  const time = document.createElement("time");
+  time.textContent = clockText();
+  const body = document.createElement("div");
+  const who = document.createElement("span");
+  who.className = "who";
+  const addName = (slug) => {
+    if (slug === "you") { who.append("You"); return; }
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.background = ROLES[slug].color;
+    who.append(dot, bySlug[slug]?.meta.name || slug);
+  };
+  addName(from);
+  if (to) {
+    const arrow = document.createElement("span");
+    arrow.className = "arrow";
+    arrow.textContent = " → ";
+    who.append(arrow);
+    addName(to);
+  }
+  const m = document.createElement("span");
+  m.className = "msg";
+  m.textContent = msg;
+  body.append(who, m);
+  if (tool) {
+    const c = document.createElement("code");
+    c.textContent = tool;
+    body.append(c);
+  }
+  li.append(time, body);
+  logEl.append(li);
+  while (logEl.children.length > 80) logEl.firstChild.remove();
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function logSys(text) {
+  const li = document.createElement("li");
+  li.className = "sys";
+  const time = document.createElement("time");
+  time.textContent = clockText();
+  const body = document.createElement("div");
+  body.textContent = text;
+  li.append(time, body);
+  logEl.append(li);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ------------------------------------------------------------------------------------------------
+// The king's routines. Bro handles one conversation at a time, so these queue up.
+let broQueue = Promise.resolve();
+function withBro(fn) {
+  const p = broQueue.then(fn);
+  broQueue = p.catch(() => {});
+  return p;
+}
+const CAMERA_SPOT = { x: 0, z: 30 };
+
+function broSays(text, tool = "tell_user") {
+  return withBro(async () => {
+    bro.faceTo = CAMERA_SPOT;
+    bro.play("Talk");
+    bro.say(text, 2800);
+    log("bro", "you", text, tool);
+    await wait(2.8);
+    bro.play("Idle");
+  });
+}
+
+async function takeSlot(a) {
+  for (;;) {
+    const free = SLOTS.filter((s) => !s.who).sort((p, q) => Math.hypot(p.x - a.pos.x, p.z - a.pos.z) - Math.hypot(q.x - a.pos.x, q.z - a.pos.z))[0];
+    if (free) { free.who = a; return free; }
+    await wait(0.4);
+  }
+}
+const releaseSlot = (s) => { s.who = null; };
+
+// One crew member's errand: come to the dais, get the order, go work, come back and report.
+async function job(slug, o) {
+  const a = bySlug[slug];
+  if (a.busy instanceof Script) a.busy.finish();
+  a.busy = "job";
+  a.hurry(true);
+  let slot = await takeSlot(a);
+  await a.walk(slot.x, slot.z);
+  await withBro(async () => {
+    bro.face(a); a.face(bro);
+    bro.play("Talk"); a.play("Listen");
+    bro.say(o.order, 2000);
+    log("bro", slug, o.order, o.orderTool || `run_thread("${o.order}")`);
+    await wait(2.0);
+    bro.play("Idle");
+    a.play("Wave"); a.say(pick(OK), 1100);
+    await wait(0.9);
+  });
+  releaseSlot(slot);
+  const st = station(slug);
+  await a.walk(st.x, st.z);
+  a.faceTo = CAMERA_SPOT;
+  a.play(o.clip || "Think", 0.25);
+  a.say(o.work, (o.dur || 2.6) * 1000);
+  log(slug, null, o.work, o.tool);
+  await wait(o.dur || 2.6);
+  a.play("Idle");
+  slot = await takeSlot(a);
+  await a.walk(slot.x, slot.z);
+  await withBro(async () => {
+    bro.face(a); a.face(bro);
+    a.play("Talk"); bro.play("Listen");
+    a.say(o.result, 2300);
+    log(slug, "bro", o.result, o.resultTool || null);
+    await wait(2.2);
+    a.play("Idle"); bro.play("Idle");
+  });
+  releaseSlot(slot);
+  a.play("Jump", 0.15);
+  await wait(a.clipLength("Jump"));
+  a.hurry(false);
+  a.busy = null;
+  a.next = now + rand(0.5, 2);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Things you can ask. Each is what Bro would actually do, step by step.
+const SCENARIOS = [
+  {
+    label: "What's due this week?",
+    run: async () => {
+      await broSays("Let me check all your classes.", "no_reply");
+      await Promise.all([
+        job("astro", { order: "check Canvas for due dates", work: "canvas.school.edu...", tool: 'load_login("canvas")  navigate("canvas.school.edu")', result: "HW3 Friday, midterm Tuesday" }),
+        job("mushroom", { order: "grab the HW3 PDF", work: "saving HW3.pdf...", tool: 'upload_file("CSE 301/HW3.pdf")', result: "HW3.pdf is in your CSE 301 folder" }),
+      ]);
+      await broSays("CSE 301 HW3 is due Friday and your MATH 220 midterm is Tuesday. The PDF's in your folder.");
+    },
+  },
+  {
+    label: "Help me study for my midterm",
+    run: async () => {
+      await broSays("Let's get you ready.", "no_reply");
+      await job("sprout", { order: "what do they keep getting wrong?", work: "checking their notes...", tool: "read MEMORY.md", result: "lost points on recursion, twice" });
+      await Promise.all([
+        job("star", { order: "find past midterms with recursion", clip: "Special", work: "searching...", tool: 'search("CSE 301 past midterm recursion")', result: "found 2 past exams with answers", dur: 2.2 }),
+        job("mushroom", { order: "pull the recursion lecture slides", work: "digging through slides...", tool: 'grep("recursion", "CSE 301/")', result: "lectures 7 and 8 cover it" }),
+      ]);
+      await job("triangle", { order: "make a plan before Tuesday", work: "3 sessions, 45 min each", tool: 'add_goal("CSE 301 midterm: 3 recursion sessions")', result: "tonight, Sunday, Monday" });
+      await broSays("I made a 3-session plan on recursion with 2 past exams. First session tonight at 8?", "ask_user");
+    },
+  },
+  {
+    label: "Did my HW2 grade post?",
+    run: async () => {
+      await broSays("Checking now.", "no_reply");
+      await job("astro", { order: "check Gradescope for HW2", work: "gradescope.com...", tool: 'load_login("gradescope")  navigate("gradescope.com")', result: "92/100, lost points on Q4" });
+      await job("sprout", { order: "note what they missed", clip: "Special", work: "writing it down...", tool: "edit MEMORY.md", result: "noted: induction proofs", dur: 2.4 });
+      await broSays("92 on HW2! You lost points on Q4, induction. Want a few practice problems?", "ask_user");
+    },
+  },
+  {
+    label: "Order dinner, I'm studying late",
+    run: async () => {
+      await broSays("Brain food, coming up.", "no_reply");
+      await job("sprout", { order: "what do they usually get?", work: "reading my notes...", tool: "read sites/chipotle.com.md", result: "veggie burrito bowl, they're vegetarian" });
+      await job("astro", { order: "order it to their dorm", work: "chipotle.com...", tool: 'navigate("chipotle.com")  type_text("Warren Hall, room 214")', result: "cart's ready: $14.20" });
+      await job("cat", { order: "pay if it fits the budget", clip: "Special", work: "checking the budget...", tool: 'load_saved_card("Visa ending 4242")', result: "paid, $5.80 left this week", dur: 2.2 });
+      await broSays("Burrito bowl's on the way to Warren Hall, about 25 minutes. You've got $5.80 left in this week's food budget.");
+    },
+  },
+  {
+    label: "Brief me every morning",
+    run: async () => {
+      await broSays("Sure thing.", "no_reply");
+      await job("sprout", { order: "what's on their schedule?", work: "reading my notes...", tool: "read MEMORY.md", result: "3 classes, earliest at 9:30" });
+      await job("cloud", { order: "wake up before class every weekday", clip: "Special", work: "alarm set for 7:45...", tool: 'set_heartbeat("weekdays 7:45", "morning brief")', result: "I'll brief them at 7:45", dur: 2.7 });
+      await broSays("Every weekday at 7:45 you'll get your classes, what's due, and anything new on Canvas.");
+    },
+  },
+];
+
+// Anything typed: route to the closest scenario, or send Search + Browser out for it.
+function routeTyped(text) {
+  const t = text.toLowerCase();
+  const find = (re) => SCENARIOS.find((s) => re.test(s.label.toLowerCase()));
+  if (/grade|score|gradescope|posted/.test(t)) return find(/grade/);
+  if (/study|exam|midterm|final|quiz|test|practice|review/.test(t)) return find(/study/);
+  if (/due|homework|hw|deadline|assignment|canvas/.test(t)) return find(/due/);
+  if (/food|dinner|lunch|order|hungry|eat|pizza|chipotle/.test(t)) return find(/dinner/);
+  if (/every|remind|daily|morning|brief|schedule|alarm/.test(t)) return find(/morning/);
+  if (/remember|i'm |i am |i like|i prefer|allergic|my major/.test(t)) {
+    return {
+      label: text,
+      run: async () => {
+        await broSays("Noted!", "no_reply");
+        await job("sprout", { order: `remember: "${text}"`, clip: "Special", work: "writing it down...", tool: "edit MEMORY.md", result: "saved for good", dur: 2.4 });
+        await broSays("Got it. I'll remember that.");
+      },
+    };
+  }
+  return {
+    label: text,
+    run: async () => {
+      await broSays("On it.", "no_reply");
+      await Promise.all([
+        job("star", { order: `look up: ${text}`, clip: "Special", work: "searching...", tool: `search("${text}")`, result: "found a few good options", dur: 2.2 }),
+        job("astro", { order: "open the best result and read it", work: "reading the page...", tool: "navigate(top result)  snapshot()", result: "checked it, looks solid" }),
+      ]);
+      await broSays("Here's what I found. Want me to go further?", "ask_user");
+    },
+  };
+}
+
+let running = false;
+let nextAuto = 4;
+let autoIndex = 0;
+const busyEl = document.getElementById("busy");
+async function runScenario(sc, typed) {
+  if (running || !agents.length || !sc) return;
+  running = true;
+  setAskEnabled(false);
+  for (const s of [...scripts]) s.finish();
+  bro.busy = "job";
+  log("you", "bro", typed || sc.label);
+  try {
+    await sc.run();
+  } finally {
+    bro.busy = null;
+    bro.next = now + 3;
+    running = false;
+    setAskEnabled(true);
+    nextAuto = now + 14;
+  }
+}
+function setAskEnabled(on) {
+  busyEl.hidden = on;
+  document.getElementById("askSend").disabled = !on;
+  document.querySelectorAll("#chips .chip").forEach((c) => { c.disabled = !on; });
+}
+
+// ------------------------------------------------------------------------------------------------
+// Off-duty small talk between two crew members.
+class Script {
+  constructor(agents, steps) {
+    this.agents = agents;
+    this.steps = steps;
+    this.i = -1;
+    this.at = 0;
+    this.started = false;
+    for (const a of agents) a.busy = this;
+  }
+  start() { this.started = true; this.i = -1; this.at = now; }
+  tick() {
+    if (!this.started || now < this.at) return;
+    this.i++;
+    if (this.i >= this.steps.length) { this.finish(); return; }
+    const s = this.steps[this.i];
+    s.run?.();
+    this.at = now + s.dur;
+  }
+  finish() {
+    for (const a of this.agents) {
+      if (a.busy === this) { a.busy = null; a.faceTo = null; a.stop(); a.play("Idle", 0.35); a.next = now + rand(0.8, 2.5); }
+    }
+    scripts.delete(this);
+  }
+}
+const scripts = new Set();
+
+function meet(a, b) {
+  const mx = THREE.MathUtils.clamp(a.pos.x * 0.8 + b.pos.x * 0.2, -area.x + 1, area.x - 1);
+  const mz = THREE.MathUtils.clamp(a.pos.z * 0.8 + b.pos.z * 0.2, -0.4, area.z - 0.5);
+  const sx = b.pos.x >= a.pos.x ? 1 : -1;
+  const gap = (a.radius + b.radius) * 0.88 + 0.1;
+  const steps = [
+    { dur: 0.5, run: () => { a.face(b); b.face(a); a.play("Wave"); b.play("Wave"); a.say(pick(HI), 1500); } },
+    { dur: 1.3, run: () => b.say(pick(HI), 1300) },
+    { dur: 2.4, run: () => { a.play("Talk"); b.play("Listen"); a.say(pick(CHAT[a.slug]), 2200); } },
+    { dur: 2.4, run: () => { b.play("Talk"); a.play("Listen"); b.say(pick(CHAT[b.slug]), 2200); } },
+    { dur: a.clipLength("Jump") + 0.1, run: () => { a.play("Jump", 0.15); b.play("Jump", 0.15); } },
+  ];
+  const s = new Script([a, b], steps);
+  scripts.add(s);
+  let arrived = 0;
+  const arrive = (me, other) => () => { me.face(other); if (++arrived === 2) s.start(); };
+  a.goTo(mx - sx * gap / 2, mz, arrive(a, b));
+  b.goTo(mx + sx * gap / 2, mz, arrive(b, a));
+  wait(9).then(() => { if (!s.started && scripts.has(s)) { a.stop(); b.stop(); a.face(b); b.face(a); s.start(); } });
+}
+
+let nextMeet = 3;
+function smallTalk() {
+  if (running || now < nextMeet) return;
+  nextMeet = now + rand(4, 7);
+  if (scripts.size >= 1) return;
+  const free = agents.filter((a) => !a.busy && a.slug !== "bro");
+  if (free.length < 2) return;
+  const a = pick(free);
+  const b = free.filter((x) => x !== a).sort((p, q) => p.pos.distanceTo(a.pos) - q.pos.distanceTo(a.pos))[0];
+  meet(a, b);
+}
+
+function show(a) {
+  if (a.busy === "job") { a.say(a.role.tap, 1400); return; }   // busy working: just a quick line
+  if (a.busy instanceof Script) a.busy.finish();
+  a.stop();
+  a.busy = "show";
+  a.faceTo = CAMERA_SPOT;
+  a.play("Special", 0.2);
+  a.say(a.role.tap, 1800);
+  const len = a.clipLength("Special") * (a.slug === "astro" || a.slug === "cloud" ? 1 : 2);
+  wait(len).then(() => { if (a.busy === "show") { a.busy = null; a.faceTo = null; a.play("Idle", 0.3); a.next = now + 1.5; } });
+}
+
+// Keep them from walking through each other, and off the dais.
+function separate() {
+  const fixed = (a) => a.slug === "bro" || (a.busy && !a.target);
+  for (let i = 0; i < agents.length; i++) {
+    for (let j = i + 1; j < agents.length; j++) {
+      const a = agents[i], b = agents[j];
+      if (a.busy && a.busy === b.busy && a.busy !== "job") continue;
+      const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z;
+      const d = Math.hypot(dx, dz) || 0.001;
+      const min = (a.radius + b.radius) * 0.8;
+      if (d >= min) continue;
+      const fa = fixed(a), fb = fixed(b);
+      if (fa && fb) continue;
+      const push = (min - d) / 2;
+      const ka = fa ? 0 : fb ? 2 : 1, kb = fb ? 0 : fa ? 2 : 1;
+      a.pos.x -= (dx / d) * push * ka; a.pos.z -= (dz / d) * push * ka;
+      b.pos.x += (dx / d) * push * kb; b.pos.z += (dz / d) * push * kb;
+    }
+  }
+  for (const a of agents) {
+    if (a.slug === "bro") continue;
+    a.pos.x = THREE.MathUtils.clamp(a.pos.x, -area.x - 1, area.x + 1);
+    a.pos.z = THREE.MathUtils.clamp(a.pos.z, THRONE.z + 0.4, area.z + 1);
+    const t = Math.hypot(a.pos.x - THRONE.x, a.pos.z - THRONE.z);
+    const r = 1.6 + a.radius * 0.6;
+    if (t < r) {
+      const k = r / (t || 0.001);
+      a.pos.x = THRONE.x + (a.pos.x - THRONE.x) * k;
+      a.pos.z = THRONE.z + (a.pos.z - THRONE.z) * k;
+    }
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+const tmp = new THREE.Vector3();
+function placeBubbles() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  for (const a of agents) {
+    if (a.bubble.hidden) continue;
+    tmp.set(a.pos.x, a.pos.y + a.height + 0.35, a.pos.z).project(camera);
+    a.bubble.style.left = ((tmp.x + 1) / 2 * w).toFixed(1) + "px";
+    a.bubble.style.top = ((1 - tmp.y) / 2 * h).toFixed(1) + "px";
+  }
+}
+
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+let downAt = null;
+renderer.domElement.addEventListener("pointerdown", (e) => { downAt = { x: e.clientX, y: e.clientY }; });
+renderer.domElement.addEventListener("pointerup", (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 6) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects(agents.map((a) => a.root), true)[0];
+  let o = hit?.object;
+  while (o && !o.userData.agent) o = o.parent;
+  if (o) show(o.userData.agent);
+});
+
+// ------------------------------------------------------------------------------------------------
+const agents = [];
+const bySlug = {};
+let bro = null;
+let paused = false;
+
+function buildCrewCards() {
+  const crew = document.getElementById("crew");
+  for (const slug of ["bro", "astro", "star", "sprout", "triangle", "cloud", "cat", "mushroom"]) {
+    const a = bySlug[slug];
+    if (!a) continue;
+    const r = ROLES[slug];
+    const li = document.createElement("li");
+    if (slug === "bro") li.className = "king-slot";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "card" + (slug === "bro" ? " king" : "");
+    b.id = "card-" + slug;
+    const top = document.createElement("span");
+    top.className = "top";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.background = r.color;
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = a.meta.name;
+    const role = document.createElement("span");
+    role.className = "role";
+    role.textContent = r.role;
+    top.append(dot, name, role);
+    const desc = document.createElement("span");
+    desc.className = "desc";
+    desc.textContent = r.desc;
+    const tools = document.createElement("span");
+    tools.className = "tools";
+    for (const t of r.tools) { const c = document.createElement("code"); c.textContent = t; tools.append(c); }
+    b.append(top, desc, tools);
+    b.addEventListener("click", () => show(a));
+    li.append(b);
+    crew.append(li);
+  }
+}
+
+function buildChips() {
+  const chips = document.getElementById("chips");
+  for (const sc of SCENARIOS) {
+    const c = document.createElement("button");
+    c.type = "button";
+    c.className = "chip";
+    c.textContent = sc.label;
+    c.addEventListener("click", () => runScenario(sc));
+    chips.append(c);
+  }
+  document.getElementById("askForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("askText");
+    const text = input.value.trim();
+    if (!text || running) return;
+    input.value = "";
+    runScenario(routeTyped(text), text);
+  });
+}
+
+async function load() {
+  const { characters } = await (await fetch("models.json")).json();
+  const loader = new GLTFLoader();
+  const yard = characters.filter((m) => m.slug !== "bro");
+  for (const meta of characters) {
+    const bytes = Uint8Array.from(atob(meta.glb), (c) => c.charCodeAt(0));
+    const gltf = await loader.parseAsync(bytes.buffer, "");
+    const a = new Agent(meta, gltf);
+    if (meta.slug === "bro") {
+      a.pos.set(THRONE.x, THRONE.h, THRONE.z);
+      bro = a;
+    } else {
+      const i = yard.indexOf(meta);
+      a.pos.set((i / (yard.length - 1) - 0.5) * 2 * Math.min(area.x, 6.5), 0, i % 2 ? 0.6 : 2.0);
+      a.next = rand(0.5, 3);
+    }
+    scene.add(a.root);
+    agents.push(a);
+    bySlug[meta.slug] = a;
+  }
+  buildCrewCards();
+  buildChips();
+  status.hidden = true;
+  logSys("Bro is listening. Pick something to ask him, or just watch.");
+  // Dev only: ?sim=20 fast-forwards 20 seconds (for screenshots).
+  const q = new URLSearchParams(location.search);
+  fit();
+  for (let i = 0; i < Number(q.get("sim") || 0) * 30; i++) { step(1 / 30); await Promise.resolve(); }
+}
+window.broverse = { agents, step: (dt) => step(dt), runScenario: (i) => runScenario(SCENARIOS[i]) };   // console/debug handle
+load().catch(() => { status.textContent = "The characters couldn't load. Refresh the page to try again."; });
+
+const autoBtn = document.getElementById("auto");
+autoBtn.addEventListener("click", () => autoBtn.setAttribute("aria-pressed", String(autoBtn.getAttribute("aria-pressed") !== "true")));
+const pauseBtn = document.getElementById("pause");
+pauseBtn.addEventListener("click", () => {
+  paused = !paused;
+  pauseBtn.setAttribute("aria-pressed", String(paused));
+  pauseBtn.textContent = paused ? "Play" : "Pause";
+});
+
+function step(dt) {
+  if (paused || !agents.length) return;
+  now += dt;
+  runTimers();
+  if (!running && autoBtn.getAttribute("aria-pressed") === "true" && now > nextAuto) {
+    runScenario(SCENARIOS[autoIndex++ % SCENARIOS.length]);
+  }
+  smallTalk();
+  for (const a of agents) a.freeTime();
+  for (const s of [...scripts]) s.tick();
+  for (const a of agents) a.update(dt);
+  separate();
+}
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  step(Math.min(clock.getDelta(), 0.05));
+  controls.update();
+  renderer.render(scene, camera);
+  placeBubbles();
+});
+</script>
+</body>
+</html>

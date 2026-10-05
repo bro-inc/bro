@@ -202,6 +202,10 @@
   </section>
 </div>
 
+<script>
+  // Embedded in the phone app (ui/text, light-only) as broverse/index.html#light: match its theme.
+  if (location.hash === "#light") document.documentElement.dataset.theme = "light";
+</script>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",

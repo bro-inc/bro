@@ -48,6 +48,10 @@
           <div class="header-status" id="headerStatus">Online</div>
         </div>
       </div>
+      <!-- Opens the Bro-verse: Bro and his 3D crew (broverse/, built from bro-verse/ in the repo). -->
+      <button class="mode-toggle-btn broverse-btn" id="broverseBtn" type="button" aria-label="Open the Bro-verse">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M3.5 8.5l4.2 3.6L12 5l4.3 7.1 4.2-3.6-1.7 9.5H5.2z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.4 20h13.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
       <!-- Wipes this account's memory/reminders/onboarding/history back to blank (server.js
            /account/reset) — for repeatedly re-testing first-contact flows without switching
            accounts. -->
@@ -217,6 +221,20 @@
       <div style="width:34px"></div>
     </header>
     <main class="memory-file-body"><pre id="memoryFileContent"></pre></main>
+  </div>
+
+  <!-- Bro-verse — the 3D crew page (broverse/index.html) in a full-screen frame. The frame only
+       loads while this screen is open and is blanked on close, so the WebGL scene never runs in
+       the background. -->
+  <div class="broverse-screen hidden" id="broverseScreen">
+    <header class="threads-header">
+      <button class="signout-btn" id="broverseBackBtn" type="button" aria-label="Back to chat">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="threads-header-name">Bro-verse</div>
+      <div style="width:34px"></div>
+    </header>
+    <iframe class="broverse-frame" id="broverseFrame" title="Bro-verse"></iframe>
   </div>
 
   <!-- Bottom tab bar — switches between the chat, threads, and memory screens (all text-mode-only;

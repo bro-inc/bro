@@ -218,6 +218,8 @@ async function signOut() {
   memoryFileScreen.classList.add("hidden");
   bottomTabs.classList.add("hidden");
   voiceScreen.classList.add("hidden"); // in case sign-out happens while in voice mode
+  document.getElementById("broverseScreen").classList.add("hidden");
+  document.getElementById("broverseFrame").src = "about:blank";
   loginScreen.classList.remove("hidden");
 }
 
@@ -321,6 +323,20 @@ function applyTab(tab) {
   if (isThreads) refreshThreads();
   if (isMemory) refreshMemory();
 }
+// Bro-verse — crown button in the chat header opens the 3D crew page full screen. Loaded on open
+// and blanked on close, so its WebGL scene and ~8 MB of models only cost anything while it's up.
+const broverseBtn = document.getElementById("broverseBtn");
+const broverseScreen = document.getElementById("broverseScreen");
+const broverseFrame = document.getElementById("broverseFrame");
+broverseBtn.addEventListener("click", () => {
+  broverseFrame.src = "broverse/index.html#light";   // the app is light-only; the page follows
+  broverseScreen.classList.remove("hidden");
+});
+document.getElementById("broverseBackBtn").addEventListener("click", () => {
+  broverseScreen.classList.add("hidden");
+  broverseFrame.src = "about:blank";
+});
+
 tabChatBtn.addEventListener("click", () => applyTab("chat"));
 tabThreadsBtn.addEventListener("click", () => applyTab("threads"));
 tabMemoryBtn.addEventListener("click", () => applyTab("memory"));

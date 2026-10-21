@@ -12,7 +12,7 @@ import { getUserTimezone } from "./userSettings.js";
 const BUDGET_ROOT = path.join(process.cwd(), "data", "budget");
 fs.mkdirSync(BUDGET_ROOT, { recursive: true });
 
-export const DEFAULT_DAILY_BUDGET_USD = Number(process.env.DAILY_BUDGET_USD ?? 1);
+export const DEFAULT_DAILY_BUDGET_USD = Number(process.env.DAILY_BUDGET_USD ?? 0.5);
 
 function safeUserId(userId) {
   if (!userId) throw new Error("userId is required for every budget operation.");
@@ -37,8 +37,12 @@ function load(userId) {
   } catch {}
   const day = today(userId);
   const limitUsd = Number.isFinite(state.limitUsd) ? state.limitUsd : DEFAULT_DAILY_BUDGET_USD;
-  if (state.day !== day) return { limitUsd, day, spentUsd: 0, calls: 0, overHandled: false, noticeGiven: false };
-  return { limitUsd, day, spentUsd: 0, calls: 0, overHandled: false, noticeGiven: false, ...state };
+  // reopenPending: the model was told it ran out, and the budget has since reopened (new day here,
+  // a raised cap in setDailyLimit) — it still needs telling it has money again.
+  if (state.day !== day) {
+    return { limitUsd, day, spentUsd: 0, calls: 0, overHandled: false, noticeGiven: false, reopenPending: !!(state.noticeGiven || state.reopenPending) };
+  }
+  return { limitUsd, day, spentUsd: 0, calls: 0, overHandled: false, noticeGiven: false, reopenPending: false, ...state };
 }
 
 function save(userId, state) {
@@ -88,6 +92,7 @@ export function setDailyLimit(userId, limitUsd) {
   const s = load(userId);
   s.limitUsd = Math.max(0, Math.round(Number(limitUsd) * 10000) / 10000);
   if (!isOver(s)) {
+    if (s.noticeGiven) s.reopenPending = true;
     s.overHandled = false;
     s.noticeGiven = false;
   }
@@ -104,5 +109,16 @@ export function budgetNoticePending(userId) {
 export function markBudgetNoticeGiven(userId) {
   const s = load(userId);
   s.noticeGiven = true;
+  save(userId, s);
+}
+
+// True once after a budget the model was told had run out has reopened, until it's been told.
+export function budgetReopenPending(userId) {
+  return load(userId).reopenPending && !isOverBudget(userId);
+}
+
+export function markBudgetReopenGiven(userId) {
+  const s = load(userId);
+  s.reopenPending = false;
   save(userId, s);
 }

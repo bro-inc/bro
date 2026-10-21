@@ -175,13 +175,13 @@ becomes a real workspace file only when Bro saves it with `save_photo`, under a 
 after that any thread can attach or send it with `upload_file`.
 
 ## Daily budget (`budget.js`)
-A per-user daily cap on LLM spend (default `DAILY_BUDGET_USD`, $1). Every completion's estimated
+A per-user daily cap on LLM spend (default `DAILY_BUDGET_USD`, $0.50). Every completion's estimated
 cost from `callLlm` (cached vs uncached input priced separately via `PRICING`) adds to today's
 total under `data/budget/`; "today" is the person's own calendar day (their timezone), so it
 reopens at their midnight. Crossing it (or lowering the cap below today's spend) kills every
 thread and queues a notice; the main agent gets exactly one more turn to tell them, then no LLM
 call goes out — a message gets a fixed reply, proactive wake-ups stay silent — until it reopens or
-they raise the cap. Background passes (memory updater, thread compaction) are refused too. Shown
+they raise the cap; when it reopens (cap raised or new day), the main agent's next turn is told it has budget again, since its history still says it ran out. Background passes (memory updater, thread compaction) are refused too. Shown
 on the Threads tab as a progress bar with an editable cap (`POST /budget/get|set`). An estimate,
 not the provider's bill; browser-session cost isn't counted.
 

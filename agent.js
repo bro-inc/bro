@@ -9,7 +9,7 @@ import { webSearch } from "./search.js";
 import { listHeartbeats, addHeartbeat, updateHeartbeat, deleteHeartbeat, onHeartbeatDue, ensurePulseSeeded } from "./heartbeats.js";
 import { loadHistory, saveHistory, deleteHistory, listAllUserIds } from "./conversationHistoryStore.js";
 import { getUserTimezone } from "./userSettings.js";
-import { recordSpend, isOverBudget, claimOverHandling, budgetNoticePending, markBudgetNoticeGiven } from "./budget.js";
+import { recordSpend, isOverBudget, claimOverHandling, budgetNoticePending, markBudgetNoticeGiven, budgetReopenPending, markBudgetReopenGiven } from "./budget.js";
 import {
   readGlobalMemory,
   readSiteMemory,
@@ -1967,6 +1967,7 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // notice hasn't gone out yet — to tell them; after that no LLM call happens at all until it
   // reopens: a message gets a fixed reply, a proactive wake-up stays silent.
   let budgetNoticeTurn = false;
+  let budgetReopenedTurn = false;
   if (isOverBudget(userId)) {
     if (claimOverHandling(userId)) onBudgetOver(userId);
     if (!budgetNoticePending(userId)) {
@@ -1975,6 +1976,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
     markBudgetNoticeGiven(userId);
     budgetNoticeTurn = true;
   } else {
+    // Earlier turns in history say the budget ran out; without being told otherwise the model keeps
+    // believing it and tells the person to wait for tomorrow even after they've added money.
+    if (budgetReopenPending(userId)) {
+      markBudgetReopenGiven(userId);
+      budgetReopenedTurn = true;
+    }
     // A notice that never got voiced before the budget reopened is stale now.
     const queued = pendingItems.get(userId);
     if (queued) for (let i = queued.length - 1; i >= 0; i--) if (queued[i].budgetNotice) queued.splice(i, 1);
@@ -2079,6 +2086,12 @@ export async function mainAgentTurn(userId, history, message, directednessCheckN
   // either way) but leaves the system message — and every already-sent history turn ahead of this
   // one — a stable, cacheable prefix.
   const turnContextLines = [
+    ...(budgetReopenedTurn
+      ? ["Their daily budget for you has reopened — they added money (or it's a new day). Earlier messages saying " +
+         "you were out of budget are out of date: you can think, act, and start threads again right now, so don't " +
+         "tell them to wait. Anything that was stopped when the budget ran out is still stopped; pick it back up " +
+         "if it still matters."]
+      : []),
     ...(budgetNoticeTurn
       ? ["Their daily budget for you is used up. Every thread has been stopped, and after this reply you can't " +
          "think, act, or talk again until it reopens at their midnight — or sooner if they raise it in the " +

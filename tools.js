@@ -9,7 +9,6 @@ import { siteMemoryForUrl } from "./memory.js";
 import { browserView } from "./bridge.js";
 import { saveShot, clearShots } from "./media.js";
 import { resolveBrowserForUser } from "./browserAssignments.js";
-import { isUserActive } from "./access.js";
 import { ensureBoatSandboxRunning, markBoatSandboxActive, boatPerUser, userBoatBrowser } from "./boatSandbox.js";
 
 const execFileAsync = promisify(execFile);
@@ -438,9 +437,6 @@ async function resolvePage(taskId, userId) {
   // pays for an actual `boat info` call; this one doesn't need to).
   markBoatSandboxActive(userId);
   if (pages.has(taskId)) return pages.get(taskId);
-  // An account not currently allowed in (access.js) never gets a browser opened — or a sandbox
-  // created — on its behalf.
-  if (!isUserActive(userId)) throw new Error("This account isn't enabled right now — no browser.");
   // This thread was stopped — don't open (and start billing) a fresh browser for it. Its loop
   // is about to break on the killedTasks check; this just makes any tool call that raced past
   // that check fail cleanly instead of resurrecting a browser session.

@@ -895,7 +895,6 @@ function spawnTask(userId, taskId, prompt) {
 // (see tools.js's presetResumeTarget/findPageByTargetId) instead of opening a blank new one.
 export function resumeInterruptedTasks() {
   const states = loadAllThreadStates();
-  let resumed = 0, paused = 0;
   for (const state of states) {
     const { taskId, userId, userPrompt, messages, targetId, lastUrl } = state;
     if (!taskId || !userId || !Array.isArray(messages)) {
@@ -903,8 +902,7 @@ export function resumeInterruptedTasks() {
       continue;
     }
     // Left on disk, not deleted: it picks back up on a later restart once the account is allowed in.
-    if (!isUserActive(userId)) { paused++; continue; }
-    resumed++;
+    if (!isUserActive(userId)) continue;
     taskLog(taskId, "resume_found", { lastUrl, targetId, messageCount: messages.length });
     if (targetId) presetResumeTarget(taskId, targetId);
     // A plain, visible note in the thread's own transcript — not a silent splice — so the model
@@ -933,7 +931,7 @@ export function resumeInterruptedTasks() {
         taskLog(taskId, "thread_exited", { error: String(e.message ?? e) });
       });
   }
-  if (states.length) console.log(`[resume] resumed ${resumed} interrupted thread(s) from the previous process` + (paused ? `, left ${paused} paused (account not enabled)` : ""));
+  if (states.length) console.log(`[resume] resumed ${states.length} interrupted thread(s) from the previous process`);
 }
 
 // A thread's loop parks (no LLM call, no nudge) once it's said its piece and isn't blocked on

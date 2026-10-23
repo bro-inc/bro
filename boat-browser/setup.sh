@@ -377,7 +377,7 @@ Environment=CDP_TOKEN=$CDP_TOKEN
 Environment=PUBLIC_WS_ORIGIN=$PUBLIC_WS_ORIGIN
 Environment=PORT=9223
 Environment=PROFILE_DIR=$HOME/chrome-profile
-ExecStart=/usr/local/bin/node $HOME/boat-browser/proxy.mjs
+ExecStart=/usr/bin/env node $HOME/boat-browser/proxy.mjs
 Restart=always
 RestartSec=2
 

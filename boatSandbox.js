@@ -224,8 +224,9 @@ export function userBoatBrowser(userId) {
       try {
         await ensureRunning(record.sandboxId);
       } catch (e) {
-        // A sandbox deleted out from under us (by hand, or by boat.dev) — give them a fresh one.
-        if (!/not.?found|404|no such/i.test(errText(e))) throw e;
+        // A sandbox deleted out from under us (by hand, or by boat.dev — including its data expiring
+        // after 14 days stopped) — give them a fresh one.
+        if (!/not.?found|404|no such|snapshot_data_expired/i.test(errText(e))) throw e;
         console.error(`[boat-sandbox] ${userId}'s sandbox ${record.sandboxId} is gone — reprovisioning`);
         record = null;
       }

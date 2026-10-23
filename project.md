@@ -174,6 +174,12 @@ A photo the person sends is held under `.chat-photos/<id>` in the workspace (hid
 becomes a real workspace file only when Bro saves it with `save_photo`, under a name he picks —
 after that any thread can attach or send it with `upload_file`.
 
+## File uploads
+The composer's + menu has "Choose a File" (any type, up to 20 MB). It goes to `POST /upload-file`
+and is saved straight into the person's workspace under its own name (`resume (2).pdf` if taken),
+so it shows in `list_files` and the Memory tab and any thread can attach it with `upload_file`.
+Bro is told `(uploaded a file: <name> — it's in my files)`.
+
 ## Daily budget (`budget.js`)
 A per-user daily cap on LLM spend (default `DAILY_BUDGET_USD`, $0.50). Every completion's estimated
 cost from `callLlm` (cached vs uncached input priced separately via `PRICING`) adds to today's

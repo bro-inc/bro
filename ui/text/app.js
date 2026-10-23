@@ -62,6 +62,8 @@ const attachLibrary = document.getElementById("attachLibrary");
 const attachCancel = document.getElementById("attachCancel");
 const cameraInput = document.getElementById("cameraInput");
 const libraryInput = document.getElementById("libraryInput");
+const attachFile = document.getElementById("attachFile");
+const fileInput = document.getElementById("fileInput");
 
 const walletOverlay = document.getElementById("walletOverlay");
 const walletSheetBody = document.getElementById("sheetBody");
@@ -1191,6 +1193,8 @@ attachCamera.addEventListener("click", () => { attachSheet.classList.add("hidden
 attachLibrary.addEventListener("click", () => { attachSheet.classList.add("hidden"); libraryInput.click(); });
 cameraInput.addEventListener("change", () => handleFileChosen(cameraInput));
 libraryInput.addEventListener("change", () => handleFileChosen(libraryInput));
+attachFile.addEventListener("click", () => { attachSheet.classList.add("hidden"); fileInput.click(); });
+fileInput.addEventListener("change", () => handleDocChosen(fileInput));
 
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
@@ -1237,6 +1241,30 @@ async function handleFileChosen(input) {
     }));
   } catch (e) {
     console.error("[upload] failed", e);
+  }
+}
+
+// Any file (not just a photo): saved into the person's workspace, then the agent is told its name.
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+async function handleDocChosen(input) {
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  if (file.size > MAX_UPLOAD_BYTES) { console.error("[upload-file] over 20 MB"); return; }
+  try {
+    const res = await fetch(`${API_BASE}/upload-file`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: currentSessionToken, name: file.name, base64: await fileToBase64(file) }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const { name } = await res.json();
+
+    const caption = composerInput.value.trim();
+    composerInput.value = "";
+    sendUserMessage(`${caption ? `${caption}\n` : ""}(uploaded a file: ${name} — it's in my files)`);
+  } catch (e) {
+    console.error("[upload-file] failed", e);
   }
 }
 

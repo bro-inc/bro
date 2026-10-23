@@ -9,9 +9,8 @@
 //
 // Per-user isolation is by construction, same as wallet.js: every exported function takes
 // `userId` first and there is no code path that resolves one user's workspace from another
-// user's request. At rest this is just local disk — Railway's filesystem is ephemeral per
-// deploy, so this is the single-machine version of the feature, exactly the same known gap
-// wallet.js and the Browser Use Cloud per-user profile carry. The three functions that actually
+// user's request. At rest this is just local disk — on Railway, data/ is a persistent volume,
+// so files survive deploys. The three functions that actually
 // touch bytes (`workspaceDir`, `getFilePath`, `registerFile` + the fs calls in listFiles) are
 // the whole surface a later S3/R2 backend has to reimplement — nothing above them knows or
 // cares where the bytes live.
@@ -190,6 +189,21 @@ export function savePhotoAs(userId, id, name) {
   const dest = path.join(workspaceDir(userId), n);
   if (fs.existsSync(dest)) throw new Error(`A file named "${n}" already exists — pick another name.`);
   fs.copyFileSync(path.join(chatPhotoDir(userId), held), dest);
+  registerFile(userId, n);
+  return n;
+}
+
+// A file the person picks in the app (a resume PDF, a form to fill in). Saved straight into the
+// workspace under its own name — path pieces stripped, and a " (2)" suffix if that name is taken —
+// so list_files shows it and upload_file can attach it. Returns the name it ended up with.
+export function saveUploadedFile(userId, name, buf) {
+  const base = path.basename(String(name ?? "").replace(/\\/g, "/")).replace(/[\0\r\n]/g, "").trim();
+  let n = !base || base.startsWith(".") ? `upload${path.extname(base)}` : base;
+  const ext = path.extname(n);
+  const stem = n.slice(0, n.length - ext.length);
+  const dir = workspaceDir(userId);
+  for (let i = 2; fs.existsSync(path.join(dir, n)); i++) n = `${stem} (${i})${ext}`;
+  fs.writeFileSync(path.join(dir, n), buf);
   registerFile(userId, n);
   return n;
 }

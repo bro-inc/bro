@@ -42,7 +42,7 @@ import { mainAgentTurn, plainChat, NOT_FOR_ME, setLogSink, setTaskLogSink, setDn
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { verifyGoogleIdToken, createSessionToken, verifySessionToken } from "./auth.js";
-import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay } from "./files.js";
+import { listWorkspaceFilesRecursive, readWorkspaceFileForDisplay, saveUploadedFile } from "./files.js";
 import { listGoals, addGoal, removeGoal } from "./memory.js";
 import { getBudget, setDailyLimit } from "./budget.js";
 import { rememberAssignmentIfAny } from "./browserAssignments.js";
@@ -569,6 +569,34 @@ httpServer.on("request", (req, res) => {
         if (result.error) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify(result)); return; }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ url: `/shot/${result.id}` }));
+      })
+      .catch((e) => {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(e.message ?? e) }));
+      });
+    return;
+  }
+
+  // Files from the composer's + button (a resume, a form — anything, not just photos). Body is
+  // JSON { token, name, base64 }; written into the person's file workspace so threads see it in
+  // list_files and can attach it with upload_file. Replies { name } — the name it was saved under.
+  if (pathname === "/upload-file" && req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/upload-file" && req.method === "POST") {
+    setCorsHeaders(res);
+    readJsonBody(req, 28_000_000) // base64 of a file up to ~20MB
+      .then(({ token, name, base64 }) => {
+        const userId = verifySessionToken(token);
+        if (!userId) { res.writeHead(401); res.end(); return; }
+        if (!base64) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "Missing base64" })); return; }
+        const saved = saveUploadedFile(userId, name, Buffer.from(base64, "base64"));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ name: saved }));
       })
       .catch((e) => {
         res.writeHead(400, { "Content-Type": "application/json" });

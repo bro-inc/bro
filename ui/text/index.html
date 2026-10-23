@@ -90,10 +90,12 @@
     <div class="attach-sheet hidden" id="attachSheet">
       <button class="attach-opt" id="attachCamera" type="button">📷 Take Photo</button>
       <button class="attach-opt" id="attachLibrary" type="button">🖼️ Choose from Library</button>
+      <button class="attach-opt" id="attachFile" type="button">📄 Choose a File</button>
       <button class="attach-opt attach-cancel" id="attachCancel" type="button">Cancel</button>
     </div>
     <input type="file" id="cameraInput" accept="image/*" capture="environment" class="visually-hidden" />
     <input type="file" id="libraryInput" accept="image/*" class="visually-hidden" />
+    <input type="file" id="fileInput" class="visually-hidden" />
   </div>
 
   <!-- Voice mode. On the native Android app this hands off entirely to BroBackgroundService (the

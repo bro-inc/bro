@@ -462,7 +462,7 @@ async function resolvePage(taskId, userId) {
   // gets carved out of the "single container = single browser" tradeoff below without needing a
   // second backend deployment.
   //
-  // With BOAT_TEMPLATE_ID set (boatSandbox.js's per-user mode) every user gets their OWN boat.dev
+  // With BOAT_TEMPLATE_SNAPSHOT set (boatSandbox.js's per-user mode) every user gets their OWN boat.dev
   // sandbox instead — created from the template on first use, resumed if stopped — so nobody
   // shares a Chrome profile with anyone. LOCAL_CDP_URL still wins below, for local dev.
   const remoteCdp = boatPerUser && !process.env.LOCAL_CDP_URL

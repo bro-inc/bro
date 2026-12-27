@@ -57,9 +57,11 @@ boat ssh <id> -- cat ~/boat-browser/info.txt
 CDP token, re-registers its own public URL, rewrites the `cdp-proxy` unit with both, clears
 Chrome's profile locks, restarts the proxy, and prints `{"url","token"}`. That's what makes a
 **template** possible: create one sandbox with `setup.sh`, never log into anything on it, and
-`boat stop` it. With `BOAT_TEMPLATE_ID=<its id>` set on the main server, `boatSandbox.js` forks
-it into each user's own sandbox on their first browser use and runs `rekey.sh` there — without
-that, every fork would share the template's token and point at the template's URL.
+save it with `boat snapshot <id> <name>`. With `BOAT_TEMPLATE_SNAPSHOT=<name>` set on the main
+server, `boatSandbox.js` creates each user's own sandbox from that snapshot (`boat new --from`) on
+their first browser use and runs `rekey.sh` there — without that, every sandbox would share the
+template's token and point at the template's URL. Use a named snapshot, not the stopped sandbox:
+boat.dev deletes a sandbox's data after 14 days stopped.
 
 ## Use it
 

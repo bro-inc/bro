@@ -4,12 +4,12 @@
 // only real saving is stopping the whole sandbox, not just Chrome.
 //
 // Two modes, both opt-in (every export is a no-op with neither set):
-//   - BOAT_TEMPLATE_ID — one sandbox PER USER. The first time someone's thread needs a browser, the
-//     template (a stopped boat-browser sandbox nobody has ever logged into) is forked into their
-//     own sandbox and re-keyed (boat-browser/setup.sh's rekey.sh: its own CDP token and public
-//     URL), and that { sandboxId, url, token } is remembered against their userId under data/. A
-//     fork is up in seconds, so this happens lazily, on first use, rather than at signup. Each
-//     sandbox is its own Chrome with its own profile — people never share cookies or logins.
+//   - BOAT_TEMPLATE_SNAPSHOT — one sandbox PER USER. The first time someone's thread needs a browser,
+//     a sandbox is created from this named snapshot (of a boat-browser sandbox nobody has ever
+//     logged into) and re-keyed (boat-browser/setup.sh's rekey.sh: its own CDP token and public
+//     URL), and that { sandboxId, url, token } is remembered against their userId under data/. It's
+//     up in seconds, so this happens lazily, on first use, rather than at signup. Each sandbox is
+//     its own Chrome with its own profile — people never share cookies or logins.
 //   - BOAT_SANDBOX_ID — the older single shared sandbox, addressed by REMOTE_CDP_URL/TOKEN.
 //
 // The `boat` CLI does the work. With BOAT_API_KEY set (a deployment with no `boat` installed) the
@@ -23,7 +23,7 @@ import { hasAnyRemoteCdpBrowser, userHasLiveRemoteBrowser } from "./tools.js";
 
 const execFileAsync = promisify(execFile);
 
-const TEMPLATE_ID = process.env.BOAT_TEMPLATE_ID || null;
+const TEMPLATE_SNAPSHOT = process.env.BOAT_TEMPLATE_SNAPSHOT || null;
 const SHARED_ID = process.env.BOAT_SANDBOX_ID || null;
 const IDLE_STOP_MS = Number(process.env.BOAT_IDLE_STOP_MS) || 15 * 60 * 1000; // matches agent.js's PARK_IDLE_TIMEOUT_MS
 const SWEEP_INTERVAL_MS = 60 * 1000;
@@ -34,7 +34,7 @@ const DATA_DIR = path.join(process.cwd(), "data");
 const STORE_PATH = path.join(DATA_DIR, "boat-sandboxes.json");
 
 /** True when every user gets their own sandbox (tools.js routes browsers through userBoatBrowser). */
-export const boatPerUser = !!TEMPLATE_ID;
+export const boatPerUser = !!TEMPLATE_SNAPSHOT;
 
 // ---- the boat CLI ------------------------------------------------------------------------------
 
@@ -157,26 +157,16 @@ function saveStore(store) {
   fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2));
 }
 
-// A fork comes from the template's latest snapshot. boat.dev can archive a sandbox that's sat
-// stopped a while, and whether an archived one forks isn't documented — so if a fork fails, wake
-// the template, stop it again (a fresh snapshot), and retry once.
-async function forkTemplate() {
-  try {
-    return await boatJson(["fork", TEMPLATE_ID, "--no-auto-stop"], { timeout: 120000 });
-  } catch (e) {
-    console.error(`[boat-sandbox] fork of template ${TEMPLATE_ID} failed (${errText(e)}) — refreshing its snapshot and retrying`);
-    await ensureRunning(TEMPLATE_ID);
-    await boatJson(["stop", TEMPLATE_ID], { timeout: 120000 });
-    const deadline = Date.now() + 5 * 60 * 1000;
-    while ((await getState(TEMPLATE_ID)) !== "stopped" && Date.now() < deadline) await new Promise((r) => setTimeout(r, RESUME_POLL_MS));
-    return await boatJson(["fork", TEMPLATE_ID, "--no-auto-stop"], { timeout: 120000 });
-  }
+// New sandboxes are created from a NAMED snapshot, not forked from a stopped template sandbox:
+// boat.dev deletes a sandbox's data after 14 days stopped, while a named snapshot is kept.
+function createFromTemplate() {
+  return boatJson(["new", "--from", TEMPLATE_SNAPSHOT, "--no-auto-stop"], { timeout: 180000 });
 }
 
-// Give a forked sandbox its own token and URL (rekey.sh) and record them. Retried: a fork that
+// Give a new sandbox its own token and URL (rekey.sh) and record them. Retried: a new sandbox that
 // reports itself up can still refuse `exec` for a few seconds (seen in production). Recording the
-// sandbox the moment it's forked, before this runs, means a failure here never orphans it — the
-// next call finishes setting up the same sandbox instead of forking another.
+// sandbox the moment it's created, before this runs, means a failure here never orphans it — the
+// next call finishes setting up the same sandbox instead of creating another.
 async function finishSetup(userId, id) {
   if (!(await waitUntilUp(id))) throw new Error(`sandbox ${id} never came up`);
   let lastErr;
@@ -200,12 +190,12 @@ async function finishSetup(userId, id) {
   throw lastErr;
 }
 
-// Fork the template into this user's own sandbox, record it right away, then set it up.
+// Create this user's own sandbox from the template snapshot, record it right away, then set it up.
 async function provision(userId) {
-  console.log(`[boat-sandbox] provisioning a sandbox for ${userId} from template ${TEMPLATE_ID}`);
-  const forked = await forkTemplate();
-  const id = forked.id ?? forked.sandbox?.id;
-  if (!id) throw new Error(`boat fork returned no sandbox id: ${JSON.stringify(forked).slice(0, 300)}`);
+  console.log(`[boat-sandbox] provisioning a sandbox for ${userId} from snapshot ${TEMPLATE_SNAPSHOT}`);
+  const created = await createFromTemplate();
+  const id = created.id ?? created.sandbox?.id;
+  if (!id) throw new Error(`boat new returned no sandbox id: ${JSON.stringify(created).slice(0, 300)}`);
   const store = loadStore();
   store[userId] = { sandboxId: id, createdAt: new Date().toISOString() };
   saveStore(store);
@@ -251,7 +241,7 @@ export function userBoatBrowser(userId) {
  *  honest without a `boat info` round trip each time. */
 export function markBoatSandboxActive(userId) {
   if (SHARED_ID) lastActiveAt.set(SHARED_ID, Date.now());
-  if (TEMPLATE_ID && userId) {
+  if (TEMPLATE_SNAPSHOT && userId) {
     const record = loadStore()[userId];
     if (record) lastActiveAt.set(record.sandboxId, Date.now());
   }
@@ -285,7 +275,7 @@ async function stopIfIdle(id, inUse) {
 setInterval(async () => {
   const work = [];
   if (SHARED_ID) work.push([SHARED_ID, hasAnyRemoteCdpBrowser()]);
-  if (TEMPLATE_ID) for (const [userId, r] of Object.entries(loadStore())) work.push([r.sandboxId, userHasLiveRemoteBrowser(userId)]);
+  if (TEMPLATE_SNAPSHOT) for (const [userId, r] of Object.entries(loadStore())) work.push([r.sandboxId, userHasLiveRemoteBrowser(userId)]);
   for (const [id, inUse] of work) {
     try {
       await stopIfIdle(id, inUse);

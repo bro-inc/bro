@@ -222,9 +222,10 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 ## Local vs. production browser (`resolvePage` in `tools.js`)
 - **`LOCAL_CDP_URL`** — attach to your own already-running Chrome (real profile, saved logins,
   zero setup) for local dev.
-- **`BOAT_TEMPLATE_ID`** (production) — every user gets their **own** boat.dev sandbox
-  (`boatSandbox.js`). The template is a stopped `boat-browser/` sandbox nobody has ever logged
-  into; the first time a user's thread needs a browser it's forked into their own sandbox
+- **`BOAT_TEMPLATE_SNAPSHOT`** (production) — every user gets their **own** boat.dev sandbox
+  (`boatSandbox.js`). The template is a named snapshot (`bro-template-2`) of a `boat-browser/`
+  sandbox nobody has ever logged into; the first time a user's thread needs a browser a sandbox
+  is created from it
   (~4s) and re-keyed by `rekey.sh` (its own CDP token and public URL), recorded in
   `data/boat-sandboxes.json`. Each sandbox is resumed on demand (~5s) and stopped after
   `BOAT_IDLE_STOP_MS` (default 15 min) with none of that user's threads holding a tab —
@@ -245,7 +246,7 @@ closed app with no socket at all; it only survives blips/backgrounding where the
 Optional: `EXA_API_KEY` (search), `LOCAL_CDP_URL` (local dev), `REMOTE_CDP_URL`+
 `REMOTE_CDP_TOKEN` (self-hosted cloud browser), `BOAT_SANDBOX_ID`+`BOAT_IDLE_STOP_MS` (idle
 stop/resume when that self-hosted browser is a boat.dev sandbox — see `boat-browser/README.md`),
-`BOAT_TEMPLATE_ID`+`BOAT_API_KEY` (per-user boat sandboxes),
+`BOAT_TEMPLATE_SNAPSHOT`+`BOAT_API_KEY` (per-user boat sandboxes),
 `PORT`/`UI_BRIDGE_PORT` (server port), `DAILY_BUDGET_USD` (default daily cap), `ALLOW_DEV_LOGIN=1`
 (dev-only no-login route, never in production).
 
